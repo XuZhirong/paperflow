@@ -170,6 +170,18 @@ export async function openSubmission(env: Env, manifest: SubmissionManifest, log
       continue;
     }
 
+    function pullRequestTitle(): string {
+      const rawTitle = typeof manifest.title === "string" ? manifest.title : "";
+      const cleanTitle = rawTitle.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!cleanTitle) return `Submit ${manifest.slug} (${manifest.revision})`;
+      const shortTitle = cleanTitle.length > 96 ? `${cleanTitle.slice(0, 95).trimEnd()}…` : cleanTitle;
+      const rawRef = (typeof manifest.arxiv_id === "string" && manifest.arxiv_id.trim()) ||
+        (typeof manifest.doi === "string" && manifest.doi.trim()) || manifest.slug;
+      const cleanRef = rawRef.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+      return `${shortTitle} (${cleanRef})`;
+    }
+    const prTitle = pullRequestTitle();
+
     try {
       const existing = await githubRequest(`${base}${path}?ref=${encodeURIComponent(branch)}`, token);
       let existingSha: string | undefined;
@@ -181,7 +193,7 @@ export async function openSubmission(env: Env, manifest: SubmissionManifest, log
         existingSha = file.sha;
       }
       const commit = await githubRequest(base + path, token, "PUT", {
-        message: `Submit ${manifest.slug}`,
+        message: `Add ${prTitle}`,
         content,
         branch,
         ...(existingSha ? { sha: existingSha } : {}),
@@ -194,7 +206,7 @@ export async function openSubmission(env: Env, manifest: SubmissionManifest, log
     }
 
     return result(await githubJson(await githubRequest(`${base}/pulls`, token, "POST", {
-      title: `Submit ${manifest.slug} (${manifest.revision})`,
+      title: prTitle,
       body: `Submitted by @${login} through PaperFlow.`,
       head: branch,
       base: "main",

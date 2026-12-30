@@ -4,6 +4,14 @@ import type { Env, UploadFile } from "./types";
 export const UPLOAD_EXPIRY = 900;
 const OBJECT_HEADERS = ["Accept-Ranges", "Content-Range", "Content-Length", "ETag", "Last-Modified", "Content-Type"];
 
+function sha256HexToBase64(hex: string): string {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return btoa(String.fromCharCode(...bytes));
+}
+
 export class StagingBucket {
   private readonly signer: AwsClient;
   private readonly base: string;
@@ -48,7 +56,7 @@ export class StagingBucket {
     const headers = {
       "Content-Type": file.content_type,
       "Content-Length": String(file.size),
-      "x-amz-content-sha256": file.sha256,
+      "x-amz-checksum-sha256": sha256HexToBase64(file.sha256),
     };
     const signed = await this.signer.sign(url.toString(), {
       method: "PUT",

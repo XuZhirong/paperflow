@@ -450,7 +450,7 @@ function independentlySign(url: URL, headers: Record<string, string>) {
     .filter(([key]) => key !== "X-Amz-Signature")
     .sort(([a], [b]) => a < b ? -1 : 1)
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
-  const wire = ["PUT", url.pathname, query, canonical, names, values.get("x-amz-content-sha256")].join("\n");
+  const wire = ["PUT", url.pathname, query, canonical, names, "UNSIGNED-PAYLOAD"].join("\n");
   const toSign = ["AWS4-HMAC-SHA256", timestamp, scope, createHash("sha256").update(wire).digest("hex")].join("\n");
   const key = scope!.split("/").reduce((key, part) => createHmac("sha256", key).update(part).digest(),
     Buffer.from(`AWS4${settings.STAGING_S3_SECRET_ACCESS_KEY}`));
@@ -484,14 +484,14 @@ describe("presign", () => {
       expect(upload.headers).toEqual({
         "Content-Type": file.content_type,
         "Content-Length": String(file.size),
-        "x-amz-content-sha256": file.sha256,
+        "x-amz-checksum-sha256": Buffer.from(file.sha256, "hex").toString("base64"),
       });
       const url = new URL(upload.url);
       expect(url.origin + url.pathname).toBe(`${S3}/staging/${result.staging_id}/${file.path}`);
       expect(url.searchParams.get("X-Amz-Credential")).toMatch(/\/auto\/s3\/aws4_request$/);
       expect(url.searchParams.get("X-Amz-Expires")).toBe("900");
       const signature = url.searchParams.get("X-Amz-Signature");
-      expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host;x-amz-content-sha256");
+      expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host;x-amz-checksum-sha256");
       expect(independentlySign(url, upload.headers)).toBe(signature);
       for (const [name, value] of Object.entries(upload.headers)) {
         expect(independentlySign(url, { ...upload.headers, [name]: value + "0" })).not.toBe(signature);
@@ -741,7 +741,10 @@ describe("GitHub App pull request flow", () => {
 
     const open = calledRequest(7);
     expect(open.url).toBe(`${repo}/pulls`);
-    expect(await open.json()).toMatchObject({ head: branch, base: "main", body: expect.stringContaining("@Alice") });
+    expect(await open.json()).toMatchObject({
+      head: branch, base: "main", title: `A paper with a 中文 title (${slug})`,
+      body: expect.stringContaining("@Alice"),
+    });
     expect(fetchMock).toHaveBeenCalledTimes(8);
     expect(put).not.toHaveBeenCalled();
   });

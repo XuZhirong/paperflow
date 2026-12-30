@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -159,6 +160,9 @@ async def app_env(tmp_path, monkeypatch):
         "PAPERFLOW_ALLOW_PRIVATE_COMMUNITY_SOURCE", "PAPERFLOW_GITHUB_OAUTH_CLIENT_ID",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_SOURCE_URL", "")
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", "")
+    monkeypatch.setattr(config, "GITHUB_OAUTH_CLIENT_ID", "")
     app = create_app(data_dir=tmp_path / "local", client_token=TOKEN_HEADER["X-PF-Token"], start_scheduler=False)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://localhost", headers=TOKEN_HEADER,
@@ -765,7 +769,8 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
             "uploads": [{
                 "path": path, "url": f"{upload_root}/{path}?X-Amz-Signature=signed",
                 "headers": {
-                    "x-amz-content-sha256": file["sha256"], "Content-Type": file["content_type"],
+                    "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(file["sha256"])).decode("ascii"),
+                    "Content-Type": file["content_type"],
                     "Content-Length": str(file["size"]),
                 },
             } for path, file in expected_files.items()],
@@ -775,7 +780,9 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         path = request.url.path.removeprefix("/s3/")
         file = expected_files[path]
         assert "authorization" not in request.headers
-        assert request.headers["x-amz-content-sha256"] == file["sha256"] == hashlib.sha256(request.content).hexdigest()
+        expected_b64 = base64.b64encode(bytes.fromhex(file["sha256"])).decode("ascii")
+        actual_b64 = base64.b64encode(hashlib.sha256(request.content).digest()).decode("ascii")
+        assert request.headers["x-amz-checksum-sha256"] == expected_b64 == actual_b64
         assert int(request.headers["content-length"]) == file["size"] == len(request.content)
         assert request.headers["content-type"] == file["content_type"]
         uploaded[path] = request.content

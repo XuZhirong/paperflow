@@ -22,13 +22,13 @@ from pydantic import (
     model_validator,
 )
 
+from . import config
 from .config import (
     DEFAULT_LLM_API_KEY,
     DEFAULT_LLM_BASE_URL,
     DEFAULT_LLM_CONCURRENCY,
     DEFAULT_MODEL,
     DEFAULT_PAPER_CONCURRENCY,
-    OFFICIAL_COMMUNITY_GATEWAY_URL,
     validate_community_url,
 )
 
@@ -767,10 +767,11 @@ class Settings(BaseModel):
     companion_model: str = ""
     fallback_model: str = ""
     community_source_url: _CommunityURL = Field(
-        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_SOURCE_URL", ""), validate_default=True,
+        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_SOURCE_URL", config.OFFICIAL_COMMUNITY_SOURCE_URL),
+        validate_default=True,
     )
     community_gateway_url: _CommunityURL = Field(
-        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_GATEWAY_URL", OFFICIAL_COMMUNITY_GATEWAY_URL),
+        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_GATEWAY_URL", config.OFFICIAL_COMMUNITY_GATEWAY_URL),
         validate_default=True,
     )
     paper_concurrency: int = Field(default=DEFAULT_PAPER_CONCURRENCY, ge=1, le=8)

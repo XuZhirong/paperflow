@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import tempfile
 from collections.abc import AsyncIterator, Iterable
@@ -114,7 +115,9 @@ async def _gateway_post(gateway: str, route: str, token: str, data: dict) -> byt
 
 def _upload_headers(upload: _Upload, spec: BundleFile) -> dict[str, str]:
     headers = {
-        "Content-Type": spec.content_type, "Content-Length": str(spec.size), "x-amz-content-sha256": spec.sha256,
+        "Content-Type": spec.content_type,
+        "Content-Length": str(spec.size),
+        "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(spec.sha256)).decode("ascii"),
     }
     if {k.lower(): v for k, v in upload.headers.items()} != {k.lower(): v for k, v in headers.items()}:
         raise CommunityError("Gateway upload headers do not match the bundle")

@@ -32,9 +32,10 @@ DEFAULT_LLM_BASE_URL: str = ""
 DEFAULT_LLM_API_KEY: str = ""
 DEFAULT_MODEL: str = ""
 
-# Set in source once the official domain and OAuth application are registered.
-OFFICIAL_COMMUNITY_GATEWAY_URL: str = ""
-GITHUB_OAUTH_CLIENT_ID: str = ""
+# Official public community catalog, submission gateway, and GitHub Device Flow OAuth App.
+OFFICIAL_COMMUNITY_SOURCE_URL: str = "https://paperflow-cdn.nowlab.app/published"
+OFFICIAL_COMMUNITY_GATEWAY_URL: str = "https://paperflow-api.nowlab.app"
+GITHUB_OAUTH_CLIENT_ID: str = "Ov23liRQXeoCfX4sbEZN"
 
 
 def validate_community_url(value: str) -> str:
