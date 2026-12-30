@@ -602,7 +602,7 @@ export function PdfReaderCanvas({
 
     const loadingTask = getDocument({
       url: pdfUrl, withCredentials: false,
-      ...(isPublicMode() ? { disableStream: true, disableAutoFetch: true } : {}),
+      ...(isPublicMode() ? { disableStream: true, disableAutoFetch: true, rangeChunkSize: 1048576 } : {}),
     });
 
     loadingTask.promise

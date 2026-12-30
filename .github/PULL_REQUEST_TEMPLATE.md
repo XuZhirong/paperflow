@@ -9,3 +9,7 @@
 ## Upgrade or deployment notes
 
 <!-- Note any configuration, compatibility, or migration requirements. Remove this section if it doesn't apply. -->
+
+## Docs checklist
+
+- [ ] Updated both `README.md` and `README.zh-CN.md` if user-facing features or setup changed (or N/A)

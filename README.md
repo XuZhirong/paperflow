@@ -1,14 +1,97 @@
-# PaperFlow
+<div align="center">
+  <br />
+  <a href="https://paperflow.nowlab.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.svg" />
+      <img src=".github/assets/logo-light.svg" alt="PaperFlow" width="276" />
+    </picture>
+  </a>
 
-把论文原文、中文译文、公式和图表放在同一张阅读桌上。PaperFlow 从 arXiv、DOI、公开论文链接或本地 PDF 开始，生成中英对照正文和可独立保存的双语 PDF。沿着原文读懂方法、记录笔记，再就一段文字或一个公式向 AI 追问。
+  <p>
+    <strong>AI-native bilingual academic paper reader &amp; local-first research workbench.</strong><br />
+    Read English papers side-by-side in Chinese with intact LaTeX math, dual-column PDFs, and grounded AI insights.
+  </p>
 
-[本地安装](#本地安装) · [给 AI 的安装手册](INSTALL_FOR_AI.md)
+  <p>
+    <strong><a href="https://paperflow.nowlab.app">Try Live Showcase (No Login) ↗</a></strong> &nbsp;·&nbsp;
+    <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+    <a href="#quick-start">30-Second Install</a> &nbsp;·&nbsp;
+    <a href="https://github.com/XuZhirong/paperflow-library">Community Library</a> &nbsp;·&nbsp;
+    <a href="./docs/README.md">Docs</a>
+  </p>
 
-公开站可部署到你自己的域名，配置步骤见[部署指南](docs/deploy.md)。
+  <br />
 
-### 交给 AI 安装
+  <a href="https://paperflow.nowlab.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.webp" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.webp" />
+      <img src=".github/assets/hero-light.webp" alt="PaperFlow bilingual reader displaying DeepSeek-V4 with synchronized Chinese translation and structured AI insights" width="100%" />
+    </picture>
+  </a>
 
-把下面五行复制给 Claude Code、Cursor、Codex 或 Antigravity。
+  <sub>Click the preview to open the zero-login live showcase at <a href="https://paperflow.nowlab.app">paperflow.nowlab.app</a> — highlights and reading progress stay privately in your browser.</sub>
+</div>
+
+<br />
+
+## Why PaperFlow
+
+Reading frontier ML and systems papers in a second language usually means fighting two-column PDFs, broken equations in browser translators, and copy-pasting paragraphs into chat windows without context. PaperFlow turns any arXiv paper, DOI, or PDF into a clean bilingual monograph on one reading desk.
+
+| Reading Workflow | Raw PDF + Generic Translator | PaperFlow |
+| :--- | :--- | :--- |
+| **Layout & Math** | Two-column jumps, mangled formulas, clipped tables | Reflowed editorial bilingual stream with intact KaTeX math, crisp figures, and clickable citations |
+| **Dual-Column PDF** | Separate viewer, lost page position | Original and side-by-side Chinese PDF synced to the same paper, streamed on demand via HTTP Range |
+| **AI Deep-Reads** | Blind copy-paste into external chat tabs | Grounded paragraph &amp; equation Q&amp;A, structured takeaways, and interactive mechanism diagrams |
+| **Shared Effort** | Every researcher re-translates the same paper | Pull verified community editions in 1 second, or share yours back via one-click GitHub PR |
+
+---
+
+## Feature Tour
+
+### Read bilingual papers without fighting PDF layouts
+
+Browse your collection on a tactile stacked library deck with institution badges, calibrated AI ratings, and figure previews. Open any paper into a distraction-free bilingual reading canvas with table-of-contents navigation, hover citations, and full-text search.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-library-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/feat-library-light.webp" />
+  <img src=".github/assets/feat-library-light.webp" alt="PaperFlow 2.5D crystal stacked library deck showing curated DeepSeek papers" width="100%" />
+</picture>
+
+### Switch seamlessly to a layout-preserving bilingual PDF
+
+Need the exact typesetting, appendix tables, or original pagination? Switch directly to the side-by-side bilingual PDF view powered by BabelDOC, preserving figures and math while streaming pages cleanly over Cloudflare R2.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-pdf-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/feat-pdf-light.webp" />
+  <img src=".github/assets/feat-pdf-light.webp" alt="PaperFlow dual-column bilingual PDF viewer rendering side-by-side English and Chinese pages" width="100%" />
+</picture>
+
+### Interrogate equations, methods, and claims in context
+
+Run PaperFlow locally with your own OpenAI-compatible model to unlock grounded Q&amp;A on any selected paragraph or formula, structured editorial insights, custom terminology glossaries, and block-anchored reading notes saved in local SQLite.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-workbench-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/feat-workbench-light.webp" />
+  <img src=".github/assets/feat-workbench-light.webp" alt="PaperFlow local AI workbench with contextual assistant and bilingual reading canvas" width="100%" />
+</picture>
+
+---
+
+## Quick Start
+
+### Option 1 — Try online right now (0 seconds, no login)
+
+Open **[paperflow.nowlab.app](https://paperflow.nowlab.app)** to read community-curated bilingual papers immediately. Reading progress, bookmarks, highlights, and notes are stored locally in your browser's IndexedDB and can be exported to JSON at any time.
+
+### Option 2 — Run locally in 30 seconds (AI-native install)
+
+PaperFlow requires **no Docker**. Paste these five lines into **Claude Code, Codex, Cursor, or Antigravity** and let your agent set up Python, BabelDOC, and the verified frontend automatically:
 
 ```text
 Install PaperFlow from https://github.com/XuZhirong/paperflow using INSTALL_FOR_AI.md.
@@ -18,56 +101,48 @@ Start PaperFlow on 127.0.0.1:8765 and verify GET /api/health.
 Report the working URL and leave model credentials for me to enter in Settings.
 ```
 
-## 本地安装
+<details>
+<summary>Manual installation (macOS / Linux)</summary>
 
-在 macOS 或 Linux 上安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再从 `XuZhirong/paperflow` 的 Releases 页面选最新已发布标签。用 `git clone --branch <release-tag> https://github.com/XuZhirong/paperflow.git` 克隆，进入仓库目录后启动。
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), clone the repository, and launch:
 
 ```bash
+git clone https://github.com/XuZhirong/paperflow.git
+cd paperflow
 ./start.sh --open
 ```
 
-首次启动会准备 Python 3.12、BabelDOC 0.8.2 和经过校验的前端包。发布标签自带校验值，无需 Docker、Node.js 或 GitHub CLI。从 `main` 构建前端时使用 Node.js 24 和 npm。默认地址是 `http://127.0.0.1:8765`。可用 `--port 8800` 换端口，或用 `--check-only` 只准备依赖。后台自启动见 [macOS LaunchAgent](INSTALL_FOR_AI.md#macos-launchagent)。
+The first launch prepares Python 3.12, BabelDOC, and the frontend automatically, then opens `http://127.0.0.1:8765`. Add your own OpenAI-compatible API endpoint, key, and model inside **Settings**. For background auto-start on macOS, see [`INSTALL_FOR_AI.md`](INSTALL_FOR_AI.md#macos-launchagent).
 
-在设置中填入自己的 OpenAI 兼容 API 地址、Key 和模型。启用翻译、识图或伴读时，相应论文内容会发送到所选模型服务。浏览公开社区书库无需登录或配置模型。
+</details>
 
-## 阅读与共建
+### Live Showcase vs. Local Workbench
 
-- **中英精读**。对照阅读、搜索和标注结构化正文，保留公式、图表和引用。可逐段重译，也可以切换到原版或双语 PDF。
-- **AI 伴读**。用带原文定位的重点、解读和机制图理解方法，就论文、段落或公式追问，也可跨论文比较。
-- **发现与导入**。从 arXiv、Hugging Face、alphaXiv 等来源找论文，或直接上传 PDF。社区已有的精读版可以按需导入本地书库。
-- **社区共享**。通过 GitHub 授权投稿公开论文的精读版本。公开站可直接阅读已收录的内容，进度与笔记保存在浏览器，也可以导出备份。
+| Capability | Live Showcase (`paperflow.nowlab.app`) | Local Workbench (`127.0.0.1:8765`) |
+| :--- | :---: | :---: |
+| Bilingual reading, Dual PDF, highlights &amp; notes | Yes (IndexedDB + JSON backup) | Yes (local SQLite) |
+| Zero login, zero API key required | Yes | Optional for community reads |
+| Import your own arXiv / DOI / private PDFs | — | Yes |
+| Contextual AI Q&amp;A, re-translation &amp; custom glossary | — | Yes (BYO API key) |
+| One-click free import from &amp; share to Community Library | Browse directly | Yes |
 
-## 架构
+---
 
-```mermaid
-flowchart LR
-    Local["本地工作台 · React"] --> API["FastAPI · SQLite"]
-    API --> Babel["BabelDOC · 双语 PDF"]
-    API --> Model["用户配置的模型服务"]
-    API --> Data["公开数据 · Cloudflare R2 / CDN"]
-    API --> Gateway["投稿网关 · Cloudflare Worker"]
-    Gateway --> Library["paperflow-library · 投稿审核"]
-    Library --> Data
-    Pages["公开站 · Cloudflare Pages"] --> Data
-    Pages --- Notes["IndexedDB · 笔记和进度"]
-```
+## Community Paper Library
 
-本地论文、笔记和任务产物默认存放在 `data/`，可用 `PAPERFLOW_DATA_DIR` 更改。可选设置见 [`.env.example`](.env.example)。环境变量需要在启动服务的 shell 中导出。
+Parsed papers shouldn't be locked on one machine. **[`XuZhirong/paperflow-library`](https://github.com/XuZhirong/paperflow-library)** is the companion open paper index powering `paperflow.nowlab.app`:
 
-## 开发
+- **Browse or import in 1 second**: When a paper already has a verified community edition, local PaperFlow offers an instant free import while keeping all your personal notes and AI chats completely private.
+- **Contribute in one click**: Share any public arXiv or DOI edition from local PaperFlow. Automated integrity, privacy, and semantic review gates verify every submission before it publishes to the live showcase.
 
-```bash
-uv sync --locked --python 3.12
-uv run pytest -q -m 'not live'
-(cd frontend && npm ci && npm run typecheck && npm test && npm run build)
-(cd infra/gateway-worker && npm ci && npm run typecheck && npm test)
-uv run python3 -m unittest discover -s infra/deploy -v
-```
+---
 
-代码贡献、论文投稿及发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+## Documentation &amp; Community
 
-## 许可
+- **[Documentation Index](docs/README.md)** — Architecture overview, self-hosting on Cloudflare, AI installer guide, and developer setup
+- **[Community Paper Library](https://github.com/XuZhirong/paperflow-library)** — Browse curated editions or request a paper
+- **[Contributing](CONTRIBUTING.md)** &nbsp;·&nbsp; **[Security Policy](SECURITY.md)** &nbsp;·&nbsp; **[Discussions](https://github.com/XuZhirong/paperflow/discussions)**
 
-PaperFlow 采用 [MIT + No Capture License 1.1](LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.1`。这是源代码可见许可（source-available），不属于 OSI 认可的开源许可。第三方组件和论文原文遵循各自许可。
+## License
 
-学术内容下架请求请通过 GitHub 私下联系仓库维护者。
+PaperFlow is distributed under the [MIT + No Capture License 1.1](LICENSE) (`LicenseRef-MITNC-1.1`), a source-available license. Third-party components and underlying academic papers remain subject to their respective licenses. For content removal requests, please contact the repository maintainer privately via GitHub.
