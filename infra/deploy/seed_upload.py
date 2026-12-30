@@ -203,6 +203,8 @@ class S3Publisher:
         path = self.path_prefix + quote(f"/{self.bucket}/{upload.key}", safe="/-_.~")
         digest = upload.sha256 if method == "PUT" else hashlib.sha256(b"").hexdigest()
         headers = {"host": self.host, "x-amz-content-sha256": digest, "x-amz-date": stamp}
+        if method == "HEAD":
+            headers["accept-encoding"] = "identity"
         if method == "PUT":
             headers.update({
                 "cache-control": upload.cache_control,

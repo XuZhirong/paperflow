@@ -2044,7 +2044,10 @@ async def test_babeldoc_runner_glossary_csv_env_key_and_atomic_outputs(
     ]
     brief = TranslationBrief(domain="LLM", summary_zh="测试摘要")
 
-    runner = BabelDocRunner()
+    fake_babel_py = tmp_path / ".babeldoc" / "bin" / "python"
+    fake_babel_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_babel_py.write_text("", encoding="utf-8")
+    runner = BabelDocRunner(babeldoc_python=fake_babel_py)
     mono_path, dual_path = await runner.translate_pdf(
         paper_id="pap_babel",
         input_pdf=input_pdf,
@@ -2274,7 +2277,7 @@ async def test_babeldoc_runner_high_concurrency_and_idle_stall_watchdog(
         default_model="gpt-5.2",
         llm_concurrency=16,
     )
-    runner = BabelDocRunner(idle_timeout_sec=5.0)
+    runner = BabelDocRunner(babeldoc_python=input_pdf, idle_timeout_sec=5.0)
     await runner.translate_pdf(
         paper_id="pap_conc",
         input_pdf=input_pdf,
@@ -2317,7 +2320,7 @@ async def test_babeldoc_runner_high_concurrency_and_idle_stall_watchdog(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_stalled)
     monkeypatch.setattr(BabelDocRunner, "_terminate_process_group", fake_terminate)
 
-    stalled_runner = BabelDocRunner(idle_timeout_sec=0.12)
+    stalled_runner = BabelDocRunner(babeldoc_python=input_pdf, idle_timeout_sec=0.12)
     with pytest.raises(RuntimeError, match="stalled") as exc_info:
         await stalled_runner.translate_pdf(
             paper_id="pap_stall",
@@ -2355,7 +2358,7 @@ async def test_babeldoc_runner_high_concurrency_and_idle_stall_watchdog(
         return _PostStdoutHangProc()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_post_hang)
-    post_hang_runner = BabelDocRunner(idle_timeout_sec=0.12)
+    post_hang_runner = BabelDocRunner(babeldoc_python=input_pdf, idle_timeout_sec=0.12)
     with pytest.raises(RuntimeError, match="stalled"):
         await post_hang_runner.translate_pdf(
             paper_id="pap_post_hang",
@@ -3123,7 +3126,7 @@ async def test_babeldoc_truncation_stats_concurrency_one_and_scheduler_partial_s
         return _ProcOne()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec_one)
-    runner = BabelDocRunner(idle_timeout_sec=5.0)
+    runner = BabelDocRunner(babeldoc_python=input_pdf, idle_timeout_sec=5.0)
     stats_out: dict[str, int] = {}
     await runner.translate_pdf(
         paper_id="pap_one",
