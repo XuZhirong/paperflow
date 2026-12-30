@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a reproducible problem with PaperFlow.
+body:
+  - type: markdown
+    attributes:
+      value: For security issues, use the private reporting instructions in SECURITY.md.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where did this happen?
+      options:
+        - Local workbench
+        - Public site
+        - Community submission
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the release tag or commit, OS, and browser if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include a public paper URL or a small fixture if the issue depends on a paper.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Remove API keys, tokens, private paper content and personal paths.

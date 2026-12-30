@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upcoming release tag (for example, v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_ARCHIVE: paperflow-frontend-dist.tar.gz
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  bundle:
+    needs: tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build local mode
+        working-directory: frontend
+        env:
+          VITE_APP_MODE: local
+        run: |
+          npm ci
+          npm run build
+      - name: Package the frontend and check the release pin
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo '::error::Use a release tag such as v0.1.0.'
+            exit 1
+          fi
+          test -f frontend/dist/index.html
+          mkdir -p "$RUNNER_TEMP/release"
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import tarfile
+
+          from scripts.bootstrap_ui import CHECKSUMS, MAX_ARCHIVE_BYTES
+
+          def normalize_metadata(info):
+              if not (info.isfile() or info.isdir()):
+                  raise ValueError(f"Unexpected file type in frontend build: {info.name}")
+              info.mode = 0o755 if info.isdir() else 0o644
+              info.uid = info.gid = info.mtime = 0
+              info.uname = info.gname = ""
+              return info
+
+          tag = os.environ["RELEASE_TAG"]
+          assets = Path(os.environ["RUNNER_TEMP"]) / "release"
+          archive = assets / os.environ["RELEASE_ARCHIVE"]
+          with archive.open("wb") as output, gzip.GzipFile(filename="", fileobj=output, mtime=0) as compressed:
+              with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as tar:
+                  # tar.add visits directory entries in sorted order.
+                  tar.add("frontend/dist", arcname=".", filter=normalize_metadata)
+          if archive.stat().st_size > MAX_ARCHIVE_BYTES:
+              raise SystemExit("Release archive exceeds the installer's download limit.")
+          with archive.open("rb") as source:
+              digest = hashlib.file_digest(source, "sha256").hexdigest()
+          (assets / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+
+          manifest = Path(CHECKSUMS)
+          checksums = json.loads(manifest.read_text(encoding="utf-8"))
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              checksums[tag] = digest
+              (assets / manifest.name).write_text(json.dumps(checksums, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          elif checksums.get(tag) != digest:
+              raise SystemExit(f"{tag}: expected a matching pin in {manifest}. Run Release manually before tagging.")
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: frontend-release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push'
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: frontend-release
+          path: ${{ runner.temp }}/release
+      - name: Verify transferred assets
+        working-directory: ${{ runner.temp }}/release
+        run: sha256sum --check SHA256SUMS
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ runner.temp }}/release/paperflow-frontend-dist.tar.gz
+      - name: Publish GitHub release
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$RELEASE_TAG" "$RELEASE_ARCHIVE" SHA256SUMS --verify-tag --generate-notes

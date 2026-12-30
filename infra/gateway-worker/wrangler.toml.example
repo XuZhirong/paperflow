@@ -1,0 +1,31 @@
+name = "paperflow-api"
+account_id = "46d21b8e596fa5c1b662926e734a5491"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "paperflow-api.nowlab.app", custom_domain = true }]
+
+[vars]
+ALLOWED_ORIGINS = "https://paperflow.nowlab.app"
+B2_PUBLIC_BUCKET_BASE_URL = "https://f000.backblazeb2.com/file/nowlab-paperflow"
+B2_S3_ENDPOINT = "https://s3.us-west-004.backblazeb2.com"
+B2_S3_REGION = "us-west-004"
+B2_STAGING_BUCKET = "nowlab-paperflow-staging"
+LIBRARY_REPO_OWNER = "XuZhirong"
+LIBRARY_REPO_NAME = "paperflow-library"
+GITHUB_APP_ID = "REPLACE_WITH_APP_ID"
+GITHUB_APP_INSTALLATION_ID = "REPLACE_WITH_INSTALLATION_ID"
+MIN_ACCOUNT_AGE_DAYS = "7"
+MAX_SUBMISSIONS_PER_USER_DAY = "3"
+MAX_SUBMISSIONS_PER_IP_DAY = "10"
+MAX_GLOBAL_DAILY_BYTES = "1610612736"
+
+# Create the namespace first and replace this ID.
+[[kv_namespaces]]
+binding = "SUBMISSION_LIMITS"
+id = "00000000000000000000000000000000"
+
+# Set via wrangler secret put:
+# B2_STAGING_KEY_ID, B2_STAGING_APP_KEY, PREVIEW_HMAC_SECRET,
+# INTERNAL_CI_SECRET, GITHUB_APP_PRIVATE_KEY

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    svg { --ink: #23201D; --warm: #B35442; --cool: #3A667A; }
+    @media (prefers-color-scheme: dark) {
+      svg { --ink: #ECE9E2; --warm: #CC8370; --cool: #7DA8C0; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="back" x1="4" y1="28" x2="28" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--ink)" stop-opacity=".24" />
+      <stop offset="100%" stop-color="var(--cool)" stop-opacity=".14" />
+    </linearGradient>
+    <linearGradient id="mid" x1="3" y1="26" x2="29" y2="6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--cool)" stop-opacity=".72" />
+      <stop offset="100%" stop-color="var(--ink)" stop-opacity=".34" />
+    </linearGradient>
+    <linearGradient id="front" x1="3" y1="27" x2="29" y2="3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--warm)" />
+      <stop offset="100%" stop-color="var(--cool)" />
+    </linearGradient>
+  </defs>
+  <path d="M4.2 26.8C9.0 22.8 14.8 23.4 20.6 21.2C24.2 19.8 26.8 18.2 28.4 16.2C27.2 21.2 23.2 25.0 17.6 26.8C12.6 28.4 8.0 28.6 4.2 26.8Z" fill="url(#back)" />
+  <path d="M3.6 19.2C8.6 14.8 14.6 15.6 20.8 13.0C24.4 11.5 27.0 9.8 28.6 7.8C27.2 13.0 23.0 17.0 17.2 19.0C12.0 20.7 7.4 21.0 3.6 19.2Z" fill="url(#mid)" />
+  <path d="M3.0 11.8C8.2 7.2 14.6 8.2 21.0 5.4C24.4 3.9 26.8 2.4 28.4 0.8C26.8 6.2 22.4 10.2 16.4 12.2C11.2 13.9 6.8 13.8 3.0 11.8Z" fill="url(#front)" />
+</svg>

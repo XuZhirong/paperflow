@@ -1,0 +1,10 @@
+[
+  {
+    "corsRuleName": "paperflow-public-read",
+    "allowedOrigins": ["*"],
+    "allowedOperations": ["b2_download_file_by_name"],
+    "allowedHeaders": ["range", "if-none-match", "origin"],
+    "exposeHeaders": ["accept-ranges", "content-length", "content-range", "etag"],
+    "maxAgeSeconds": 3600
+  }
+]

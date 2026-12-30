@@ -1,0 +1,72 @@
+name: Public site
+
+on:
+  push:
+    branches: [main]
+    paths: ['frontend/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-public
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check deployment configuration
+        id: config
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PUBLIC_DATA_URL: ${{ vars.PUBLIC_DATA_URL }}
+          SUBMIT_GATEWAY_URL: ${{ vars.SUBMIT_GATEWAY_URL }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo 'Public site deployment skipped. Cloudflare secrets are not configured.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$PUBLIC_DATA_URL" || -z "$SUBMIT_GATEWAY_URL" ]]; then
+            echo '::error::Set PUBLIC_DATA_URL and SUBMIT_GATEWAY_URL in repository variables.'
+            exit 1
+          fi
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
+      - if: steps.config.outputs.deploy == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - if: steps.config.outputs.deploy == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            infra/gateway-worker/package-lock.json
+      - name: Build public mode
+        if: steps.config.outputs.deploy == 'true'
+        working-directory: frontend
+        env:
+          VITE_APP_MODE: public
+          VITE_PUBLIC_DATA_URL: ${{ vars.PUBLIC_DATA_URL }}
+          VITE_SUBMIT_GATEWAY_URL: ${{ vars.SUBMIT_GATEWAY_URL }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          npm ci
+          npm run build
+      - name: Install Wrangler from the gateway lockfile
+        if: steps.config.outputs.deploy == 'true'
+        run: npm ci --prefix infra/gateway-worker
+      - name: Deploy to Cloudflare Pages
+        if: steps.config.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'paperflow-web' }}
+        run: |
+          ./infra/gateway-worker/node_modules/.bin/wrangler pages deploy frontend/dist \
+            --project-name="$PAGES_PROJECT" --branch=main

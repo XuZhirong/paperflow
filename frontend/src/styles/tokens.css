@@ -1,0 +1,365 @@
+@font-face {
+  font-family: "Newsreader CJK-Pair";
+  src: url("@fontsource-variable/newsreader/files/newsreader-latin-opsz-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0100-024F, U+2000-206F;
+  size-adjust: 108%;
+}
+
+@font-face {
+  font-family: "Newsreader CJK-Pair";
+  src: url("@fontsource-variable/newsreader/files/newsreader-latin-opsz-italic.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0100-024F, U+2000-206F;
+  size-adjust: 108%;
+}
+
+@font-face {
+  font-family: "Newsreader Library";
+  src: url("@fontsource-variable/newsreader/files/newsreader-latin-opsz-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: block;
+  unicode-range: U+0000-00FF, U+0100-024F, U+2000-206F;
+  size-adjust: 108%;
+}
+
+/* PaperFlow: Archival Daylight and Nocturnal Study */
+:root {
+  --pf-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --pf-font-serif-latin: "Newsreader Variable", "New York", "Charter", "Iowan Old Style", Georgia;
+  --pf-font-serif: var(--pf-font-serif-latin), serif;
+  --pf-font-serif-zh: "Newsreader CJK-Pair", "Noto Serif SC Variable", "Source Han Serif SC", "Songti SC", serif;
+  --pf-font-editorial: var(--pf-font-serif-zh);
+  --pf-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+  --pf-font-math: "STIX Two Math", "Cambria Math", "Latin Modern Math", serif;
+  --pf-reader-font-size: 16px;
+  --pf-reader-companion-size: clamp(12.5px, calc(var(--pf-reader-font-size) * 0.84), 16.5px);
+  --pf-reader-line-height: 1.72;
+  --pf-reader-font-en: var(--pf-font-serif);
+  --pf-reader-font-zh: var(--pf-font-editorial);
+  --pf-reader-font-family: var(--pf-reader-font-en);
+  --pf-prose-max-w: 860px;
+  --pf-deck-max-w: 1020px;
+  --pf-wide-max-w: var(--pf-prose-max-w);
+
+  /* Tactile feedback */
+  --pf-dur-tactile: 100ms;
+  --pf-ease-tactile: cubic-bezier(0.2, 0, 0, 1);
+  --pf-press-scale: 0.97;
+  --pf-dur-pop: 200ms;
+  --pf-ease-pop: var(--pf-ease-enter);
+
+  /* Spatial transitions */
+  --pf-dur-enter: 170ms;
+  --pf-dur-exit: 110ms;
+  --pf-dur-spring: 220ms;
+  --pf-dur-view-enter: 160ms;
+  --pf-dur-view-exit: 90ms;
+  --pf-ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+  --pf-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --pf-ease-spring: var(--pf-ease-enter);
+
+  /* Structural transitions */
+  --pf-dur-modal-enter: 200ms;
+  --pf-dur-modal-exit: 130ms;
+  --pf-dur-panel: 260ms;
+  --pf-dur-panel-exit: 190ms;
+  --pf-dur-unveil: 280ms;
+  --pf-dur-theme: 180ms;
+  --pf-ease-fluid: var(--pf-ease-enter);
+
+  /* Ambient feedback */
+  --pf-dur-progress: 260ms;
+  --pf-dur-shimmer: 1600ms;
+  --pf-dur-pulse: 1500ms;
+  --pf-dur-spin: 850ms;
+
+  --pf-dur-micro: var(--pf-dur-tactile);
+  --pf-dur-wing: var(--pf-dur-panel);
+  --pf-ease-out: var(--pf-ease-enter);
+  --pf-ease-wing: var(--pf-ease-fluid);
+
+  --pf-bg-desk: #F5F4F0;
+  --pf-bg-canvas: #FDFCF9;
+  --pf-bg-rail: color-mix(in srgb, var(--pf-bg-canvas) 88%, transparent);
+  --pf-bg-surface: #FFFFFF;
+  --pf-bg-sheet: #F6F5F1;
+  --pf-bg-glass: rgba(255, 255, 253, 0.84);
+  --pf-bg-reading-card: color-mix(in srgb, var(--pf-bg-canvas) 30%, var(--pf-bg-surface));
+  --pf-bg-hover: rgba(28, 25, 23, 0.04);
+  --pf-bg-overlay: rgba(28, 25, 23, 0.30);
+  --pf-border: rgba(28, 25, 23, 0.08);
+  --pf-border-strong: rgba(28, 25, 23, 0.15);
+  --pf-border-subtle: rgba(28, 25, 23, 0.048);
+  --pf-specular-rim: rgba(255, 255, 255, 0.88);
+  --pf-library-translucent-rest: 76%;
+  --pf-library-translucent-active: 87%;
+  --pf-deck-card-fill: linear-gradient(128deg,
+    rgb(255 255 255 / 0.92), rgb(255 253 249 / 0.85) 45%,
+    rgb(246 241 233 / 0.82) 82%, rgb(255 251 246 / 0.88));
+  --pf-deck-card-rim: inset 0 1.5px 0 rgb(255 255 255 / 0.98), inset 0 0 0 1px rgb(255 255 255 / 0.58);
+  --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.57), rgb(255 255 255 / 0.12) 28%,
+    transparent 50%, color-mix(in srgb, var(--pf-accent) 3%, transparent));
+  --pf-deck-card-shadow: 0 -4px 18px rgb(49 38 27 / 0.085), var(--pf-shadow-sm);
+  --pf-deck-focal-shadow: 0 -5px 22px rgb(49 38 27 / 0.10), var(--pf-shadow-md);
+  --pf-deck-command-shadow: 0 12px 34px rgb(49 38 27 / 0.075), 0 2px 6px rgb(49 38 27 / 0.035),
+    inset 0 1.5px 0 rgb(255 255 255 / 0.96);
+  --pf-deck-glow: 18%;
+  --pf-library-figure-mat: #F8F5ED;
+  --pf-org-logo-backing: #FEFDF9;
+  --pf-org-logo-border: rgb(49 38 27 / 0.14);
+  --pf-glass-bg-strong: rgba(255, 255, 253, 0.96);
+  --pf-scrollbar: rgba(103, 90, 72, 0.25);
+
+  --pf-text-primary: #23201D;
+  --pf-wm-grad-a: #295064;
+  --pf-wm-grad-b: #A84A38;
+  --pf-text-en: #5F5A54;
+  --pf-text-muted: #7D776F;
+  --pf-accent: #B35442;
+  --pf-accent-hover: #984232;
+  --pf-on-accent: #FFFFFF;
+  --pf-on-accent-hover: var(--pf-on-accent);
+  --pf-accent-soft: rgba(179, 84, 66, 0.06);
+  --pf-accent-soft-hover: color-mix(in srgb, var(--pf-accent) 11%, transparent);
+  --pf-accent-border: rgba(179, 84, 66, 0.17);
+  --pf-masthead-halo: var(--pf-accent-soft);
+  --pf-sem-method: #3A667A;
+  --pf-sem-result: #386E58;
+  --pf-sem-limit: #9E6E32;
+  --pf-sem-star: #C5883A;
+  --pf-star-outline: #84735D;
+  --pf-danger: #B12627;
+  --pf-danger-ink: #9C2125;
+
+  --pf-hl-yellow: rgba(250, 204, 21, 0.34);
+  --pf-hl-blue: rgba(96, 165, 250, 0.28);
+  --pf-hl-green: rgba(52, 211, 153, 0.28);
+  --pf-hl-pink: rgba(244, 114, 182, 0.28);
+  --pf-hl-purple: rgba(167, 139, 250, 0.30);
+  --pf-hl-swatch-yellow: #C89B3C;
+  --pf-hl-swatch-blue: #4A7FA8;
+  --pf-hl-swatch-green: #4C8E74;
+  --pf-hl-swatch-pink: #C26D84;
+  --pf-hl-swatch-purple: #7E6BA8;
+
+  --pf-shadow-xs: 0 1px 2px rgba(49, 38, 27, 0.07);
+  --pf-shadow-sm: 0 2px 8px rgba(49, 38, 27, 0.045), 0 1px 2px rgba(49, 38, 27, 0.03);
+  --pf-shadow-md: 0 8px 24px rgba(49, 38, 27, 0.08), 0 2px 6px rgba(49, 38, 27, 0.045);
+  --pf-shadow-lg: 0 20px 48px rgba(49, 38, 27, 0.15), 0 4px 14px rgba(49, 38, 27, 0.06);
+
+  /* Semantic aliases retained for the reader, dialogs, and annotation controls. */
+  --pf-bg-subtle: var(--pf-bg-sheet);
+  --pf-bg-active: var(--pf-accent-soft);
+  --pf-bg-code: var(--pf-bg-sheet);
+  --pf-glass-border: var(--pf-border);
+  --pf-glass-rim: inset 0 1px 0 var(--pf-specular-rim);
+  --pf-text-secondary: var(--pf-text-en);
+  --pf-text-en-reading: var(--pf-text-en);
+  --pf-accent-ink: var(--pf-accent);
+  --pf-success: var(--pf-sem-result);
+  --pf-success-ink: var(--pf-sem-result);
+  --pf-reading-complete: var(--pf-sem-result);
+  --pf-success-soft: color-mix(in srgb, var(--pf-sem-result) 10%, transparent);
+  --pf-warn: var(--pf-sem-limit);
+  --pf-warn-ink: var(--pf-sem-limit);
+  --pf-warn-soft: color-mix(in srgb, var(--pf-sem-limit) 12%, transparent);
+  --pf-focus-innovation: var(--pf-accent-ink);
+  --pf-focus-innovation-soft: var(--pf-accent-soft);
+  --pf-focus-method: var(--pf-sem-method);
+  --pf-focus-method-soft: color-mix(in srgb, var(--pf-sem-method) 10%, transparent);
+  --pf-focus-result: var(--pf-sem-result);
+  --pf-focus-result-soft: var(--pf-success-soft);
+  --pf-focus-limitation: var(--pf-sem-limit);
+  --pf-focus-limitation-soft: var(--pf-warn-soft);
+
+  --pf-topbar-h: 48px;
+  --pf-right-w: 384px;
+  --pf-radius-sm: 6px;
+  --pf-radius-md: 10px;
+  --pf-radius-lg: 16px;
+  font-optical-sizing: auto;
+  color-scheme: light;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --pf-spring-pop: linear(0, 0.56 24%, 0.95 43%, 1.04 58%, 1.015 78%, 1);
+    --pf-spring-crisp: linear(0, 0.23 12%, 0.59 27%, 0.815 43%, 0.939 61%, 0.982 80%, 1);
+    --pf-spring-fluid: linear(0, 0.13 10%, 0.43 22%, 0.728 40%, 0.905 60%, 0.976 80%, 1);
+    --pf-ease-pop: var(--pf-spring-pop);
+    --pf-ease-spring: var(--pf-spring-crisp);
+    --pf-ease-fluid: var(--pf-spring-fluid);
+  }
+}
+
+:root[data-theme="dark"] {
+  --pf-bg-desk: #131312;
+  --pf-bg-canvas: #191918;
+  --pf-bg-rail: rgba(30, 29, 28, 0.88);
+  --pf-bg-surface: #222120;
+  --pf-bg-sheet: #1E1D1C;
+  --pf-bg-glass: rgba(30, 29, 28, 0.85);
+  --pf-bg-hover: rgba(236, 233, 226, 0.05);
+  --pf-bg-overlay: rgba(0, 0, 0, 0.56);
+  --pf-border: rgba(236, 233, 226, 0.085);
+  --pf-border-strong: rgba(236, 233, 226, 0.16);
+  --pf-border-subtle: rgba(236, 233, 226, 0.05);
+  --pf-specular-rim: rgba(255, 255, 255, 0.08);
+  --pf-library-translucent-rest: 70%;
+  --pf-library-translucent-active: 84%;
+  --pf-deck-card-fill: linear-gradient(132deg,
+    rgb(44 42 39 / 0.90), rgb(33 32 30 / 0.85) 52%, rgb(26 25 24 / 0.88));
+  --pf-deck-card-rim: inset 0 1px 0 rgb(255 255 255 / 0.15), inset 0 0 0 1px rgb(255 255 255 / 0.05);
+  --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.085), rgb(255 255 255 / 0.018) 34%,
+    transparent 54%, color-mix(in srgb, var(--pf-accent) 4%, transparent));
+  --pf-deck-card-shadow: 0 -4px 18px rgb(0 0 0 / 0.36), var(--pf-shadow-sm);
+  --pf-deck-focal-shadow: 0 -5px 22px rgb(0 0 0 / 0.42), var(--pf-shadow-md);
+  --pf-deck-command-shadow: 0 12px 32px rgb(0 0 0 / 0.42), var(--pf-glass-rim);
+  --pf-deck-glow: 16%;
+  --pf-library-figure-mat: #C6C1B7;
+  --pf-org-logo-backing: rgba(232, 229, 222, 0.84);
+  --pf-org-logo-border: rgba(255, 255, 255, 0.14);
+  --pf-library-ruler-tick: rgba(236, 233, 226, 0.30);
+  --pf-glass-bg-strong: rgba(34, 33, 32, 0.96);
+  --pf-scrollbar: rgba(214, 195, 170, 0.24);
+  --pf-text-primary: #ECE9E2;
+  --pf-wm-grad-a: #9BC4DC;
+  --pf-wm-grad-b: #E09B88;
+  --pf-text-en: #ADA8A0;
+  --pf-text-muted: #858078;
+  --pf-accent: #CC8370;
+  --pf-accent-hover: #DA9684;
+  --pf-on-accent: #191918;
+  --pf-accent-soft: rgba(204, 131, 112, 0.10);
+  --pf-accent-soft-hover: color-mix(in srgb, var(--pf-accent) 15%, transparent);
+  --pf-accent-border: rgba(204, 131, 112, 0.22);
+  --pf-sem-method: #7DA8C0;
+  --pf-sem-result: #6EAD92;
+  --pf-sem-limit: #CFA366;
+  --pf-sem-star: #D6A45C;
+  --pf-star-outline: #A29A8C;
+  --pf-danger: #F2857C;
+  --pf-danger-ink: #FFA49C;
+
+  --pf-hl-yellow: rgba(250, 204, 21, 0.28);
+  --pf-hl-blue: rgba(96, 165, 250, 0.26);
+  --pf-hl-green: rgba(52, 211, 153, 0.24);
+  --pf-hl-pink: rgba(244, 114, 182, 0.26);
+  --pf-hl-purple: rgba(167, 139, 250, 0.28);
+  --pf-hl-swatch-yellow: #D8AF52;
+  --pf-hl-swatch-blue: #6CA3CC;
+  --pf-hl-swatch-green: #62AA8E;
+  --pf-hl-swatch-pink: #D5869C;
+  --pf-hl-swatch-purple: #9B88C4;
+
+  --pf-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --pf-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --pf-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.43), 0 2px 6px rgba(0, 0, 0, 0.30);
+  --pf-shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.59), 0 4px 16px rgba(0, 0, 0, 0.36);
+  color-scheme: dark;
+}
+
+:root[data-palette="slate"] {
+  --pf-bg-desk: #EFF2F5;
+  --pf-bg-canvas: #FAFBFD;
+  --pf-bg-surface: #FFFFFF;
+  --pf-bg-sheet: #F2F4F8;
+  --pf-library-figure-mat: #F4F6F9;
+  --pf-bg-glass: rgba(255, 255, 255, 0.85);
+  --pf-glass-bg-strong: rgba(250, 252, 255, 0.96);
+  --pf-bg-hover: rgba(20, 32, 48, 0.04);
+  --pf-border: rgba(20, 32, 48, 0.08);
+  --pf-border-strong: rgba(20, 32, 48, 0.15);
+  --pf-border-subtle: rgba(20, 32, 48, 0.048);
+  --pf-scrollbar: rgba(76, 98, 127, 0.24);
+  --pf-text-primary: #1A2230;
+  --pf-wm-grad-a: #4A3D78;
+  --pf-wm-grad-b: #214F78;
+  --pf-text-en: #526074;
+  --pf-text-muted: #718096;
+  --pf-accent: #2B5B7A;
+  --pf-accent-hover: #214862;
+  --pf-accent-soft: rgba(43, 91, 122, 0.065);
+  --pf-accent-border: rgba(43, 91, 122, 0.18);
+  --pf-sem-method: #426482;
+  --pf-sem-result: #39746B;
+  --pf-sem-limit: #856536;
+  --pf-sem-star: #B18445;
+  --pf-star-outline: #737D89;
+}
+
+:root[data-palette="slate"][data-theme="dark"] {
+  --pf-bg-desk: #0D1015;
+  --pf-bg-canvas: #12161D;
+  --pf-bg-rail: rgba(23, 28, 37, 0.88);
+  --pf-bg-surface: #1A202B;
+  --pf-bg-sheet: #171C26;
+  --pf-library-figure-mat: #BFC6CF;
+  --pf-library-ruler-tick: rgba(226, 234, 244, 0.30);
+  --pf-bg-glass: rgba(23, 28, 37, 0.85);
+  --pf-glass-bg-strong: rgba(26, 32, 43, 0.96);
+  --pf-bg-hover: rgba(226, 234, 244, 0.05);
+  --pf-border: rgba(226, 234, 244, 0.085);
+  --pf-border-strong: rgba(226, 234, 244, 0.16);
+  --pf-border-subtle: rgba(226, 234, 244, 0.05);
+  --pf-scrollbar: rgba(158, 179, 201, 0.25);
+  --pf-text-primary: #E6ECF4;
+  --pf-wm-grad-a: #BEB1EE;
+  --pf-wm-grad-b: #8CC0EE;
+  --pf-text-en: #9AA8BC;
+  --pf-text-muted: #76869C;
+  --pf-accent: #72A8CB;
+  --pf-accent-hover: #89BAE0;
+  --pf-on-accent: #12161D;
+  --pf-accent-soft: rgba(114, 168, 203, 0.11);
+  --pf-accent-border: rgba(114, 168, 203, 0.24);
+  --pf-sem-method: #89A8CB;
+  --pf-sem-result: #75B0A4;
+  --pf-sem-limit: #C7A672;
+  --pf-sem-star: #DBAC64;
+  --pf-star-outline: #96A1AE;
+}
+
+:root[data-palette="adaptive"] {
+  --pf-bg-desk: #F4F4F1;
+  --pf-bg-canvas: #FBFBF9;
+  --pf-bg-sheet: #F4F4F1;
+  --pf-bg-glass: rgba(254, 254, 252, 0.84);
+  --pf-glass-bg-strong: rgba(254, 254, 252, 0.96);
+  --pf-text-primary: #222421;
+  --pf-wm-grad-a: #2E4E69;
+  --pf-wm-grad-b: #2F5C4E;
+  --pf-text-en: #585C57;
+  --pf-text-muted: #72776F;
+  --pf-scrollbar: rgba(91, 99, 87, 0.25);
+}
+
+:root[data-palette="adaptive"][data-theme="dark"] {
+  --pf-bg-desk: #121312;
+  --pf-bg-canvas: #181918;
+  --pf-bg-rail: rgba(29, 30, 29, 0.88);
+  --pf-bg-surface: #222422;
+  --pf-bg-sheet: #1D1E1D;
+  --pf-bg-glass: rgba(29, 30, 29, 0.85);
+  --pf-glass-bg-strong: rgba(34, 36, 34, 0.96);
+  --pf-text-primary: #E8EAE6;
+  --pf-wm-grad-a: #97C2E3;
+  --pf-wm-grad-b: #92CEBA;
+  --pf-text-en: #A8ADA7;
+  --pf-text-muted: #878D85;
+  --pf-scrollbar: rgba(186, 197, 181, 0.24);
+}
+
+/* Native CSS Highlight API; no markup required. */
+::highlight(pf-hl-yellow) { background-color: var(--pf-hl-yellow); }
+::highlight(pf-hl-blue) { background-color: var(--pf-hl-blue); }
+::highlight(pf-hl-green) { background-color: var(--pf-hl-green); }
+::highlight(pf-hl-pink) { background-color: var(--pf-hl-pink); }
+::highlight(pf-hl-purple) { background-color: var(--pf-hl-purple); }

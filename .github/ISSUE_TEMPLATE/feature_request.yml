@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to reading, discovery, or sharing.
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and where you get stuck. Include local or public mode if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired behavior
+      description: Describe what PaperFlow should do in that situation.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Related examples
+      description: Include any relevant issues, alternatives or screenshots.

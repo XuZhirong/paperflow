@@ -1,0 +1,488 @@
+// @vitest-environment jsdom
+import { domAnimation, LazyMotion } from "motion/react";
+import { act, type ComponentProps } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../lib/api";
+import { displayDiscoverTitle } from "../lib/labels";
+import { FAN_MEDIA, STICKY_TOP } from "../lib/libraryFan";
+import type { DiscoverFeedResponse, DiscoverPaperItem } from "../types/api";
+import { DiscoverCanvas, DiscoverOrgMark } from "./DiscoverCanvas";
+
+it.each([
+  ["Discovery of radio emission from the exoplanet $β$ Pictoris b", "Discovery of radio emission from the exoplanet β Pictoris b"],
+  ["$$ β $$ 与 $x + y$ 观测", "β 与 x + y 观测"],
+  ["From $100 to $200 with $β$ simulations", "From $100 to $200 with β simulations"],
+  ["Prices from $100–$200", "Prices from $100–$200"],
+  ["Literal \\$m\\$ and an unpaired $", "Literal \\$m\\$ and an unpaired $"],
+])("formats a display title (case %#)", (title, expected) => {
+  expect(displayDiscoverTitle(title)).toBe(expected);
+});
+
+describe("DiscoverOrgMark", () => {
+  const iconUrl = "https://assets.alphaxiv.org/avatar.png";
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    host = document.createElement("div");
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  const render = (url = iconUrl) => act(() => root.render(<DiscoverOrgMark org="Example Lab" iconUrl={url} />));
+  const mark = () => host.querySelector(".pf-discover-org-mark")!;
+
+  it("shows the monogram until the current image loads with positive dimensions", () => {
+    render();
+    expect(mark().textContent).toBe("EL");
+    expect(mark().classList.contains("has-img")).toBe(false);
+
+    const img = mark().querySelector("img")!;
+    Object.defineProperties(img, { naturalWidth: { value: 48 }, naturalHeight: { value: 48 } });
+    act(() => img.dispatchEvent(new Event("load")));
+    expect(mark().classList.contains("has-img")).toBe(true);
+    expect(mark().textContent).toBe("");
+    expect(mark().querySelector("img")).toBe(img);
+
+    render(`${iconUrl}?v=2`);
+    expect(mark().textContent).toBe("EL");
+    expect(mark().classList.contains("has-img")).toBe(false);
+  });
+
+  it.each(["error", "load"])("keeps the monogram after a %s event with no image dimensions", (event) => {
+    render();
+    const img = mark().querySelector("img")!;
+    act(() => img.dispatchEvent(new Event(event)));
+    expect(mark().textContent).toBe("EL");
+    expect(mark().classList.contains("has-img")).toBe(false);
+    expect(mark().querySelector("img")).toBeNull();
+  });
+});
+
+describe("DiscoverCanvas", () => {
+  const paper: DiscoverPaperItem = {
+    canonical_key: "arxiv:2601.12345", item_kind: "paper", arxiv_id: "2601.12345",
+    title: "Discovery of radio emission from the exoplanet $β$ Pictoris b",
+    title_zh: "$$β$$ 绘架座 b 的射电辐射", tldr_zh: "测得该行星的射电辐射。", abstract: "",
+    abstract_zh: null, authors: [], primary_org: "Example Lab", org_icon_url: null,
+    published_at: null, year: 2026, venue_label: "ICLR 2026", venue_tier: null, topics: ["astronomy"],
+    github_url: null, github_stars: null, pdf_url: null, paper_url: "https://arxiv.org/abs/2601.12345",
+    sources: [{ source: "alphaxiv", label: "alphaXiv 1.8k", url: null, score: 1800, comments: null }],
+    hot_score: 1, relevance_score: 85, relevance_reason: "与你的天文观测方向相关。",
+    enriched: true, local_paper_id: null, local_state: "none", local_progress: null,
+  };
+  const article: DiscoverPaperItem = {
+    ...paper, canonical_key: "article:example-lab", item_kind: "article", arxiv_id: null,
+    title: "An external article", title_zh: null, paper_url: "https://example.org/article", hot_score: 0,
+  };
+  const feedResponse = (items: DiscoverPaperItem[], meta?: Partial<DiscoverFeedResponse>): DiscoverFeedResponse => ({
+    channel: "all", items, available_venues: [], available_tiers: [],
+    fetched_at: null, stale: false, refreshing: false, source_warnings: [],
+    interests: [], profile_hash: "test", llm_available: false, ...meta,
+  });
+  const onSelectPreview = vi.fn();
+  const onImportItem = vi.fn();
+  const onOpenPaper = vi.fn();
+  const onScrollStateChange = vi.fn();
+  let host: HTMLDivElement;
+  let root: Root;
+  type Props = ComponentProps<typeof DiscoverCanvas>;
+  const props: Props = {
+    channel: "all", communitySubsource: "all", windowRange: "7d", venue: "ICLR", venueYear: 2026, tier: "all",
+    venues: [], activeInterest: null, interests: [], profileHash: "test", llmAvailable: false,
+    enrichmentByKey: {}, selectedPreviewKey: null, papers: [], processingByPaper: {},
+    searchInputRef: { current: null }, onSearchVisibilityChange: vi.fn(),
+    justCompletedPaperIds: new Set(), importingKeys: new Set(), importedKeyToPaperId: {}, deletedPaperIds: new Set(),
+    savingInterests: false, onChannelChange: vi.fn(), onActiveInterestChange: vi.fn(),
+    onAddInterest: vi.fn(), onRemoveInterest: vi.fn(), onCommunitySubsourceChange: vi.fn(),
+    onWindowChange: vi.fn(), onVenueChange: vi.fn(), onVenueYearChange: vi.fn(), onTierChange: vi.fn(),
+    onFeedMeta: vi.fn(), onEnrichmentsMerged: vi.fn(), onSelectPreview, onImportItem, onOpenPaper, onScrollStateChange,
+  };
+  const render = (patch?: Partial<Props>) => act(async () => root.render(
+    <LazyMotion features={domAnimation}><DiscoverCanvas {...props} {...patch} /></LazyMotion>,
+  ));
+  const canvas = () => host.querySelector<HTMLElement>(".pf-discover-canvas")!;
+  const list = () => host.querySelector<HTMLOListElement>(".pf-discover-list")!;
+  const focalId = () => list().querySelector<HTMLElement>("[data-focal] > [data-fan-card]")?.dataset.fanCard;
+  const emitScroll = (top: number) => {
+    canvas().scrollTop = top;
+    canvas().dispatchEvent(new Event("scroll"));
+  };
+  const scroll = (top: number) => act(() => emitScroll(top));
+  const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  const folio = (index: number) => list().querySelectorAll<HTMLElement>(".pf-discover-row")[index]!;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("keeps the folio preview and the rail action independently accessible", async () => {
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    const [folio, articleFolio] = host.querySelectorAll(".pf-discover-row");
+    assert(folio && articleFolio);
+    const rail = folio.querySelector(".pf-discover-rail")!;
+    expect(rail.querySelector(".pf-discover-org-name")?.textContent).toBe("Example Lab");
+    expect(rail.querySelector(".pf-discover-date")?.textContent).toBe("2026");
+    expect(rail.querySelector(".pf-discover-venue")?.textContent).toBe("ICLR 2026");
+    expect(rail.querySelector(".pf-discover-relevance")?.textContent).toBe("贴合");
+    expect(folio.querySelector(".pf-discover-title-zh")?.textContent).toBe("β 绘架座 b 的射电辐射");
+    expect(folio.querySelector(".pf-discover-title-en")?.textContent).toContain("exoplanet β Pictoris b");
+    expect(folio.querySelector(".pf-discover-colophon")?.textContent).toContain("alphaXiv 1.8k");
+    expect(articleFolio.querySelector("a")?.href).toBe(article.paper_url);
+    expect(articleFolio.querySelector(".pf-discover-article-label")?.textContent).toBe("外部文章");
+
+    const preview = folio.querySelector('[role="button"]')!;
+    const action = folio.querySelector<HTMLButtonElement>(".pf-discover-action-col button")!;
+    expect(preview.contains(action)).toBe(false);
+    await act(() => preview.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(onSelectPreview).toHaveBeenCalledWith(paper, "test");
+    await render({ selectedPreviewKey: paper.canonical_key });
+    expect(folio.classList.contains("is-selected")).toBe(true);
+    expect(preview.getAttribute("aria-pressed")).toBe("true");
+    await act(() => action.click());
+    expect(onImportItem).toHaveBeenCalledWith(paper);
+    expect(onSelectPreview).toHaveBeenCalledTimes(1);
+
+    await render({ importedKeyToPaperId: { [paper.canonical_key]: "local" }, processingByPaper: { local: 42 } });
+    expect(action.getAttribute("aria-label")).toBe("准备中 42%");
+    await act(() => action.click());
+    expect(onOpenPaper).toHaveBeenCalledWith("local");
+
+    scroll(40);
+    expect(onScrollStateChange).toHaveBeenLastCalledWith("scrolled");
+  });
+
+  it("puts search above the channel ribbon and preserves conference and timeframe filters", async () => {
+    const onWindowChange = vi.fn();
+    const onVenueChange = vi.fn();
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper]));
+    await render({ onWindowChange });
+    const header = host.querySelector(".pf-discover-header")!;
+    expect([...header.children].map((row) => row.className)).toEqual([
+      "pf-discover-search", "pf-discover-toolbar", "pf-discover-interests",
+    ]);
+    expect(header.querySelector("h1, h2")).toBeNull();
+    expect(header.querySelector(".pf-discover-search kbd")?.textContent).toBe("回车全网搜");
+    expect(header.querySelector('[aria-label="榜单排序：综合热度"]')).not.toBeNull();
+    const choose = async (label: string, option: string) => {
+      await act(() => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+      const item = [...document.querySelectorAll<HTMLElement>('[role="listbox"]:not([inert]) [role="option"]')]
+        .find((entry) => entry.textContent === option);
+      assert(item);
+      await act(() => item.click());
+    };
+    await choose("时间窗：本周", "本月");
+    expect(onWindowChange).toHaveBeenCalledWith("30d");
+
+    await render({ channel: "venue", onVenueChange, venues: [
+      { venue: "ICLR", years: [2026], default_year: 2026 },
+      { venue: "NeurIPS", years: [2026], default_year: 2026 },
+    ] });
+    expect(header.querySelector('[aria-label^="时间窗"]')).toBeNull();
+    expect(header.querySelector('[aria-label^="收录级别"]')).toBeNull();
+    await choose("会议选择：ICLR", "NeurIPS");
+    expect(onVenueChange).toHaveBeenCalledWith("NeurIPS");
+  });
+
+  const LIST_TOP = 230;
+  const CARD_HEIGHT = 198;
+  const STRIDE = CARD_HEIGHT + 62;
+  const firstDock = LIST_TOP - STICKY_TOP;
+
+  function mockScrollTo() {
+    const scrollTo = vi.fn((options?: ScrollToOptions | number, y?: number) => emitScroll(
+      (typeof options === "number" ? y : options?.top) ?? 0,
+    ));
+    canvas().scrollTo = scrollTo;
+    return scrollTo;
+  }
+
+  function mockFanGeometry(viewportHeight = 600) {
+    const media = Object.assign(new EventTarget(), { matches: true, media: FAN_MEDIA });
+    vi.stubGlobal("matchMedia", (query: string) => query === FAN_MEDIA ? media :
+      Object.assign(new EventTarget(), { matches: false, media: query }));
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(viewportHeight);
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(4500);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".pf-discover-list") ? (this.children.length - 1) * STRIDE + CARD_HEIGHT : CARD_HEIGHT;
+    });
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const y = this.matches(".pf-discover-list") ? LIST_TOP - (this.closest(".pf-discover-canvas")?.scrollTop ?? 0) : 0;
+      return new DOMRect(0, y, 860, viewportHeight);
+    });
+    const computedStyle = window.getComputedStyle;
+    vi.stubGlobal("getComputedStyle", (element: Element) => {
+      const style = computedStyle(element);
+      if (element.matches(".pf-discover-list[data-fan] > .pf-discover-slot:not(:last-child)")) style.marginBlockEnd = "62px";
+      return style;
+    });
+    return media;
+  }
+
+  it.each([
+    ["empty", "hf", "当前频道暂无内容"],
+    ["error", "alphaxiv", "暂时无法加载该榜单"],
+  ] as const)("detaches the fan while an uncached slice loads and settles %s", async (outcome, channel, message) => {
+    vi.useFakeTimers();
+    const media = mockFanGeometry();
+    const added = vi.spyOn(EventTarget.prototype, "addEventListener");
+    const removed = vi.spyOn(EventTarget.prototype, "removeEventListener");
+    class TestResizeObserver {
+      observe = vi.fn<(target: Element) => void>();
+      disconnect = vi.fn();
+      constructor() { observers.push(this); }
+    }
+    const observers: TestResizeObserver[] = [];
+    vi.stubGlobal("ResizeObserver", TestResizeObserver);
+    let settle: () => void;
+    const pending = new Promise<DiscoverFeedResponse>((resolve, reject) => {
+      settle = () => outcome === "empty" ? resolve(feedResponse([])) : reject(new Error("Feed unavailable"));
+    });
+    vi.spyOn(api, "getDiscoverFeed").mockImplementation(({ channel }) =>
+      channel === "all" ? Promise.resolve(feedResponse([paper, article])) : pending);
+
+    await render();
+    const exitingList = list();
+    const scrollCanvas = canvas();
+    const viewportHeight = "--pf-fan-viewport-height";
+    const watchingList = () => observers.filter((observer) =>
+      observer.observe.mock.calls.some(([node]) => node === exitingList) && !observer.disconnect.mock.calls.length);
+    const liveFanListeners = () => added.mock.calls.filter(([event, callback, options], index) => {
+      const target = added.mock.contexts[index];
+      const isCanvasListener = target === scrollCanvas &&
+        (event === "pointerleave" || (typeof options === "object" && options.passive));
+      const isFanListener = isCanvasListener || (target === exitingList && event === "focusin") ||
+        (target === media && event === "change");
+      return isFanListener && !removed.mock.calls.some(([name, listener], removedIndex) =>
+        removed.mock.contexts[removedIndex] === target && name === event && listener === callback);
+    });
+    expect(exitingList.hasAttribute("data-fan")).toBe(true);
+    expect(scrollCanvas.style.getPropertyValue(viewportHeight)).toBe("600px");
+    expect(watchingList()).toHaveLength(1);
+    expect(liveFanListeners()).toHaveLength(8);
+
+    await render({ channel });
+    expect(exitingList.isConnected).toBe(true);
+    expect(exitingList.closest("[data-exiting][inert]")).not.toBeNull();
+    expect(exitingList.hasAttribute("data-fan")).toBe(false);
+    expect(scrollCanvas.style.getPropertyValue(viewportHeight)).toBe("");
+    expect(watchingList()).toHaveLength(0);
+    expect(liveFanListeners()).toHaveLength(0);
+
+    await act(async () => settle());
+    expect(host.textContent).toContain(message);
+    expect(exitingList.isConnected).toBe(false);
+    expect(scrollCanvas.style.getPropertyValue(viewportHeight)).toBe("");
+    expect(watchingList()).toHaveLength(0);
+    expect(liveFanListeners()).toHaveLength(0);
+
+    await render({ channel: "all" });
+    expect(list()).not.toBe(exitingList);
+    expect(list().hasAttribute("data-fan")).toBe(true);
+    expect(scrollCanvas.style.getPropertyValue(viewportHeight)).toBe("600px");
+  });
+
+  it("activates the fan, returns from a tucked spine, and clears physics for flat media", async () => {
+    vi.useFakeTimers();
+    const media = mockFanGeometry();
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    expect(list().hasAttribute("data-fan")).toBe(true);
+    expect(folio(1).style.transform).toContain("rotateX");
+    const first = folio(0);
+    const spine = first.querySelector<HTMLButtonElement>(".pf-discover-tucked-title")!;
+    const preview = first.querySelector<HTMLElement>(".pf-discover-row-main")!;
+    const actions = first.querySelector<HTMLElement>(".pf-discover-action-col")!;
+    expect(spine.inert).toBe(true);
+
+    scroll(firstDock + STRIDE);
+    time(1500);
+    expect(focalId()).toBe(article.canonical_key);
+    expect(first.parentElement?.hasAttribute("data-tucked")).toBe(true);
+    expect(spine.inert).toBe(false);
+    expect(spine.hasAttribute("aria-hidden")).toBe(false);
+    expect([preview.inert, actions.inert]).toEqual([true, true]);
+    const scrollTo = mockScrollTo();
+    act(() => { spine.focus(); spine.click(); });
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: "smooth" });
+    time(1500);
+    expect(focalId()).toBe(paper.canonical_key);
+    expect(document.activeElement).toBe(preview);
+    expect(actions.inert).toBe(false);
+    expect(onSelectPreview).not.toHaveBeenCalled();
+    act(() => preview.click());
+    expect(onSelectPreview).toHaveBeenCalledExactlyOnceWith(paper, "test");
+
+    scroll(firstDock + STRIDE);
+    time(1500);
+    act(() => { media.matches = false; media.dispatchEvent(new Event("change")); });
+    expect(list().hasAttribute("data-fan")).toBe(false);
+    expect(first.style.transform).toBe("");
+    expect(first.parentElement?.hasAttribute("data-tucked")).toBe(false);
+    expect([spine.inert, preview.inert, actions.inert]).toEqual([true, false, false]);
+  });
+
+  it("culls lower cards and writes nothing to culled or settled slots", async () => {
+    vi.useFakeTimers();
+    mockFanGeometry();
+    const items = Array.from({ length: 40 }, (_, index) => ({
+      ...paper, canonical_key: `fixture-${index}`, hot_score: 40 - index,
+    }));
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse(items));
+    await render();
+
+    const cards = [...list().querySelectorAll<HTMLElement>("[data-fan-card]")];
+    const isHidden = (card: HTMLElement) => card.parentElement?.hasAttribute("data-fan-hidden");
+    expect(cards.filter((card) => !isHidden(card))).toHaveLength(4);
+    expect(cards.slice(0, 4).map((card) => card.style.getPropertyValue("--pf-fan-thesis-reveal")))
+      .toEqual(["1.000", "0.000", "0.000", "0.000"]);
+    expect(cards[6]!.inert).toBe(true);
+    expect(cards[6]!.style.transform).toBe("");
+
+    const farCard = cards[39]!;
+    const farSlot = farCard.parentElement!;
+    const inertWrite = vi.fn();
+    Object.defineProperty(farCard, "inert", { get: () => true, set: inertWrite });
+    const farAttributes = vi.spyOn(farSlot, "toggleAttribute");
+    const styleWrites = vi.spyOn(CSSStyleDeclaration.prototype, "setProperty");
+
+    scroll(firstDock + 6 * STRIDE);
+    time(1600);
+    expect(isHidden(cards[0]!)).toBe(true);
+    expect(cards[6]!.inert).toBe(false);
+    expect(cards[6]!.style.transform).toContain("translate3d");
+    expect(focalId()).toBe("fixture-6");
+    expect(styleWrites.mock.contexts.some((style) => style === farCard.style)).toBe(false);
+    expect(farAttributes).not.toHaveBeenCalled();
+    expect(inertWrite).not.toHaveBeenCalled();
+
+    styleWrites.mockClear();
+    const attributeWrites = vi.spyOn(Element.prototype, "toggleAttribute");
+    scroll(firstDock + 6 * STRIDE);
+    time(48);
+    expect(styleWrites.mock.contexts.some((style) => cards.some((card) => card.style === style))).toBe(false);
+    expect(attributeWrites.mock.contexts.some((element) => cards.some((card) => card.parentElement === element))).toBe(false);
+    expect(inertWrite).not.toHaveBeenCalled();
+  });
+
+  it("keeps the next card in the focus order of a short, wide fan while culling farther slots", async () => {
+    mockFanGeometry(280);
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([
+      paper, article, { ...paper, canonical_key: "third-card", hot_score: -1 },
+    ]));
+    await render();
+    expect(folio(1).inert).toBeFalsy();
+    expect(folio(1).parentElement?.hasAttribute("data-fan-hidden")).toBe(false);
+    expect(folio(1).querySelector<HTMLElement>("[data-fan-focus]")?.tabIndex).toBe(0);
+    expect(folio(2).inert).toBe(true);
+  });
+
+  it("smoothly returns to the top without dropping the active interest or replacing the list", async () => {
+    vi.useFakeTimers();
+    mockFanGeometry();
+    const other = { ...paper, canonical_key: "different-topic", topics: ["systems"] };
+    const getFeed = vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article, other]));
+    const activeInterest = "astronomy";
+    await render({ activeInterest });
+    const originalList = list();
+    const scrollTo = mockScrollTo();
+    scroll(firstDock + STRIDE);
+    time(1500);
+    expect(focalId()).toBe(article.canonical_key);
+    await render({ activeInterest, scrollToTopRequest: 1 });
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: "smooth" });
+    time(1500);
+    expect(focalId()).toBe(paper.canonical_key);
+    expect(onScrollStateChange).toHaveBeenLastCalledWith("top");
+    expect(list()).toBe(originalList);
+    expect(list().children).toHaveLength(2);
+    expect(getFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the focal card and pixel anchor when a page appends and that card is enriched", async () => {
+    vi.useFakeTimers();
+    mockFanGeometry();
+    const tail = { ...paper, canonical_key: "third", title: "Third paper", title_zh: null, tldr_zh: null, hot_score: -1 };
+    const next = { ...paper, canonical_key: "fourth", title: "Fourth paper", hot_score: -2 };
+    const getFeed = vi.spyOn(api, "getDiscoverFeed")
+      .mockResolvedValueOnce(feedResponse([paper, article, tail], { has_more: true, total_count: 4 }))
+      .mockResolvedValueOnce(feedResponse([next], { offset: 3, total_count: 4 }));
+    await render();
+    const bottom = firstDock + STRIDE * 2;
+    scroll(bottom);
+    time(1500);
+    expect(focalId()).toBe(tail.canonical_key);
+    const originalFolio = folio(2);
+    const pagination = host.querySelector<HTMLElement>(".pf-discover-load-more")!;
+    expect(list().contains(pagination)).toBe(false);
+    await act(async () => pagination.click());
+    expect(getFeed).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 3 }), expect.any(AbortSignal));
+    expect(folio(3).dataset.fanCard).toBe(next.canonical_key);
+    expect(focalId()).toBe(tail.canonical_key);
+    expect(canvas().scrollTop).toBe(bottom);
+
+    const transform = originalFolio.style.transform;
+    await render({ enrichmentByKey: { [tail.canonical_key]: {
+      title_zh: "实时富化的论文标题", tldr_zh: "实时富化的摘要", abstract_zh: null, tags: [],
+      relevance_score: null, relevance_reason: null, profile_hash: "test",
+    } } });
+    expect(folio(2)).toBe(originalFolio);
+    expect(originalFolio.querySelector("[data-live-enriched]")?.textContent).toBe("实时富化的论文标题");
+    expect(originalFolio.querySelector(".pf-discover-tldr")?.textContent).toBe("实时富化的摘要");
+    expect(originalFolio.style.transform).toBe(transform);
+    expect(focalId()).toBe(tail.canonical_key);
+    expect(canvas().scrollTop).toBe(bottom);
+
+    await render({ activeInterest: "astronomy" });
+    expect(canvas().scrollTop).toBe(0);
+    expect(focalId()).toBe(paper.canonical_key);
+  });
+
+  it("cancels hover intent for the preview and blocks parting while an overlay is open", async () => {
+    vi.useFakeTimers();
+    mockFanGeometry();
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    const lower = folio(1);
+    const pointAtLowerCard = () => act(() => {
+      const event = new MouseEvent("pointermove", { bubbles: true, clientX: 100, clientY: 500 });
+      Object.defineProperty(event, "pointerType", { value: "mouse" });
+      lower.dispatchEvent(event);
+    });
+    const parted = () => lower.parentElement?.hasAttribute("data-parted");
+    pointAtLowerCard();
+    time(40);
+    await render({ selectedPreviewKey: paper.canonical_key });
+    time(500);
+    expect(parted()).toBe(false);
+
+    await render({ interactionPaused: true });
+    pointAtLowerCard();
+    time(500);
+    expect(parted()).toBe(false);
+
+    await render();
+    pointAtLowerCard();
+    time(500);
+    expect(parted()).toBe(true);
+    expect(lower.style.getPropertyValue("--pf-fan-light-x")).toBe("");
+  });
+});
