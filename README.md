@@ -11,7 +11,7 @@
   <h3>读英文论文，不必再和双栏 PDF 死磕。</h3>
 
   <p>
-    中英双语精读 · 公式零乱码 · Tufte 边注 · 双栏对照 PDF · 本地 AI 问答
+    中英双语精读 · 公式零乱码 · 侧边批注 · 双栏对照 PDF · 本地 AI 问答
   </p>
 
   <p>
@@ -24,7 +24,7 @@
 
   <p>
     <strong><a href="https://paperflow.nowlab.app">直接在线读 ↗</a></strong> &nbsp;·&nbsp;
-    <a href="#本地跑起来">30 秒本地部署</a> &nbsp;·&nbsp;
+    <a href="#本地跑起来">AI 一键安装</a> &nbsp;·&nbsp;
     <a href="https://github.com/chiron-xu/paperflow-library">社区论文库</a> &nbsp;·&nbsp;
     <a href="./docs/README.md">文档</a>
   </p>
@@ -35,7 +35,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.webp" />
-      <img src=".github/assets/hero-light.webp" alt="PaperFlow 双语精读实景：DeepSeek-V4 核心贡献卡片、完整 KaTeX 公式与右侧边注" width="100%" />
+      <img src=".github/assets/hero-light.webp" alt="PaperFlow 双语精读实景：DeepSeek-V4 核心贡献卡片、完整公式与右侧批注" width="100%" />
     </picture>
   </a>
 
@@ -52,11 +52,11 @@
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-library-dark.webp" />
         <source media="(prefers-color-scheme: light)" srcset=".github/assets/feat-library-light.webp" />
-        <img src=".github/assets/feat-library-light.webp" alt="PaperFlow 2.5D 堆叠书库" width="100%" />
+        <img src=".github/assets/feat-library-light.webp" alt="PaperFlow 书库卡片预览" width="100%" />
       </picture>
       <br />
       <strong>一眼挑出值得读的</strong><br />
-      <sub>机构标、校准打分、正文原图预览直接摊在卡片上，不用再对着一堆 <code>2501.12948.pdf</code> 猜内容。</sub>
+      <sub>机构、推荐评分、核心摘要和原图预览直接摊在卡片上，不用逐篇点开 PDF 才能判断值不值得读。</sub>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -66,7 +66,7 @@
       </picture>
       <br />
       <strong>要核对原排版？一键切双语 PDF</strong><br />
-      <sub>接了 BabelDOC 生成原版+中文双栏对照 PDF，表格附录一毫不差，1 MiB 分片按页秒出。</sub>
+      <sub>保留原论文双栏排版，中英对照随时切换，核对表格、公式和附录不走样。</sub>
     </td>
   </tr>
 </table>
@@ -75,7 +75,7 @@
 
 ### 本地版：带上下文 AI 助手，私有论文不上云
 
-填上你自己的模型 API（OpenAI 兼容都行），拖进 arXiv / DOI / 本地 PDF 自动精译。看不懂的公式和段落直接圈出来追问，所有高亮、笔记和私密论文全留在本地 SQLite。
+填上你自己的模型 API（兼容主流 OpenAI 格式接口），拖进 arXiv 链接、DOI 或本地 PDF 自动精译。看不懂的公式和段落直接圈出来追问，高亮、笔记和私密论文全部留在自己电脑本地，绝不上传。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-workbench-dark.webp" />
@@ -87,7 +87,7 @@
 
 ## 先白嫖着读（免登录，免配 Key）
 
-点下面任意一篇直接进阅读器，划线、笔记和阅读进度存在浏览器本地 IndexedDB，随时导出 JSON 带走：
+点下面任意一篇直接进阅读器，划线、笔记和阅读进度自动保存在浏览器本地，随时导出带走：
 
 | 论文 | 年份 | arXiv | 入口 |
 | :--- | :---: | :---: | :--- |
@@ -101,25 +101,23 @@
 
 ## 本地跑起来
 
-不折腾 Docker，正式版自带校验好的预构建前端包，连 Node 都不用装：
+把下面这段话直接发给 **Claude Code / Codex / Cursor** 等 AI 助手，让它替你装好并启动：
+
+```text
+请按 https://github.com/chiron-xu/paperflow 中的 docs/install-for-ai.md 在本机安装并启动 PaperFlow。
+使用最新正式 Release 版本，完成后在 127.0.0.1:8765 启动并验证服务就绪。
+把本地访问地址发给我即可，模型 API Key 留给我自己在设置页填。
+```
+
+启动后打开 `http://127.0.0.1:8765`，进右上角 **设置** 填好自己的 API Key 就能解析新论文。
+
+<details>
+<summary><strong>习惯自己敲命令？3 行直接启动</strong></summary>
 
 ```bash
 git clone --branch v0.1.0 --depth 1 https://github.com/chiron-xu/paperflow.git
 cd paperflow
 ./start.sh --open
-```
-
-跑完自动打开 `http://127.0.0.1:8765`，进右上角 **设置** 填好自己的 API Key 就能解析新论文。
-
-<details>
-<summary><strong>懒得敲命令？把这 5 行丢给 Claude Code / Codex / Cursor 让它自己装</strong></summary>
-
-```text
-请按 https://github.com/chiron-xu/paperflow 中的 docs/install-for-ai.md 在本机安装 PaperFlow。
-拉取最新正式 Release 标签并使用经校验的预构建前端包。
-如缺少 uv 请自动安装，随后运行 ./start.sh --check-only 检查环境。
-在 127.0.0.1:8765 启动服务并验证 GET /api/health 返回正常。
-返回可访问地址，模型 API Key 留给我自己在设置页填写。
 ```
 
 </details>
@@ -129,11 +127,11 @@ cd paperflow
 
 | 项 | 在线版 (`paperflow.nowlab.app`) | 本地版 (`127.0.0.1:8765`) |
 | :--- | :---: | :---: |
-| 双语精读、双语 PDF、划线与笔记 | 浏览器 IndexedDB + JSON 导出 | 本地 SQLite |
-| 免登录、免配 API Key | 是 | 拉取社区论文免配 |
+| 双语精读、双语 PDF、划线与笔记 | 浏览器本地保存，支持导出 | 本机持久化保存 |
+| 免登录、免配 API Key | 是 | 导入社区论文免配 |
 | 解析新 arXiv / DOI / 私有 PDF | — | 是（自带 API） |
 | 段落与公式上下文 AI 问答、术语表 | — | 是 |
-| 一键拉取 &amp; 投稿社区论文库 | 直接看 | 是 |
+| 一键导入 &amp; 分享至社区论文库 | 直接看 | 是 |
 
 </details>
 
@@ -143,8 +141,8 @@ cd paperflow
 
 配套社区库 **[`chiron-xu/paperflow-library`](https://github.com/chiron-xu/paperflow-library)** 专门解决重复花钱解析的问题：
 
-- **社区已有？1 秒白嫖导入**：粘贴 arXiv 链接时若社区库已有高质量成品，直接免费秒拉到本地，你的笔记和 AI 对话照旧只留在自己电脑里。
-- **自己新翻的？一键 PR 共享**：公开论文点一下即可发起 GitHub PR，走完自动脱敏校验 + AI 质检后直接上线公开站。
+- **社区已有？1 秒直接导入**：粘贴论文链接时如果社区库已有现成精读版，直接免费拉到本地阅读，你的笔记和 AI 对话照旧只留在自己电脑里。
+- **自己新翻的？一键分享**：公开论文解析完点一下分享，通过自动脱敏和质量审核后就能上线公开站，帮后面的人省一遍 Token。
 
 <br />
 
