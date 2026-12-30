@@ -27,7 +27,7 @@ async function download(slug: string, revision: string, variant: string, env: En
   if (!isSlug(slug) || !REVISION.test(revision) || (variant !== "origin" && variant !== "dual")) {
     throw new HttpError(400, "invalid download path");
   }
-  const base = new URL(env.B2_PUBLIC_BUCKET_BASE_URL);
+  const base = new URL(env.PUBLIC_BUCKET_BASE_URL);
   if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) {
     throw new HttpError(503, "invalid public bucket configuration");
   }
@@ -149,8 +149,8 @@ async function presign(request: Request, env: Env, headers: Headers) {
   const token = bearerToken(request);
   const { files, totalBytes } = await validatePresign(await readJson(request, 400));
   const minAge = configInteger(env.MIN_ACCOUNT_AGE_DAYS, 7, 0);
-  const userLimit = configInteger(env.MAX_SUBMISSIONS_PER_USER_DAY, 3);
-  const ipLimit = configInteger(env.MAX_SUBMISSIONS_PER_IP_DAY, 10);
+  const userLimit = configInteger(env.MAX_SUBMISSIONS_PER_USER_DAY, 30);
+  const ipLimit = configInteger(env.MAX_SUBMISSIONS_PER_IP_DAY, 60);
   const globalLimit = configInteger(env.MAX_GLOBAL_DAILY_BYTES, 1610612736);
 
   const user = await githubUser(token);

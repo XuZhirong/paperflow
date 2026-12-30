@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, quote_from_bytes, unquote_to_bytes, urlsplit
 
 import httpx
 
@@ -168,20 +168,39 @@ def plan(seed: Path, library: Path) -> tuple[list[Upload], list[Manifest], Uploa
     return uploads, manifests, catalog
 
 
-class B2:
-    def __init__(self, client: httpx.Client, host: str, region: str, bucket: str, key_id: str, app_key: str):
+def parse_endpoint(value: str) -> httpx.URL:
+    error = "S3_ENDPOINT must be an HTTPS URL without credentials, query, or fragment"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value) or any(ch in value for ch in "?#\\"):
+        raise ValueError(error)
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.port == 0):
+            raise ValueError(error)
+        return httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError(error) from None
+
+
+class S3Publisher:
+    def __init__(self, client: httpx.Client, endpoint: str, region: str, bucket: str,
+                 access_key_id: str, secret_access_key: str):
         self.client = client
-        self.host = host
+        self.endpoint = parse_endpoint(endpoint)
+        self.host = self.endpoint.netloc.decode("ascii")
+        # Preserve escaped separators in an endpoint's path prefix while signing its canonical URI.
+        self.path_prefix = "/".join(quote_from_bytes(unquote_to_bytes(segment), safe="-_.~")
+                                    for segment in self.endpoint.raw_path.rstrip(b"/").split(b"/"))
         self.region = region
         self.bucket = bucket
-        self.key_id = key_id
-        self.app_key = app_key
+        self.access_key_id = access_key_id
+        self.secret_access_key = secret_access_key
 
     def _request(self, method: str, upload: Upload, content=None):
         now = datetime.now(timezone.utc)
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         date = stamp[:8]
-        path = quote(f"/{self.bucket}/{upload.key}", safe="/-_.~")
+        path = self.path_prefix + quote(f"/{self.bucket}/{upload.key}", safe="/-_.~")
         digest = upload.sha256 if method == "PUT" else hashlib.sha256(b"").hexdigest()
         headers = {"host": self.host, "x-amz-content-sha256": digest, "x-amz-date": stamp}
         if method == "PUT":
@@ -196,15 +215,16 @@ class B2:
         canonical = "\n".join((method, path, "", canonical_headers, signed_headers, digest))
         scope = f"{date}/{self.region}/s3/aws4_request"
         to_sign = "\n".join(("AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
-        key = f"AWS4{self.app_key}".encode()
+        key = f"AWS4{self.secret_access_key}".encode()
         for part in (date, self.region, "s3", "aws4_request"):
             key = hmac.digest(key, part.encode(), "sha256")
         signature = hmac.new(key, to_sign.encode(), "sha256").hexdigest()
         headers["authorization"] = (
-            f"AWS4-HMAC-SHA256 Credential={self.key_id}/{scope}, "
+            f"AWS4-HMAC-SHA256 Credential={self.access_key_id}/{scope}, "
             f"SignedHeaders={signed_headers}, Signature={signature}"
         )
-        return self.client.request(method, f"https://{self.host}{path}", headers=headers, content=content)
+        url = self.endpoint.copy_with(raw_path=path.encode("ascii"))
+        return self.client.request(method, url, headers=headers, content=content, follow_redirects=False)
 
     def upload(self, upload: Upload, skip_existing: bool) -> bool:
         if skip_existing:
@@ -216,12 +236,12 @@ class B2:
                         and cache_control == upload.cache_control.replace(" ", "")):
                     return False
             elif remote.status_code != 404:
-                raise RuntimeError(f"B2 HEAD {upload.key}: HTTP {remote.status_code}")
+                raise RuntimeError(f"S3 HEAD {upload.key}: HTTP {remote.status_code}")
 
         with upload.path.open("rb") as source:
             response = self._request("PUT", upload, iter(lambda: source.read(1024 * 1024), b""))
         if response.status_code != 200:
-            raise RuntimeError(f"B2 PUT {upload.key}: HTTP {response.status_code}")
+            raise RuntimeError(f"S3 PUT {upload.key}: HTTP {response.status_code}")
         return True
 
 
@@ -247,7 +267,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seed_dir", type=Path)
     parser.add_argument("library_dir", type=Path)
-    parser.add_argument("--skip-existing", action="store_true", help="Skip matching B2 objects and metadata")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip matching S3 objects and metadata")
     parser.add_argument("--dry-run", action="store_true", help="Verify all seed hashes and print the upload plan")
     args = parser.parse_args()
     try:
@@ -260,23 +280,24 @@ def main() -> None:
             print(f"Would upload {catalog.key} ({catalog.size} bytes)")
             return
 
-        endpoint = os.environ.get("B2_S3_ENDPOINT", "")
-        region = os.environ.get("B2_S3_REGION", "")
-        bucket = os.environ.get("B2_PUBLIC_BUCKET", PUBLIC_BUCKET)
-        key_id = os.environ.get("B2_PUBLIC_KEY_ID", "")
-        app_key = os.environ.get("B2_PUBLIC_APP_KEY", "")
-        if (not key_id or not app_key or not re.fullmatch(r"[a-z0-9-]+", region)
-                or endpoint.rstrip("/") != f"https://s3.{region}.backblazeb2.com"
-                or not re.fullmatch(r"[a-z0-9-]{6,63}", bucket)):
-            parser.error("set B2_S3_ENDPOINT, B2_S3_REGION, B2_PUBLIC_KEY_ID, and B2_PUBLIC_APP_KEY")
+        endpoint = os.environ.get("S3_ENDPOINT", "")
+        region = os.environ.get("S3_REGION", "")
+        bucket = os.environ.get("PUBLIC_BUCKET", PUBLIC_BUCKET)
+        access_key_id = os.environ.get("PUBLIC_S3_ACCESS_KEY_ID", "")
+        secret_access_key = os.environ.get("PUBLIC_S3_SECRET_ACCESS_KEY", "")
+        if not endpoint or not region or not access_key_id or not secret_access_key:
+            parser.error("set S3_ENDPOINT, S3_REGION, PUBLIC_S3_ACCESS_KEY_ID, and PUBLIC_S3_SECRET_ACCESS_KEY")
+        if (not re.fullmatch(r"[a-z0-9-]+", region) or ".." in bucket
+                or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)):
+            parser.error("invalid S3_REGION or PUBLIC_BUCKET")
         with httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False) as client:
-            b2 = B2(client, f"s3.{region}.backblazeb2.com", region, bucket, key_id, app_key)
+            publisher = S3Publisher(client, endpoint, region, bucket, access_key_id, secret_access_key)
             for upload in uploads:
-                action = "Uploaded" if b2.upload(upload, args.skip_existing) else "Skipped"
+                action = "Uploaded" if publisher.upload(upload, args.skip_existing) else "Skipped"
                 print(f"{action} {upload.key}")
             for manifest in manifests:
                 copy_manifest(manifest)
-            action = "Uploaded" if b2.upload(catalog, args.skip_existing) else "Skipped"
+            action = "Uploaded" if publisher.upload(catalog, args.skip_existing) else "Skipped"
             print(f"{action} {catalog.key}")
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"Seed upload failed: {exc}\n")

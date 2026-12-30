@@ -7,8 +7,8 @@ const NOW = "2026-12-30T10:00:00Z";
 const ORIGIN = "https://paperflow.nowlab.app";
 const DEV_ORIGIN = "https://paperflow-dev.nowlab.app";
 const GATEWAY = "https://paperflow-api.nowlab.app";
-const S3 = "https://s3.us-west-004.backblazeb2.com/nowlab-paperflow-staging";
-const B2 = "https://f004.backblazeb2.com/file/nowlab-paperflow";
+const S3 = "https://46d21b8e596fa5c1b662926e734a5491.r2.cloudflarestorage.com/nowlab-paperflow-staging";
+const PUBLIC_BUCKET_URL = "https://paperflow-cdn.nowlab.app";
 const CLIENT_IP = "198.51.100.42";
 const REV = "012345abcdef";
 const SLUG = "arxiv_2512.12345";
@@ -32,12 +32,12 @@ const INDEX = {
 };
 const env = (get: unknown, put: unknown): Env => ({
   ALLOWED_ORIGINS: ORIGIN,
-  B2_PUBLIC_BUCKET_BASE_URL: B2,
-  B2_S3_ENDPOINT: new URL(S3).origin,
-  B2_S3_REGION: "us-west-004",
-  B2_STAGING_BUCKET: "nowlab-paperflow-staging",
-  B2_STAGING_KEY_ID: "example-key-id",
-  B2_STAGING_APP_KEY: "example-signing-key",
+  PUBLIC_BUCKET_BASE_URL: PUBLIC_BUCKET_URL,
+  S3_ENDPOINT: new URL(S3).origin,
+  S3_REGION: "auto",
+  STAGING_BUCKET: "nowlab-paperflow-staging",
+  STAGING_S3_ACCESS_KEY_ID: "example-key-id",
+  STAGING_S3_SECRET_ACCESS_KEY: "example-signing-key",
   PREVIEW_HMAC_SECRET: "preview-secret-for-tests",
   INTERNAL_CI_SECRET: "internal-secret-for-tests",
   SUBMISSION_LIMITS: { get, put } as KVNamespace,
@@ -167,7 +167,7 @@ describe("route boundaries and PDF downloads", () => {
     } }));
     const result = await request(`/download/${SLUG}/${REV}/${variant}`);
     expect(result.status).toBe(200);
-    expect(calledRequest(0).url).toBe(`${B2}/published/${SLUG}/${REV}/${variant}.pdf`);
+    expect(calledRequest(0).url).toBe(`${PUBLIC_BUCKET_URL}/published/${SLUG}/${REV}/${variant}.pdf`);
     expect(calledRequest(0).headers.get("Authorization")).toBeNull();
     expect(calledRequest(0).redirect).toBe("manual");
     expect(result.headers.get("Content-Disposition")).toBe(`attachment; filename="${SLUG}_${variant}.pdf"`);
@@ -453,7 +453,7 @@ function independentlySign(url: URL, headers: Record<string, string>) {
   const wire = ["PUT", url.pathname, query, canonical, names, values.get("x-amz-content-sha256")].join("\n");
   const toSign = ["AWS4-HMAC-SHA256", timestamp, scope, createHash("sha256").update(wire).digest("hex")].join("\n");
   const key = scope!.split("/").reduce((key, part) => createHmac("sha256", key).update(part).digest(),
-    Buffer.from(`AWS4${settings.B2_STAGING_APP_KEY}`));
+    Buffer.from(`AWS4${settings.STAGING_S3_SECRET_ACCESS_KEY}`));
   return createHmac("sha256", key).update(toSign).digest("hex");
 }
 
@@ -488,6 +488,7 @@ describe("presign", () => {
       });
       const url = new URL(upload.url);
       expect(url.origin + url.pathname).toBe(`${S3}/staging/${result.staging_id}/${file.path}`);
+      expect(url.searchParams.get("X-Amz-Credential")).toMatch(/\/auto\/s3\/aws4_request$/);
       expect(url.searchParams.get("X-Amz-Expires")).toBe("900");
       const signature = url.searchParams.get("X-Amz-Signature");
       expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host;x-amz-content-sha256");
@@ -562,8 +563,8 @@ describe("presign", () => {
   });
 
   test.each([
-    [USER_KEY, "3", 429],
-    [IP_KEY, "10", 429],
+    [USER_KEY, "30", 429],
+    [IP_KEY, "60", 429],
     [GLOBAL_KEY, "1610612687", 429],
     [USER_KEY, "invalid", 503],
   ])("enforces the daily budget and rejects corrupt counters %#", async (key, value, status) => {
@@ -590,6 +591,15 @@ describe("presign", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
+  test("allows the final submission within the default user and IP limits", async () => {
+    const counts = new Map([[USER_KEY, "29"], [IP_KEY, "59"]]);
+    get.mockImplementation(async (key) => counts.get(key) ?? null);
+    readyGitHub();
+    expect((await post(path, SUBMISSION)).status).toBe(200);
+    expect(put).toHaveBeenCalledWith(USER_KEY, "30", { expirationTtl: 86400 });
+    expect(put).toHaveBeenCalledWith(IP_KEY, "60", { expirationTtl: 86400 });
+  });
+
   test("fails closed when the Cloudflare IP header is missing and ignores forwarded IPs", async () => {
     readyGitHub();
     const result = await request(path, {
@@ -605,12 +615,12 @@ describe("presign", () => {
 
   test("charges only after configuration and signing succeed, and fails closed on KV writes", async () => {
     readyGitHub();
-    settings.B2_S3_ENDPOINT = "http://invalid";
+    settings.S3_ENDPOINT = "http://invalid";
     expect((await post(path, SUBMISSION)).status).toBe(502);
     expect(put).not.toHaveBeenCalled();
 
     readyGitHub();
-    settings.B2_S3_ENDPOINT = new URL(S3).origin;
+    settings.S3_ENDPOINT = new URL(S3).origin;
     put.mockRejectedValueOnce(new Error("KV write limit"));
     const result = await post(path, SUBMISSION);
     expect(result.status).toBe(503);

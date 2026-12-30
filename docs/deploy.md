@@ -6,129 +6,113 @@ PaperFlow shares the Cloudflare Free zone `nowlab.app` with other applications. 
 | --- | --- | --- |
 | Web | `paperflow.nowlab.app` | Cloudflare Pages project `paperflow-web` |
 | API | `paperflow-api.nowlab.app` | Cloudflare Worker `paperflow-api` |
-| CDN | `paperflow-cdn.nowlab.app` | Proxied CNAME to the B2 Friendly host |
+| CDN | `paperflow-cdn.nowlab.app` | Cloudflare R2 Custom Domain on bucket `nowlab-paperflow` |
 | Optional development | `paperflow-dev.nowlab.app` | Development only |
 
 Use only these first-level hosts. Leave the apex and the reserved names `www`, `api`, `cdn`, `auth`, `docs`, and `status` under zone governance. Full (strict) TLS, Always Use HTTPS, Bot Fight Mode, and other zone-wide settings belong to the platform. PaperFlow checks that SSL is already `strict` using a read-only request.
 
-PaperFlow uses zero Transform Rules and one Cache Rule. Include the full B2 path in `PUBLIC_DATA_URL` so public catalog, bundle, asset, and PDF reads go straight to the CDN. The Worker handles submissions, authenticated previews, and explicit PDF downloads.
+PaperFlow uses zero Transform Rules and one Cache Rule. Public catalog, bundle, asset, and PDF reads go directly through `https://paperflow-cdn.nowlab.app/published/...` backed by Cloudflare R2 and edge caching. The Worker handles submissions, authenticated previews, and explicit PDF downloads.
 
-## 1. Backblaze B2
+## 1. Cloudflare R2
 
-Create two buckets in the same B2 account: public `nowlab-paperflow` and private `nowlab-paperflow-staging`. Record the public bucket's Friendly host, such as `f004.backblazeb2.com`, and the account's S3 endpoint and region.
+Create the buckets in the NowLab account. Attach `paperflow-cdn.nowlab.app` under **Settings → Custom Domains** for `nowlab-paperflow`. R2 creates the DNS record as part of the attachment. Keep `r2.dev` disabled and paste [the public CORS policy](../infra/deploy/r2-public-cors.json) into the bucket's CORS editor. [R2 custom domains](https://developers.cloudflare.com/r2/buckets/public-buckets/#custom-domains), [R2 CORS](https://developers.cloudflare.com/r2/buckets/cors/)
 
-From the repository root, use the B2 CLI with credentials authorized to update these two buckets.
+Keep `nowlab-paperflow-staging` private with Custom Domains and `r2.dev` disabled. Expire objects under `staging/` and `preview-index/` after five days. Abort incomplete multipart uploads under `staging/` after one day. [R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
 
-```sh
-b2 bucket update \
-  --cors-rules "$(cat infra/deploy/b2-public-cors.json)" \
-  --bucket-info "$(cat infra/deploy/b2-public-bucket-info.json)" \
-  nowlab-paperflow allPublic
-b2 bucket update \
-  --lifecycle-rules "$(cat infra/deploy/b2-staging-lifecycle.json)" \
-  nowlab-paperflow-staging allPrivate
-```
+Use S3 endpoint `https://46d21b8e596fa5c1b662926e734a5491.r2.cloudflarestorage.com` and region `auto`. Create bucket-scoped R2 API tokens with Object Read & Write permissions for these operations:
 
-The public bucket allows browser reads from any origin via `b2_download_file_by_name`. It permits `range`, `if-none-match`, and `origin`, exposes `accept-ranges`, `content-length`, `content-range`, and `etag`, and sets the CORS max age to 3600 seconds. Its Bucket Info is `{"cache-control": "public, max-age=86400"}`. The staging lifecycle hides objects under `staging/` and `preview-index/` after five days and deletes hidden versions one day later.
+| Use | Bucket scope |
+| --- | --- |
+| Worker staging and library preview/cleanup | `nowlab-paperflow-staging` |
+| Seed uploader | `nowlab-paperflow` |
+| Library cross-bucket publisher | Both buckets |
 
-Create separate bucket-scoped keys for the Worker, seeder, preview gate, and publisher. Give each key the permissions needed for its own operations. Keep the staging bucket private.
+## 2. Cloudflare Zone Cache Rule
 
-## 2. Cloudflare CDN
-
-Scope `CLOUDFLARE_API_TOKEN` to the NowLab zone. It needs zone and SSL settings read access, DNS and Cache Rules write access, and Transform Rules write access for removing obsolete PaperFlow rules. Use the Friendly host from B2 in both commands.
+Scope `CLOUDFLARE_API_TOKEN` to the NowLab zone with zone and SSL settings read access and Cache Rules edit access. Transform Rules edit access is required for obsolete-rule cleanup.
 
 ```sh
-.venv/bin/python infra/deploy/setup_cloudflare_zone.py --b2-friendly-host f004.backblazeb2.com --dry-run
-.venv/bin/python infra/deploy/setup_cloudflare_zone.py --b2-friendly-host f004.backblazeb2.com
+.venv/bin/python infra/deploy/setup_cloudflare_zone.py --dry-run
+.venv/bin/python infra/deploy/setup_cloudflare_zone.py
 ```
 
-The script verifies the zone, account, and current SSL mode before writing. It reconciles a proxied `paperflow-cdn.nowlab.app` CNAME to the Friendly host with automatic TTL (`1`) and comment `app:paperflow`. Resolve ownership conflicts with the platform owner before applying. If the optional development host is used as an alternate CDN, `--cdn-host paperflow-dev.nowlab.app` moves the single cache rule to that host. Keep the production hostname for production deployments.
-
-The single enabled Cache Rule is `paperflow_cache_json`, described as `[paperflow] Cache JSON on paperflow-cdn`. Its expression is:
+The script checks the zone, account, and `Full (strict)` SSL mode read-only, then reconciles `paperflow_cache_json` (`[paperflow] Cache JSON on paperflow-cdn`):
 
 ```text
 (http.host eq "paperflow-cdn.nowlab.app" and http.request.uri.path.extension eq "json")
 ```
 
-The action is `set_cache_settings` with `{"cache": true, "edge_ttl": {"mode": "respect_origin"}, "browser_ttl": {"mode": "respect_origin"}}`. The script reconciles individual rules. It removes only obsolete refs beginning with `paperflow_` in the Transform and Cache phases. Preserve rules owned by every other application. [Cloudflare Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
+The rule enables caching and respects the origin's edge and browser TTLs. Cleanup targets obsolete `paperflow_*` refs in the Transform and Cache phases. If the R2 bucket is attached to `paperflow-dev.nowlab.app`, pass that hostname with `--cdn-host` to move the single rule there.
 
 ## 3. Worker and GitHub
 
-Use a GitHub OAuth App with Device Flow enabled and configure the local app's `PAPERFLOW_GITHUB_OAUTH_CLIENT_ID`. Create a GitHub App with repository Contents and Pull requests read/write access. Install it only on `XuZhirong/paperflow-library`, and require the library's Layer 1 check on `main`.
+Create a GitHub OAuth App (`PaperFlow`) with Device Flow enabled (`PAPERFLOW_GITHUB_OAUTH_CLIENT_ID`). Create a GitHub App (`paperflow-submissions`) with repository Contents and Pull requests read/write access, Webhook disabled, installed only on `XuZhirong/paperflow-library`, and require the library's Layer 1 check on `main`.
 
-From `infra/gateway-worker` with Node.js 22.12 or later, create a local Wrangler config on first deployment.
+From `infra/gateway-worker` with Node.js 22.12 or later, copy `wrangler.toml.example` to untracked `wrangler.toml`, fill in the `SUBMISSION_LIMITS` KV ID, GitHub App ID, and installation ID, and push secrets:
 
 ```sh
 cp wrangler.toml.example wrangler.toml
 npm ci
-npx wrangler login
-npx wrangler kv namespace create SUBMISSION_LIMITS
-```
-
-Fill in the KV ID, GitHub App ID and installation ID, and the B2 S3 endpoint and region. Replace the `f000` placeholder in `B2_PUBLIC_BUCKET_BASE_URL` with the public bucket's Friendly host. The URL ends in `/file/nowlab-paperflow`. Keep the Worker custom domain at `paperflow-api.nowlab.app` with `workers_dev = false` and `preview_urls = false`. Set `ALLOWED_ORIGINS = "https://paperflow.nowlab.app"`. To enable the optional development frontend, append its exact HTTPS origin to the comma-separated list.
-
-```sh
-npx wrangler secret put B2_STAGING_KEY_ID
-npx wrangler secret put B2_STAGING_APP_KEY
+npx wrangler secret put STAGING_S3_ACCESS_KEY_ID
+npx wrangler secret put STAGING_S3_SECRET_ACCESS_KEY
 npx wrangler secret put PREVIEW_HMAC_SECRET
 npx wrangler secret put INTERNAL_CI_SECRET
 npx wrangler secret put GITHUB_APP_PRIVATE_KEY < /path/to/github-app-private-key.pem
 npx wrangler deploy
 ```
 
-Set `WORKER_ORIGIN=https://paperflow-api.nowlab.app` and `PUBLIC_SITE_ORIGIN=https://paperflow.nowlab.app` in the library repository. Set `STAGING_BUCKET=nowlab-paperflow-staging` and `PUBLIC_BUCKET=nowlab-paperflow` with the respective workflow credentials. Share the Worker’s `INTERNAL_CI_SECRET` with the library as `WORKER_INTERNAL_SECRET`, and configure the same `PREVIEW_HMAC_SECRET` in both places.
+The template sets `PUBLIC_BUCKET_BASE_URL=https://paperflow-cdn.nowlab.app`, `STAGING_BUCKET=nowlab-paperflow-staging`, and the R2 `S3_ENDPOINT` and `S3_REGION`. Keep the Worker custom domain at `paperflow-api.nowlab.app` with `workers_dev = false`, `preview_urls = false`, and `ALLOWED_ORIGINS = "https://paperflow.nowlab.app"`. Presign defaults to 30 submissions per GitHub user, 60 per hashed Cloudflare client IP, and 1.5 GiB global staging bytes per UTC day (all configurable via `[vars]`).
 
-Presign defaults to three submissions per GitHub user, ten per Cloudflare client IP, and 1.5 GiB of allocated staging bytes per UTC day. The IP key stores a SHA-256 digest with a 24-hour TTL. Schema validation and GitHub account validation precede quota reads and writes. Presign returns 503 if `CF-Connecting-IP` is unavailable. The three KV writes are eventually consistent and non-transactional, so limits are best effort during concurrent requests.
+In `XuZhirong/paperflow-library`, configure:
+- Variables: `WORKER_ORIGIN=https://paperflow-api.nowlab.app`, `PUBLIC_SITE_ORIGIN=https://paperflow.nowlab.app`, `S3_ENDPOINT=https://46d21b8e596fa5c1b662926e734a5491.r2.cloudflarestorage.com`, `S3_REGION=auto`, `SUBMISSION_APP_LOGIN=<app-slug>[bot]`, `AUTO_MERGE_ENABLED=false`
+- Secrets: `WORKER_INTERNAL_SECRET`, `PREVIEW_HMAC_SECRET`, and scoped R2 S3 keys (`PREVIEW_S3_*`, `CLEANUP_S3_*`, `PUBLISH_S3_*`). For optional Cloudflare Workers AI review, set `REVIEW_LLM_BASE_URL=https://api.cloudflare.com/client/v4/accounts/46d21b8e596fa5c1b662926e734a5491/ai/v1`, `REVIEW_LLM_API_KEY`, and `REVIEW_LLM_MODEL=@cf/meta/llama-3.3-70b-instruct-fp8-fast`.
 
 ## 4. Cloudflare Pages
 
-Create the Pages project `paperflow-web` for production branch `main` in the NowLab account. Bind the custom domain `paperflow.nowlab.app` in that project.
+Create the Pages project `paperflow-web` for production branch `main` and bind custom domain `paperflow.nowlab.app`.
 
-Set the following GitHub repository variables for the existing `Public site` workflow:
+Set GitHub repository variables on `XuZhirong/paperflow`:
 
 | Variable | Value |
 | --- | --- |
 | `CLOUDFLARE_PAGES_PROJECT` | `paperflow-web` |
-| `PUBLIC_DATA_URL` | `https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published` |
+| `PUBLIC_DATA_URL` | `https://paperflow-cdn.nowlab.app/published` |
 | `SUBMIT_GATEWAY_URL` | `https://paperflow-api.nowlab.app` |
 
-Set the repository secrets `CLOUDFLARE_ACCOUNT_ID` to the NowLab account ID above and `CLOUDFLARE_API_TOKEN` to a token scoped for Pages deployment. The workflow builds `frontend/dist` with `VITE_APP_MODE=public`, maps the two URLs to `VITE_PUBLIC_DATA_URL` and `VITE_SUBMIT_GATEWAY_URL`, and sets `VITE_GITHUB_REPO` to the repository slug `XuZhirong/paperflow`. Run `Public site` on `main` and check the custom domain points to the production deployment.
+Set repository secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. The `Public site` workflow builds `frontend/dist` with `VITE_APP_MODE=public` and deploys directly to `paperflow-web`.
 
-## 5. Seed the public catalog
+## 5. Seed the Public Catalog
 
-Use a seed directory with `published/catalog.json`, the versioned objects under `published/<slug>/<revision>/`, and `manifests/<slug>/manifest.json`. The manifest file list provides each object's relative path, size, SHA-256, and content type. Set `B2_S3_ENDPOINT`, `B2_S3_REGION`, `B2_PUBLIC_KEY_ID`, and `B2_PUBLIC_APP_KEY` for `nowlab-paperflow`.
+Export the papers intended for publication with `backend.community.seed_export --only ...`. Export `PUBLIC_S3_ACCESS_KEY_ID` and `PUBLIC_S3_SECRET_ACCESS_KEY` from the public bucket's R2 token. The uploader defaults to `PUBLIC_BUCKET=nowlab-paperflow`.
 
 ```sh
 .venv/bin/python infra/deploy/seed_upload.py /path/to/seed /path/to/paperflow-library --dry-run
+S3_ENDPOINT=https://46d21b8e596fa5c1b662926e734a5491.r2.cloudflarestorage.com \
+S3_REGION=auto \
 .venv/bin/python infra/deploy/seed_upload.py /path/to/seed /path/to/paperflow-library --skip-existing
 ```
 
-The seeder verifies each object, installs the manifests in the local library checkout, and uploads the catalog last. It sets catalog `Cache-Control` to `public, max-age=300, stale-while-revalidate=600` and versioned objects to `public, max-age=31536000, immutable`. Before enabling automated publication, verify that the library publisher sends the same catalog policy on subsequent uploads.
+`published/catalog.json` uses `Cache-Control: public, max-age=300, stale-while-revalidate=600` and versioned edition assets use `public, max-age=31536000, immutable`.
 
-## 6. Live verification
+## 6. Live Verification
 
-Use a seeded catalog and substitute the slug and revision of a published PDF for `SLUG/REVISION`. Start command 5 in a second terminal before commands 1–3. Run command 4 after the public-read observation interval because preflights intentionally invoke the Worker.
-
-1. Prime or inspect the catalog at the CDN.
+1. Run the same HEAD request twice from one client. Check the catalog cache policy, the CORS header, and `cf-cache-status: HIT` on the second request.
 
    ```sh
-   curl -fsSI 'https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published/catalog.json'
+   for attempt in 1 2; do
+     curl -fsSI -H 'Origin: https://paperflow.nowlab.app' \
+       'https://paperflow-cdn.nowlab.app/published/catalog.json'
+   done
    ```
 
-2. Repeat immediately from the same client. Look for `cf-cache-status: HIT` and `cache-control: public, max-age=300, stale-while-revalidate=600`.
-
-   ```sh
-   curl -fsSI 'https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published/catalog.json'
-   ```
-
-3. Confirm a published PDF returns `206` and `Content-Range: bytes 0-1023/<size>`.
+2. Check a versioned image or PDF on the CDN for the expected cache and CORS headers.
+3. Check that the first 1024 bytes of a published PDF return `206 Partial Content` and `Content-Range`. Substitute an actual slug and revision.
 
    ```sh
    curl -fsS -D - -o /dev/null -H 'Origin: https://paperflow.nowlab.app' -H 'Range: bytes=0-1023' \
-     'https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published/SLUG/REVISION/origin.pdf'
+     'https://paperflow-cdn.nowlab.app/published/SLUG/REVISION/origin.pdf'
    ```
-
-4. Confirm both endpoints return `204`, the Pages origin, `POST, OPTIONS`, `Authorization, Content-Type`, and max age `86400`.
+4. Check both submission preflights for `204` and `Access-Control-Allow-Origin: https://paperflow.nowlab.app`.
 
    ```sh
    for endpoint in presign pr; do
@@ -139,7 +123,7 @@ Use a seeded catalog and substitute the slug and revision of a published PDF for
    done
    ```
 
-5. Watch `paperflow-api` while running commands 1–3 and opening a paper on Pages. Check the Worker request count in Workers & Pages → `paperflow-api` → Metrics for that interval. Expect zero Worker requests attributable to public reads. The command 4 preflights should appear in the tail after the interval.
+5. Open `https://paperflow.nowlab.app` in Chromium and read a published paper. Check the browser console and network panel for errors. On the Worker Metrics page, confirm zero requests attributable to public reads. Count preflights separately because they intentionally invoke the Worker.
 
    ```sh
    (cd infra/gateway-worker && npx wrangler tail paperflow-api --format pretty)
@@ -147,6 +131,6 @@ Use a seeded catalog and substitute the slug and revision of a published PDF for
 
 ## 7. Rollback
 
-1. Roll back `paperflow-web` to the previous compliant production deployment in Pages. For an API regression, roll back `paperflow-api` to a compliant prior version in Worker Deployments. Keep their custom domains fixed.
-2. To restore the previous CDN origin, rerun the setup script with the previous PaperFlow B2 Friendly host. To withdraw the CDN, remove only the Cache Rule whose ref is `paperflow_cache_json` and the `paperflow-cdn.nowlab.app` CNAME tagged `app:paperflow`. Leave other apps' records, rules, and all zone-wide settings under platform control. Keep the PaperFlow Transform Rule count at zero.
-3. To roll back publication, republish the previous catalog payload with the current 300-second cache policy. Keep versioned objects required by that catalog. If needed, purge only `https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published/catalog.json`. Repeat the live checks for the services still active.
+1. Restore a previous R2-compatible deployment in Pages for `paperflow-web` or Worker Deployments for `paperflow-api`. Keep the custom domains and R2 bindings in place.
+2. To withdraw the CDN, disconnect custom domain `paperflow-cdn.nowlab.app` from R2 bucket `nowlab-paperflow` and remove only Cache Rule ref `paperflow_cache_json`. Preserve all other zone records, rules, and zone-wide settings.
+3. To roll back catalog publication, keep the edition objects referenced by the prior catalog. Re-upload that `published/catalog.json` with `public, max-age=300, stale-while-revalidate=600` and purge only `https://paperflow-cdn.nowlab.app/published/catalog.json`.

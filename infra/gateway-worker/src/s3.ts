@@ -9,22 +9,22 @@ export class StagingBucket {
   private readonly base: string;
 
   constructor(env: Env) {
-    if (!env.B2_STAGING_KEY_ID || !env.B2_STAGING_APP_KEY || !env.B2_S3_REGION) {
+    if (!env.STAGING_S3_ACCESS_KEY_ID || !env.STAGING_S3_SECRET_ACCESS_KEY || !env.S3_REGION) {
       throw new Error("missing staging credentials or region");
     }
     this.signer = new AwsClient({
-      accessKeyId: env.B2_STAGING_KEY_ID,
-      secretAccessKey: env.B2_STAGING_APP_KEY,
+      accessKeyId: env.STAGING_S3_ACCESS_KEY_ID,
+      secretAccessKey: env.STAGING_S3_SECRET_ACCESS_KEY,
       service: "s3",
-      region: env.B2_S3_REGION,
+      region: env.S3_REGION,
     });
-    const endpoint = new URL(env.B2_S3_ENDPOINT);
+    const endpoint = new URL(env.S3_ENDPOINT);
     if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password ||
         endpoint.pathname !== "/" || endpoint.search || endpoint.hash ||
-        !/^[a-z0-9-]{6,63}$/.test(env.B2_STAGING_BUCKET)) {
+        !/^[a-z0-9-]{6,63}$/.test(env.STAGING_BUCKET)) {
       throw new Error("invalid staging endpoint");
     }
-    this.base = `${endpoint.origin}/${env.B2_STAGING_BUCKET}/`;
+    this.base = `${endpoint.origin}/${env.STAGING_BUCKET}/`;
   }
 
   private url(key: string): URL {

@@ -1,12 +1,12 @@
 export interface Env {
   ALLOWED_ORIGINS?: string;
   ALLOWED_PUBLIC_ORIGIN?: string;
-  B2_PUBLIC_BUCKET_BASE_URL: string;
-  B2_S3_ENDPOINT: string;
-  B2_S3_REGION: string;
-  B2_STAGING_BUCKET: string;
-  B2_STAGING_KEY_ID: string;
-  B2_STAGING_APP_KEY: string;
+  PUBLIC_BUCKET_BASE_URL: string;
+  S3_ENDPOINT: string;
+  S3_REGION: string;
+  STAGING_BUCKET: string;
+  STAGING_S3_ACCESS_KEY_ID: string;
+  STAGING_S3_SECRET_ACCESS_KEY: string;
   PREVIEW_HMAC_SECRET: string;
   INTERNAL_CI_SECRET: string;
   SUBMISSION_LIMITS: KVNamespace;

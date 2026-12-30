@@ -44,7 +44,7 @@ flowchart LR
     Local["本地工作台 · React"] --> API["FastAPI · SQLite"]
     API --> Babel["BabelDOC · 双语 PDF"]
     API --> Model["用户配置的模型服务"]
-    API --> Data["公开数据 · B2 / CDN"]
+    API --> Data["公开数据 · Cloudflare R2 / CDN"]
     API --> Gateway["投稿网关 · Cloudflare Worker"]
     Gateway --> Library["paperflow-library · 投稿审核"]
     Library --> Data

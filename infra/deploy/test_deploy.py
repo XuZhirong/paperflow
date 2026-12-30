@@ -1,4 +1,4 @@
-"""Offline Cloudflare reconciliation and B2 publication checks."""
+"""Offline Cloudflare reconciliation and S3 publication checks."""
 
 from copy import deepcopy
 import hashlib
@@ -11,14 +11,14 @@ import unittest
 
 import httpx
 
-from seed_upload import B2, PUBLIC_BUCKET, copy_manifest, plan
+from seed_upload import PUBLIC_BUCKET, S3Publisher, copy_manifest, parse_endpoint, plan
 from setup_cloudflare_zone import (
     ACCOUNT_ID, CACHE_PHASE, CDN_HOST, TRANSFORM_PHASES, ZONE_DOMAIN, ZONE_ID, ZoneAPI, desired_state, reconcile,
 )
 
 HERE = Path(__file__).resolve().parent
 RUNBOOK = HERE.parents[1] / "docs" / "deploy.md"
-B2_HOST = "f004.backblazeb2.com"
+S3_ENDPOINT = "https://46d21b8e596fa5c1b662926e734a5491.r2.cloudflarestorage.com"
 SLUG = "arxiv_2512.12345"
 REVISION = "012345abcdef"
 
@@ -26,7 +26,7 @@ REVISION = "012345abcdef"
 class DeploymentDocsTests(unittest.TestCase):
     def test_pages_documents_the_nowlab_endpoints(self):
         docs = RUNBOOK.read_text()
-        self.assertIn("https://paperflow-cdn.nowlab.app/file/nowlab-paperflow/published", docs)
+        self.assertIn("https://paperflow-cdn.nowlab.app/published", docs)
         self.assertIn("https://paperflow-api.nowlab.app", docs)
         self.assertIn("paperflow.nowlab.app", docs)
         self.assertIn("paperflow-web", docs)
@@ -42,11 +42,15 @@ class DeploymentDocsTests(unittest.TestCase):
         self.assertFalse(template["preview_urls"])
         self.assertEqual(template["routes"], [{"pattern": "paperflow-api.nowlab.app", "custom_domain": True}])
         self.assertEqual(template["vars"]["ALLOWED_ORIGINS"], "https://paperflow.nowlab.app")
-        self.assertEqual(template["vars"]["B2_PUBLIC_BUCKET_BASE_URL"], "https://f000.backblazeb2.com/file/nowlab-paperflow")
-        self.assertEqual(template["vars"]["B2_STAGING_BUCKET"], "nowlab-paperflow-staging")
+        self.assertEqual(template["vars"]["PUBLIC_BUCKET_BASE_URL"], "https://paperflow-cdn.nowlab.app")
+        self.assertEqual(template["vars"]["S3_ENDPOINT"], S3_ENDPOINT)
+        self.assertEqual(template["vars"]["S3_REGION"], "auto")
+        self.assertEqual(template["vars"]["STAGING_BUCKET"], "nowlab-paperflow-staging")
         self.assertEqual(template["vars"]["LIBRARY_REPO_OWNER"], "XuZhirong")
         self.assertEqual(template["vars"]["LIBRARY_REPO_NAME"], "paperflow-library")
-        self.assertEqual(template["vars"]["MAX_SUBMISSIONS_PER_IP_DAY"], "10")
+        self.assertEqual(template["vars"]["MAX_SUBMISSIONS_PER_USER_DAY"], "30")
+        self.assertEqual(template["vars"]["MAX_SUBMISSIONS_PER_IP_DAY"], "60")
+        self.assertEqual(template["vars"]["MAX_GLOBAL_DAILY_BYTES"], "1610612736")
         self.assertIn("wrangler.toml", (worker / ".gitignore").read_text().splitlines())
         docs = RUNBOOK.read_text()
         self.assertLess(docs.index("cp wrangler.toml.example wrangler.toml"), docs.index("npx wrangler deploy"))
@@ -54,11 +58,10 @@ class DeploymentDocsTests(unittest.TestCase):
 
 class ZoneTests(unittest.TestCase):
     def setUp(self):
-        self.state = desired_state(ZONE_DOMAIN, CDN_HOST, B2_HOST)
+        self.state = desired_state(ZONE_DOMAIN, CDN_HOST)
         self.zone = {"id": ZONE_ID, "name": ZONE_DOMAIN, "account": {"id": ACCOUNT_ID}}
         self.ssl = "strict"
         self.rulesets = {}
-        self.records = []
         self.writes = []
 
     def serve(self, request):
@@ -74,15 +77,6 @@ class ZoneTests(unittest.TestCase):
             result = self.zone
         elif path == "/settings/ssl" and method == "GET":
             result = {"value": self.ssl}
-        elif path == "/dns_records" and method == "GET":
-            self.assertEqual(request.url.params["name"], CDN_HOST)
-            result = self.records
-        elif path == "/dns_records" and method == "POST":
-            result = {"id": "cdn", **body}
-            self.records.append(result)
-        elif path == "/dns_records/cdn" and method == "PATCH":
-            result = next(record for record in self.records if record["id"] == "cdn")
-            result.update(body)
         elif path.startswith("/rulesets/phases/") and method == "GET":
             result = self.rulesets.get(path.split("/")[-2])
             if result is None:
@@ -117,10 +111,7 @@ class ZoneTests(unittest.TestCase):
 
     def test_exact_governance_state(self):
         self.assertEqual(self.state["ssl"], {"required": "strict", "read_only": True})
-        self.assertEqual(self.state["dns"], {
-            "type": "CNAME", "name": "paperflow-cdn.nowlab.app", "content": B2_HOST,
-            "proxied": True, "ttl": 1, "comment": "app:paperflow",
-        })
+        self.assertNotIn("dns", self.state)
         self.assertEqual(self.state["rulesets"], {
             **{phase: [] for phase in TRANSFORM_PHASES},
             CACHE_PHASE: [{
@@ -138,19 +129,16 @@ class ZoneTests(unittest.TestCase):
         hosts = [ZONE_DOMAIN, *(f"{name}.{ZONE_DOMAIN}" for name in ("www", "api", "cdn", "auth", "docs", "status"))]
         for host in hosts:
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, "reserved hostname"):
-                desired_state(ZONE_DOMAIN, host, B2_HOST)
+                desired_state(ZONE_DOMAIN, host)
         for host in ("paperflow-cdn.example.com", "a.paperflow-cdn.nowlab.app", "another-app.nowlab.app",
                      "paperflow.nowlab.app", "paperflow-api.nowlab.app"):
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, "the CDN host must"):
-                desired_state(ZONE_DOMAIN, host, B2_HOST)
+                desired_state(ZONE_DOMAIN, host)
         with self.assertRaisesRegex(ValueError, "zone domain"):
-            desired_state("example.com", "paperflow-cdn.example.com", B2_HOST)
-        with self.assertRaisesRegex(ValueError, "B2 friendly"):
-            desired_state(ZONE_DOMAIN, CDN_HOST, f"{B2_HOST}/file/nowlab-paperflow")
+            desired_state("example.com", "paperflow-cdn.example.com")
 
     def test_parameterizes_the_optional_development_host(self):
-        state = desired_state(ZONE_DOMAIN, "paperflow-dev.nowlab.app", B2_HOST)
-        self.assertEqual(state["dns"]["name"], "paperflow-dev.nowlab.app")
+        state = desired_state(ZONE_DOMAIN, "paperflow-dev.nowlab.app")
         rule, = state["rulesets"][CACHE_PHASE]
         self.assertIn('http.host eq "paperflow-dev.nowlab.app"', rule["expression"])
         self.assertEqual(rule["description"], "[paperflow] Cache JSON on paperflow-dev")
@@ -166,30 +154,13 @@ class ZoneTests(unittest.TestCase):
             self.apply()
         self.assertEqual(self.writes, [])
 
-    def test_conflicting_or_foreign_dns_aborts_before_writes(self):
-        for record in (
-            {"name": CDN_HOST, "type": "A", "id": "foreign"},
-            {**self.state["dns"], "comment": "app:foreign", "id": "foreign"},
-            {**self.state["dns"], "comment": "", "content": "other.pages.dev", "id": "foreign"},
-        ):
-            with self.subTest(record=record):
-                self.records = [record]
-                with self.assertRaisesRegex(RuntimeError, "Conflicting DNS|not owned"):
-                    self.apply()
-                self.assertEqual(self.writes, [])
-
-    def test_creates_dns_and_one_cache_rule_when_phases_are_absent(self):
-        self.assertEqual(len(self.apply()), 2)
-        self.assertEqual([(method, path) for method, path, _ in self.writes],
-                         [("POST", "/rulesets"), ("POST", "/dns_records")])
+    def test_creates_one_cache_rule_without_accessing_dns(self):
+        self.assertEqual(self.apply(), ["Created paperflow_cache_json"])
+        self.assertEqual([(method, path) for method, path, _ in self.writes], [("POST", "/rulesets")])
         self.assertEqual(self.writes[0][2]["rules"], self.state["rulesets"][CACHE_PHASE])
-        self.assertEqual(self.writes[1][2], self.state["dns"])
         self.assertEqual(self.apply(), [])
 
-    def test_reconciles_only_owned_rules_and_dns_in_the_shared_zone(self):
-        apex = {"name": ZONE_DOMAIN, "type": "A", "id": "apex"}
-        sibling = {"name": "api.nowlab.app", "type": "CNAME", "id": "service"}
-        self.records = [apex, sibling, {**self.state["dns"], "id": "cdn", "content": "f001.backblazeb2.com"}]
+    def test_reconciles_only_owned_rules_in_the_shared_zone(self):
         other = {"id": "another-rule", "ref": "other_paperflow_cache", "enabled": True}
         for phase in TRANSFORM_PHASES:
             self.rulesets[phase] = {"id": phase, "rules": [
@@ -200,21 +171,19 @@ class ZoneTests(unittest.TestCase):
             {**self.state["rulesets"][CACHE_PHASE][0], "id": "current-cache", "enabled": False},
         ]}
 
-        self.assertEqual(len(self.apply()), 6)
+        self.assertEqual(len(self.apply()), 5)
         self.assertEqual([(method, path) for method, path, _ in self.writes], [
             ("DELETE", f"/rulesets/{CACHE_PHASE}/rules/old-cache"),
             ("PATCH", f"/rulesets/{CACHE_PHASE}/rules/current-cache"),
             *(("DELETE", f"/rulesets/{phase}/rules/old-transform") for phase in TRANSFORM_PHASES),
-            ("PATCH", "/dns_records/cdn"),
         ])
-        self.assertEqual(self.records[:2], [apex, sibling])
         for phase in TRANSFORM_PHASES:
             self.assertEqual(self.rulesets[phase]["rules"], [other])
         self.assertEqual(self.rulesets[CACHE_PHASE]["rules"], [
             other, {**self.state["rulesets"][CACHE_PHASE][0], "id": "current-cache"},
         ])
         self.assertEqual(self.apply(), [])
-        self.assertEqual(len(self.writes), 6)
+        self.assertEqual(len(self.writes), 5)
 
     def test_appends_cache_rule_after_removing_owned_obsolete_rule(self):
         other = {"id": "another-rule", "ref": "another_cache"}
@@ -227,21 +196,28 @@ class ZoneTests(unittest.TestCase):
         ])
         self.assertEqual(self.rulesets[CACHE_PHASE]["rules"][0], other)
 
-    def test_b2_policies(self):
-        cors, = json.loads((HERE / "b2-public-cors.json").read_text())
-        self.assertEqual(cors["allowedOrigins"], ["*"])
-        self.assertEqual(cors["allowedOperations"], ["b2_download_file_by_name"])
-        self.assertEqual(cors["allowedHeaders"], ["range", "if-none-match", "origin"])
-        self.assertEqual(cors["exposeHeaders"], ["accept-ranges", "content-length", "content-range", "etag"])
-        self.assertEqual(cors["maxAgeSeconds"], 3600)
-        info = json.loads((HERE / "b2-public-bucket-info.json").read_text())
-        self.assertEqual(info, {"cache-control": "public, max-age=86400"})
-        self.assertEqual(PUBLIC_BUCKET, "nowlab-paperflow")
-        lifecycle = json.loads((HERE / "b2-staging-lifecycle.json").read_text())
-        self.assertEqual([rule["fileNamePrefix"] for rule in lifecycle], ["staging/", "preview-index/"])
-        for rule in lifecycle:
-            self.assertEqual(rule["daysFromUploadingToHiding"], 5)
-            self.assertEqual(rule["daysFromHidingToDeleting"], 1)
+    def test_r2_cors_policy(self):
+        policy = json.loads((HERE / "r2-public-cors.json").read_text())
+        self.assertEqual(policy, [{
+            "AllowedOrigins": ["*"],
+            "AllowedMethods": ["GET", "HEAD"],
+            "AllowedHeaders": ["Range", "If-None-Match", "Origin"],
+            "ExposeHeaders": ["Accept-Ranges", "Content-Length", "Content-Range", "ETag"],
+            "MaxAgeSeconds": 3600,
+        }])
+
+
+class EndpointTests(unittest.TestCase):
+    def test_rejects_unsafe_s3_endpoints(self):
+        for endpoint in (
+            "", "http://storage.example", "https://", "https://storage.example:99999",
+            "https://user:password@storage.example", "https://@storage.example",
+            "https://storage.example/?token=example", "https://storage.example/?",
+            "https://storage.example/#object", "https://storage.example/#",
+            "https://storage example", "https://storage.example\\other",
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "S3_ENDPOINT"):
+                parse_endpoint(endpoint)
 
 
 class SeedTests(unittest.TestCase):
@@ -283,6 +259,7 @@ class SeedTests(unittest.TestCase):
         calls = []
 
         def serve(request):
+            self.assertEqual(request.url.host, httpx.URL(S3_ENDPOINT).host)
             calls.append((request.method, request.url.path))
             body = request.read()
             digest = hashlib.sha256(body).hexdigest()
@@ -290,7 +267,7 @@ class SeedTests(unittest.TestCase):
             auth = request.headers["authorization"]
             key, scope = auth.split("Credential=")[1].split(",")[0].split("/", maxsplit=1)
             self.assertEqual(key, "test-id")
-            self.assertTrue(scope.endswith("/us-west-004/s3/aws4_request"))
+            self.assertTrue(scope.endswith("/auto/s3/aws4_request"))
             signed = auth.split("SignedHeaders=")[1].split(",")[0]
             canonical = f"{request.method}\n{request.url.path}\n\n"
             canonical += "".join(f"{name}:{request.headers[name]}\n" for name in signed.split(";"))
@@ -315,15 +292,15 @@ class SeedTests(unittest.TestCase):
             return httpx.Response(200)
 
         with httpx.Client(transport=httpx.MockTransport(serve)) as client:
-            b2 = B2(client, "s3.us-west-004.backblazeb2.com", "us-west-004", PUBLIC_BUCKET, "test-id", "test-key")
-            self.assertTrue(b2.upload(uploads[0], True))
+            publisher = S3Publisher(client, S3_ENDPOINT, "auto", PUBLIC_BUCKET, "test-id", "test-key")
+            self.assertTrue(publisher.upload(uploads[0], True))
             copy_manifest(manifests[0])
-            self.assertTrue(b2.upload(catalog, True))
-            self.assertFalse(b2.upload(uploads[0], True))
+            self.assertTrue(publisher.upload(catalog, True))
+            self.assertFalse(publisher.upload(uploads[0], True))
             copy_manifest(manifests[0])
-            self.assertFalse(b2.upload(catalog, True))
+            self.assertFalse(publisher.upload(catalog, True))
             remote[catalog_path]["cache-control"] = "public, max-age=60, stale-while-revalidate=300"
-            self.assertTrue(b2.upload(catalog, True))
+            self.assertTrue(publisher.upload(catalog, True))
         self.assertEqual([method for method, _ in calls], ["HEAD", "PUT", "HEAD", "PUT", "HEAD", "HEAD", "HEAD", "PUT"])
         self.assertEqual(manifests[0].target.read_bytes(), self.manifest.read_bytes())
 
@@ -335,9 +312,25 @@ class SeedTests(unittest.TestCase):
             return httpx.Response(403)
 
         with httpx.Client(transport=httpx.MockTransport(serve)) as client:
-            b2 = B2(client, "s3.us-west-004.backblazeb2.com", "us-west-004", PUBLIC_BUCKET, "test-id", "test-key")
-            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
-                b2.upload(uploads[0], True)
+            publisher = S3Publisher(client, S3_ENDPOINT, "auto", PUBLIC_BUCKET, "test-id", "test-key")
+            with self.assertRaisesRegex(RuntimeError, "S3 HEAD .*HTTP 403"):
+                publisher.upload(uploads[0], True)
+
+    def test_signs_the_port_and_base_path_of_a_custom_https_endpoint(self):
+        uploads, _, _ = plan(self.seed, self.library)
+        upload = uploads[0]
+        endpoint = "https://objects.example:9443/s3%20api/tenant%2Fone/"
+
+        def serve(request):
+            self.assertEqual(request.headers["host"], "objects.example:9443")
+            self.assertEqual(request.url.raw_path, f"/s3%20api/tenant%2Fone/nowlab-paperflow/{upload.key}".encode())
+            self.assertIn("/eu-test-1/s3/aws4_request", request.headers["authorization"])
+            self.assertEqual(request.read(), self.bundle)
+            return httpx.Response(200)
+
+        with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            publisher = S3Publisher(client, endpoint, "eu-test-1", PUBLIC_BUCKET, "test-id", "test-key")
+            self.assertTrue(publisher.upload(upload, skip_existing=False))
 
     def test_rejects_corruption_catalog_mismatch_and_symlinks(self):
         self.local.write_bytes(b"corrupt")

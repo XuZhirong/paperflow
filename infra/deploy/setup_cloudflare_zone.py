@@ -4,7 +4,6 @@
 import argparse
 import json
 import os
-import re
 from typing import Any
 
 import httpx
@@ -16,17 +15,15 @@ ACCOUNT_ID = "46d21b8e596fa5c1b662926e734a5491"
 CDN_HOST = "paperflow-cdn.nowlab.app"
 CDN_LABELS = {"paperflow-cdn", "paperflow-dev"}
 RESERVED_LABELS = {"www", "api", "cdn", "auth", "docs", "status"}
-DNS_COMMENT = "app:paperflow"
-B2_HOST = re.compile(r"f[0-9]+\.backblazeb2\.com")
 RULE_PREFIX = "paperflow_"
 CACHE_REF = "paperflow_cache_json"
 CACHE_PHASE = "http_request_cache_settings"
 TRANSFORM_PHASES = ("http_request_transform", "http_request_late_transform", "http_response_headers_transform")
 
 
-def desired_state(zone_domain: str, cdn_host: str, b2_host: str) -> dict[str, Any]:
-    zone_domain, cdn_host, b2_host = (value.lower().removesuffix(".")
-                                      for value in (zone_domain, cdn_host, b2_host))
+def desired_state(zone_domain: str, cdn_host: str) -> dict[str, Any]:
+    zone_domain = zone_domain.lower().removesuffix(".")
+    cdn_host = cdn_host.lower().removesuffix(".")
     if zone_domain != ZONE_DOMAIN:
         raise ValueError(f"the zone domain must be {ZONE_DOMAIN}")
     label, _, parent = cdn_host.partition(".")
@@ -34,18 +31,11 @@ def desired_state(zone_domain: str, cdn_host: str, b2_host: str) -> dict[str, An
         raise ValueError(f"reserved hostname: {cdn_host}")
     if parent != zone_domain or label not in CDN_LABELS:
         raise ValueError(f"the CDN host must be {CDN_HOST} or the optional paperflow-dev.{ZONE_DOMAIN}")
-    if not B2_HOST.fullmatch(b2_host):
-        raise ValueError("invalid B2 friendly endpoint host")
-
     return {
         "zone_domain": zone_domain,
         "zone_id": ZONE_ID,
         "account_id": ACCOUNT_ID,
         "ssl": {"required": "strict", "read_only": True},
-        "dns": {
-            "type": "CNAME", "name": cdn_host, "content": b2_host,
-            "proxied": True, "ttl": 1, "comment": DNS_COMMENT,
-        },
         "rulesets": {
             **{phase: [] for phase in TRANSFORM_PHASES},
             CACHE_PHASE: [
@@ -95,17 +85,6 @@ def reconcile(api: ZoneAPI, state: dict[str, Any]) -> list[str]:
     if api.call("GET", "/settings/ssl")["value"] != "strict":
         raise RuntimeError("NowLab SSL must already be Full (strict). Ask the zone owner to verify it.")
 
-    dns = state["dns"]
-    records = api.call("GET", "/dns_records", params={"name": dns["name"]})
-    conflicts = [record for record in records if record["name"] == dns["name"]
-                 and record["type"] in {"A", "AAAA", "CNAME"}]
-    if conflicts and (len(conflicts) != 1 or conflicts[0]["type"] != "CNAME"):
-        raise RuntimeError(f"Conflicting DNS records on {dns['name']}")
-    current = conflicts[0] if conflicts else None
-    if current is not None and current.get("comment") != DNS_COMMENT:
-        if current.get("comment") or current.get("content") != dns["content"]:
-            raise RuntimeError(f"CNAME {dns['name']} is not owned by app:paperflow")
-
     entries = {
         phase: api.call("GET", f"/rulesets/phases/{phase}/entrypoint", not_found=True)
         for phase in state["rulesets"]
@@ -143,12 +122,6 @@ def reconcile(api: ZoneAPI, state: dict[str, Any]) -> list[str]:
                 api.call("PATCH", f"{endpoint}/{retained['id']}", json=rule)
                 changes.append(f"Updated {CACHE_REF}")
 
-    if current is None:
-        api.call("POST", "/dns_records", json=dns)
-        changes.append(f"Created proxied CNAME {dns['name']}")
-    elif any(current.get(key) != value for key, value in dns.items()):
-        api.call("PATCH", f"/dns_records/{current['id']}", json=dns)
-        changes.append(f"Updated proxied CNAME {dns['name']}")
     return changes
 
 
@@ -156,11 +129,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zone-domain", default=ZONE_DOMAIN)
     parser.add_argument("--cdn-host", default=CDN_HOST)
-    parser.add_argument("--b2-friendly-host", required=True, help="B2 download host, for example f004.backblazeb2.com")
     parser.add_argument("--dry-run", action="store_true", help="Print the desired configuration without network calls")
     args = parser.parse_args()
     try:
-        state = desired_state(args.zone_domain, args.cdn_host, args.b2_friendly_host)
+        state = desired_state(args.zone_domain, args.cdn_host)
     except ValueError as exc:
         parser.error(str(exc))
     if args.dry_run:
