@@ -20,7 +20,7 @@
     "katex": "^0.16.21",
     "lucide-react": "^0.475.0",
     "marked": "^15.0.7",
-    "mermaid": "^11.12.2",
+    "mermaid": "^13.0.0",
     "motion": "^15.0.3",
     "pdfjs-dist": "^5.2.133",
     "react": "^19.0.0",
