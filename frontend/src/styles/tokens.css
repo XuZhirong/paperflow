@@ -201,12 +201,10 @@
 .pf-right-header {
   /* 1px at laptop widths, with 10% growth per 480px of additional pane width. */
   --pf-ui-unit: clamp(1px, 0.7px + var(--pf-split-pane-width, var(--pf-pane-width)) / 4800, 1.3px);
-  --pf-stage-width: min(var(--pf-pane-width), 1440 * var(--pf-ui-unit));
-  --pf-stage-inset: calc((var(--pf-pane-width) - var(--pf-stage-width)) / 2);
 
   --pf-topbar-h: calc(48 * var(--pf-ui-unit));
   --pf-topbar-block-pad: calc(6 * var(--pf-ui-unit));
-  --pf-topbar-gutter: calc(14 * var(--pf-ui-unit));
+  --pf-topbar-gutter: calc(18 * var(--pf-ui-unit));
   --pf-control-h: calc(27 * var(--pf-ui-unit));
   --pf-topbar-logo-w: calc(110px + (var(--pf-ui-unit) - 1px) * 190);
   --pf-control-font: calc(12 * var(--pf-ui-unit));
@@ -219,6 +217,8 @@
   --pf-prose-max-w: calc(860px + (var(--pf-ui-unit) - 1px) * 280);
   --pf-wide-max-w: calc(860px + (var(--pf-ui-unit) - 1px) * 520);
   --pf-margin-note-max-w: calc(170 * var(--pf-ui-unit));
+  --pf-spine-gutter: 8px;
+  --pf-spine-width: 34px;
 
   --pf-deck-max-w: calc(1020 * var(--pf-ui-unit));
   --pf-deck-gutter: calc(24 * var(--pf-ui-unit));

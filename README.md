@@ -8,10 +8,10 @@
     </picture>
   </a>
 
-  <h3>读英文论文，不必再和双栏 PDF 死磕。</h3>
+  <h3>老实读论文，很枯燥吧。</h3>
 
   <p>
-    中英双语精读 · 公式零乱码 · 侧边批注 · 双栏对照 PDF · 本地 AI 问答
+    VLM 原生解析 PDF · 中英双语精读 · 公式零乱码 · 双栏对照 PDF · 本地 AI 问答
   </p>
 
   <p>
@@ -39,7 +39,7 @@
     </picture>
   </a>
 
-  <sub>受够了双栏 PDF 来回滚、浏览器划词把公式翻成乱码？点上图直接打开 DeepSeek-V4 在线精读版。</sub>
+  <sub>VLM 原生解析 PDF，非纯规则硬拆，基模越强效果越好；点上图直接试读 DeepSeek-V4。</sub>
 </div>
 
 <br />
@@ -56,7 +56,7 @@
       </picture>
       <br />
       <strong>一眼挑出值得读的</strong><br />
-      <sub>机构、推荐评分、核心摘要和原图预览直接摊在卡片上，不用逐篇点开 PDF 才能判断值不值得读。</sub>
+      <sub>机构、评分、摘要与原图直接展示，一眼判断值不值得读。</sub>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -66,7 +66,7 @@
       </picture>
       <br />
       <strong>要核对原排版？一键切双语 PDF</strong><br />
-      <sub>保留原论文双栏排版，中英对照随时切换，核对表格、公式和附录不走样。</sub>
+      <sub>保留原版双栏排版，中英对照一键切换，表格附录不走样。</sub>
     </td>
   </tr>
 </table>
@@ -75,7 +75,7 @@
 
 ### 本地版：带上下文 AI 助手，私有论文不上云
 
-填上你自己的模型 API（兼容主流 OpenAI 格式接口），拖进 arXiv 链接、DOI 或本地 PDF 自动精译。看不懂的公式和段落直接圈出来追问，高亮、笔记和私密论文全部留在自己电脑本地，绝不上传。
+自带 VLM API（兼容 OpenAI 接口），拖入 arXiv / DOI / 本地 PDF 原生解析精译，随基模升级效果持续变好；划选段落公式随时追问，笔记与私密论文全留本地。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/feat-workbench-dark.webp" />

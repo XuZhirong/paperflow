@@ -161,7 +161,7 @@
   column-gap: 8px;
   position: absolute;
   inset-block-start: 0;
-  inset-inline: var(--pf-stage-inset);
+  inset-inline: 0;
   z-index: 50;
   pointer-events: none;
 }
@@ -1248,7 +1248,7 @@
     position: absolute;
     z-index: 5;
     inset-block-start: 50%;
-    inset-inline-end: calc(var(--pf-stage-inset) + clamp(14px, (var(--pf-stage-width) - var(--pf-deck-max-w)) / 4 - 16px, 66px));
+    inset-inline-end: var(--pf-topbar-gutter);
     display: grid;
     grid-template-rows: repeat(var(--pf-fan-tick-count), minmax(0, 1fr));
     height: min(calc(var(--pf-fan-tick-count) * 16px + 16px), 65dvh);
@@ -1437,7 +1437,6 @@
 
 .pf-toc-slot.is-docked.is-open {
   width: var(--pf-toc-width);
-  margin-inline-start: var(--pf-stage-inset);
 }
 
 .pf-toc-slot.is-drawer {
@@ -1454,18 +1453,12 @@
   padding-block-start: var(--pf-reader-clearance);
   overflow: hidden;
   opacity: 0;
-  transform: translateX(-18px);
   transition: transform var(--pf-dur-panel-exit) var(--pf-ease-exit),
     opacity var(--pf-dur-panel-exit) var(--pf-ease-exit);
 }
 
-.pf-toc-slot.is-docked:not(.is-open) > .pf-toc-surface {
-  inset-inline-start: var(--pf-stage-inset);
-}
-
 .pf-toc-slot.is-open > .pf-toc-surface {
   opacity: 1;
-  transform: none;
   pointer-events: auto;
   transition: transform var(--pf-dur-panel) var(--pf-ease-fluid),
     opacity var(--pf-dur-enter) var(--pf-ease-enter);

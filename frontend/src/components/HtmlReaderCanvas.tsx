@@ -1,5 +1,4 @@
 import { isPublicMode } from "../lib/runtime";
-import { CommunityAttribution } from "./PaperCardParts";
 import { ModalSurface, PopoverSurface } from "./MotionSurfaces";
 import { CopyFeedbackButton } from "./CopyFeedbackButton";
 import { GithubIcon } from "./GithubIcon";
@@ -2105,7 +2104,6 @@ export const HtmlReaderCanvas = memo(function HtmlReaderCanvas({
               )}
             </div>
           )}
-          <CommunityAttribution handle={paper.community_contributor} className="pf-masthead-provenance" />
         </header>
 
         {blocks.length === 0 ? (

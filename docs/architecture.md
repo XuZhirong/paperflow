@@ -31,7 +31,7 @@ flowchart LR
 ## Configuration
 
 - Local papers, SQLite state, and artifacts are stored under `data/` by default (`PAPERFLOW_DATA_DIR` overrides this path).
-- Optional environment variables are documented in [`.env.example`](../.env.example). Export them in the shell before launching `./start.sh`.
+- Optional runtime overrides (such as `PORT`, `PAPERFLOW_DATA_DIR`, `PAPERFLOW_COMMUNITY_SOURCE_URL`, `PAPERFLOW_COMMUNITY_GATEWAY_URL`, and `PAPERFLOW_GITHUB_OAUTH_CLIENT_ID`) can be exported in the shell before launching `./start.sh`.
 - Model credentials are configured in the local UI **Settings** panel and never embedded in the public showcase build.
 
 ## Local Development &amp; Verification

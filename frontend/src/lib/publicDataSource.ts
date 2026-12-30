@@ -159,7 +159,8 @@ function prepare(edition: Edition, bundle: CommunityBundle): PreparedBundle {
   const basePaper = summary(edition);
   const paper: PaperDetail = {
     ...basePaper, ...fields, id: paper_id, paper_id, canonical_key: bundle.canonical_key,
-    source_origin: "community", community_revision: bundle.revision, community_contributor: contributorLogin(bundle),
+    source_origin: "community", community_revision: bundle.revision,
+    community_contributor: contributorLogin(edition.item) ?? contributorLogin(bundle),
     reading_status: basePaper.reading_status, reading_progress: 0, starred: false, user_rating: null,
     last_scroll_anchor: null, last_opened_at: null, collection_ids: [],
     icon_url: assetUrl(edition, icon_rel_path ?? edition.item.icon_rel_path),

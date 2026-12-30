@@ -104,6 +104,23 @@ it("loads a one-paper preview from the real Worker index shape with a single sig
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([file("manifest.json"), file("bundle.json")]);
 });
 
+it.each([
+  { catalogHandle: "chiron-xu", expectedHandle: "chiron-xu" },
+  { catalogHandle: undefined, expectedHandle: "XuZhirong" },
+])("lists $expectedHandle after loading a bundle when catalog contributor is $catalogHandle", async ({ catalogHandle, expectedHandle }) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === `${data}/catalog.json`) return response({ papers: [{ ...edition, contributor: catalogHandle }] });
+    if (url === `${base}/bundle.json`) {
+      return response({ ...bundle, contributor: { ...bundle.contributor, github_login: "XuZhirong" } });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  }));
+  const { api } = await import("./api");
+  expect(await api.listPapers()).toMatchObject([{ id: edition.slug, community_contributor: catalogHandle ?? null }]);
+  expect((await api.getPaperState(edition.slug)).paper.community_contributor).toBe(expectedHandle);
+  expect(await api.listPapers()).toMatchObject([{ id: edition.slug, community_contributor: expectedHandle }]);
+});
+
 it("accepts only GitHub logins that match the community contributor contract", async () => {
   const { contributorLogin } = await import("./publicDataSource");
   expect(contributorLogin({ contributor: { github_login: "Alice-2" } })).toBe("Alice-2");

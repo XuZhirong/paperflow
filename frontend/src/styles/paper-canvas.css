@@ -10,14 +10,9 @@
   container-type: inline-size;
   container-name: reader-scroll paper-canvas;
   padding-block-start: var(--pf-reader-clearance);
-  padding-inline: var(--pf-stage-inset);
+  padding-inline: 0;
   scroll-padding-block: var(--pf-reader-clearance) 54px;
   background: radial-gradient(ellipse 64% 310px at 50% 0, var(--pf-masthead-halo), transparent 76%) local no-repeat;
-}
-
-/* The docked TOC already reserves the stage's leading margin. */
-.pf-toc-slot.is-docked.is-open ~ .pf-workspace-view > .pf-reader-scroll {
-  padding-inline-start: 0;
 }
 
 .pf-processing-canvas {
@@ -659,13 +654,6 @@
 .pf-paper-masthead.editorial-left .pf-masthead-meta {
   justify-content: flex-start;
 }
-
-.pf-masthead-provenance {
-  display: table;
-  margin: 10px auto 0;
-}
-
-.pf-paper-masthead.editorial-left .pf-masthead-provenance { margin-inline: 0; }
 
 .pf-masthead-meta-text {
   font-family: var(--pf-font-mono);
@@ -2250,7 +2238,7 @@
 
 .pf-pinned-dock-wrap {
   position: absolute;
-  right: 20px;
+  inset-inline-end: 20px;
   bottom: 20px;
   z-index: 45;
   display: flex;
@@ -2263,7 +2251,9 @@
 .pf-topbar.has-pdf ~ .pf-pinned-dock-wrap {
   bottom: max(20px, calc(var(--pf-pdf-toolbar-bottom, 16px) + var(--pf-pdf-toolbar-height, 0px) + 8px));
 }
-@container topbar (min-width: 820px) { .pf-pinned-dock-wrap { right: calc(var(--pf-stage-inset) + 48px); } }
+@container topbar (min-width: 820px) {
+  .pf-pinned-dock-wrap { inset-inline-end: calc(var(--pf-spine-gutter) + var(--pf-spine-width) + 6px); }
+}
 
 .pf-pinned-pill {
   pointer-events: auto;
@@ -3017,8 +3007,8 @@
   position: absolute;
   z-index: 26;
   inset-block: var(--pf-reader-clearance) 34px;
-  inset-inline-end: calc(var(--pf-stage-inset) + 8px);
-  width: 34px;
+  inset-inline-end: var(--pf-spine-gutter);
+  width: var(--pf-spine-width);
   border-radius: 14px;
   cursor: grab;
   user-select: none;
