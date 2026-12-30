@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Request a Paper Edition
+    url: https://github.com/chiron-xu/paperflow-library/issues/new?template=paper_request.yml
+    about: Request an arXiv or DOI paper to be added to the public showcase at paperflow.nowlab.app
+  - name: Discussions & Q&A
+    url: https://github.com/chiron-xu/paperflow/discussions
+    about: Ask questions, share workflows, or discuss ideas with the community

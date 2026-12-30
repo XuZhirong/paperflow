@@ -1,0 +1,921 @@
+"""Offline tests for portable bundles and the community REST workflow."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import stat
+from pathlib import Path
+
+import httpx
+import pymupdf
+import pytest
+import respx
+from PIL import Image
+
+from backend import config, security
+from backend.community import github_auth
+from backend.community.assets import clean_html
+from backend.community.bundle import (
+    PAPER_FIELDS,
+    CommunityError,
+    canonical_json,
+    canonical_slug,
+    compute_revision,
+    resolve_input,
+)
+from backend.community.export import export_paper_bundle
+from backend.community.privacy import scrub_text, scrub_value
+from backend.community.seed_export import seed_export
+from backend.db import Database
+from backend.main import create_app
+from backend.schemas import (
+    AnnotationCreate,
+    DiagramResponse,
+    PaperBlock,
+    PlaceholderItem,
+    SettingsUpdate,
+)
+from backend.translator.provenance import record_translation_model
+
+TOKEN_HEADER = {"X-PF-Token": "community-test-local-client-token"}
+SOURCE_URL = "https://community.example/published"
+GATEWAY = "https://gw.example.org"
+LOGIN = "wave1-tester"
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.cms.org.cn/Home/comp/comp/cid/12.html",
+    "http://example.org/home/research/data",
+    "https://example.org/Users/research/data",
+    "https://example.org/content'/home/research/data",
+    "https://example.org/%68ome/research/data?format=html&amp;lang=en",
+])
+def test_privacy_preserves_public_urls_with_home_paths(url):
+    assert scrub_text(url) == url
+    fragment = f'<a href="{url}">{url}</a>'
+    assert scrub_value(fragment, markup=True) == fragment
+    assert scrub_text(f"{url} or /home/bob/private") == f"{url} or [local path removed]"
+
+
+def test_privacy_unix_home_prefixes_are_case_sensitive():
+    assert scrub_text("/Home/comp/data /users/research/data") == "/Home/comp/data /users/research/data"
+
+
+def test_privacy_preserves_academic_token_prose():
+    fragment = "<span>Compute the next state for each token:</span>"
+    assert scrub_text(fragment) == fragment
+    assert scrub_value(fragment, markup=True) == fragment
+    assert scrub_text("token: representation. auth_token: optional.") == "token: representation. auth_token: optional."
+
+
+@pytest.mark.parametrize("formula", [
+    r"$f:\mathbb{R}^d \to \mathbb{R}$",
+    r"$g:\mathcal{X}$",
+    r"$T:\Omega$",
+    r"$x:\text{nonempty}$",
+    r"$h:\alpha\beta$",
+    r"$h:\alpha/2-1 + y$",
+    r"\(g:\alpha\beta + z\)",
+    r"f:\mathrm{R}",
+    r"f:\alpha\beta",
+    r"f:\alpha\beta.",
+])
+def test_privacy_preserves_latex_after_single_letter_colon(formula):
+    assert scrub_text(formula) == formula
+    fragment = f"<p>{formula}</p>"
+    assert scrub_value(fragment, markup=True) == fragment
+
+
+@pytest.mark.parametrize("path", [
+    "/Users/alice/secret",
+    "/home/bob/private",
+    r"C:\Users\alice\secret",
+    r"d:\program files (x86)\private.ini",
+    r"Z:\scratch\output.txt",
+    "D:/scratch/results",
+    "file:///Users/alice/secret",
+])
+def test_privacy_redacts_local_paths(path):
+    assert scrub_text(f"Read {path} first.") == "Read [local path removed] first."
+
+
+@pytest.mark.parametrize("secret", [
+    "sk-" + "A1" * 12,
+    "sk-proj-" + "A1" * 12,
+    "sk-ant-" + "A1" * 12,
+    "ghp_" + "A1" * 18,
+    "gho_" + "A1" * 18,
+    "ghu_" + "A1" * 18,
+    "ghs_" + "A1" * 18,
+    "github_pat_" + "A1_" * 18,
+    "AKIA" + "A1" * 8,
+    "AIza" + "a" * 34 + "-",
+    "xoxb-" + "12ab-" * 8 + "end",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nsample\n-----END OPENSSH PRIVATE KEY-----",
+    "Bearer " + "A1" * 10,
+    'client_secret = "' + "A1" * 8 + '"',
+])
+def test_privacy_redacts_credential_formats(secret):
+    assert scrub_text(f"Found {secret} here.") == "Found [redacted] here."
+    assert scrub_value(f"<span>{secret}</span>", markup=True) == "<span>[redacted]</span>"
+
+
+def test_privacy_redacts_encoded_secrets_and_local_paths():
+    assert scrub_text("%2FUsers%2Falice%2Fsecret") == "[redacted]"
+    assert scrub_text("sk%2D" + "A1" * 12) == "[redacted]"
+
+
+@pytest.mark.parametrize("importing", [True, False])
+def test_community_html_drops_nested_blocked_tags(importing):
+    def unexpected_asset(path):
+        pytest.fail(f"Blocked markup must not register {path}")
+
+    markup = (
+        '<svg><foreignObject><div><img src="assets/unused.webp"/>x</div></foreignObject></svg>'
+        '<form><section><p>form body</p></section></form><p>Keep this</p>'
+    )
+    assert clean_html(markup, unexpected_asset, importing=importing) == "<svg></svg><p>Keep this</p>"
+
+
+@pytest.mark.parametrize("attribute", ["marker", "color-profile"])
+def test_reader_svg_removes_external_presentation_urls(attribute):
+    markup = (
+        f'<svg><path {attribute}="url(https://tracker.example/value)"/>'
+        f'<path {attribute}="url(#local)"/></svg>'
+    )
+    result = security.sanitize_html(markup)
+    assert "tracker.example" not in result
+    assert f'{attribute}="url(#local)"' in result
+    assert result.count(f"{attribute}=") == 1
+
+
+@pytest.fixture
+async def app_env(tmp_path, monkeypatch):
+    for name in (
+        "PAPERFLOW_COMMUNITY_SOURCE_URL", "PAPERFLOW_COMMUNITY_GATEWAY_URL",
+        "PAPERFLOW_ALLOW_PRIVATE_COMMUNITY_SOURCE", "PAPERFLOW_GITHUB_OAUTH_CLIENT_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    app = create_app(data_dir=tmp_path / "local", client_token=TOKEN_HEADER["X-PF-Token"], start_scheduler=False)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost", headers=TOKEN_HEADER,
+    ) as client:
+        yield app, client, app.state.db
+
+
+@pytest.fixture
+async def source_db(tmp_path):
+    db = Database(tmp_path / "source" / "test.db")
+    await db.init_db()
+    try:
+        yield db
+    finally:
+        await db.close()
+
+
+@pytest.fixture
+def public_dns(monkeypatch):
+    async def resolve(host, port):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(security, "_default_resolve_host", resolve)
+
+
+def make_pdf(path: Path, label: str) -> bytes:
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), label)
+        document.update_stream(page.get_contents()[0], b"% " + b"repeated uncompressed bytes " * 2500 + b"\n" + page.read_contents(), compress=False)
+        document.save(path, deflate=False)
+    return path.read_bytes()
+
+
+async def populate_paper(db: Database, *, arxiv_version: str = "v10", insight_mode: str | None = None):
+    paper = await db.create_paper(
+        input_raw="PRIVATE original upload location", input_kind="arxiv_id",
+        canonical_key="arxiv:2501.12948", arxiv_id="2501.12948", doi="10.1000/TEST",
+        arxiv_version=arxiv_version, title=f"Learned alignment {arxiv_version}", authors=["A. Researcher"],
+        original_url="https://arxiv.org/abs/2501.12948?access_token=PRIVATE",
+        source_url="file:///Users/private/source.html", year=2025, tags=["foundation"],
+    )
+    directory = db.asset_data_dir / "papers" / paper.id
+    assets = directory / "assets"
+    assets.mkdir(parents=True)
+    Image.new("RGB", (64, 64), "#875321").save(assets / "demo.png")
+    Image.new("RGBA", (32, 32), "#ff4080").save(assets / "org.ico")
+    Image.new("RGB", (16, 16), "white").save(assets / "unused.jpg")
+    (assets / "scoped.css").write_text("/* PRIVATE */")
+    (directory / "source.tar.gz").write_bytes(b"PRIVATE")
+    (directory / "tex_macros.json").write_bytes(b"PRIVATE")
+    (assets / "clean.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<script>gone</script><foreignObject>gone</foreignObject>'
+        '<image xlink:href="https://example.org/x"/><use href="#shape" />'
+        '<rect id="shape" width="10" onclick="gone()"/></svg>',
+    )
+    prefix = f"/api/papers/{paper.id}/assets"
+    body = (
+        f'<p>Learned alignment {arxiv_version}<img src="{prefix}/demo.png?v=2" '
+        'alt="original"><img src="https://external.example/tracker.png"><script>gone</script></p>'
+    )
+    block = PaperBlock(
+        paper_id=paper.id, block_id="b_0001", order_index=0, en_html=body, en_text="Learned alignment",
+        en_plain="Learned alignment", draft_zh="学习对齐", polished_zh="学习对齐机制",
+        draft_zh_html=f'<p>学习对齐<img src="{prefix}/demo.png?v=3"></p>',
+        polished_zh_html=f'<p>学习对齐机制<img src="{prefix}/clean.svg?v=4"></p>',
+        active_zh_version="polished", status="polished", dom_attrs={
+            "visual_asset": "demo.png", "data-resolved": f"prefix {prefix}/demo.png?v=4", "onclick": "gone()",
+        },
+        placeholders=[PlaceholderItem(id="p1", kind="inline_html", raw_html=f'<img src="{prefix}/demo.png?v=9">')],
+    )
+    await db.replace_paper_blocks(paper.id, [block], preserve_translation_state=True)
+    for variant in ("origin", "dual"):
+        make_pdf(directory / f"{variant}.pdf", variant)
+    (directory / "mono.pdf").write_bytes(b"PRIVATE")
+    fields = {}
+    if insight_mode is not None:
+        fields["insight"] = {"visual": {"mode": insight_mode}}
+    await db.update_paper(
+        paper.id, pipeline_state="completed", icon_url=f"{prefix}/org.ico?v=7", icon_kind="org",
+        cover_image_url=f"{prefix}/demo.png?v=8", origin_pdf_path=str(directory / "origin.pdf"),
+        dual_pdf_path=str(directory / "dual.pdf"), mono_pdf_path=str(directory / "mono.pdf"),
+        reading_status="read", starred=True, reading_progress=0.9, last_scroll_anchor="b_0001", user_rating=4.5,
+        blog_md="# Learning", one_line_summary="One-line summary", polish_ready=True, polish_applied=True,
+        error_message="PRIVATE", bibtex="@private{PRIVATE}", **fields,
+    )
+    await db.upsert_paper_diagram(DiagramResponse(
+        paper_id=paper.id, title="Architecture", visual_kind="interactive_html",
+        visual_html='<html><body onload="execute()"><script>never share()</script><svg viewBox="0 0 2 2"><rect/></svg></body></html>',
+        generated_at="2026-01-02T00:00:00Z",
+    ))
+    (directory / "layout_hints.json").write_text(json.dumps({"paper_id": paper.id, "column_count": 2}))
+    (directory / "focus_map.json").write_text(json.dumps({
+        "paper_id": paper.id, "generated_at": "2026-01-02T00:00:00Z", "total_translatable": 1,
+        "items": [{"block_id": "b_0001", "category": "key_method", "reason": "Test"}],
+    }))
+    return paper, directory
+
+
+async def add_private_data(db: Database, paper_id: str):
+    note = await db.create_annotation(paper_id, AnnotationCreate(
+        block_id="b_0001", target_lang="en", start_offset=0, end_offset=7, selected_text="Learned", note_md="PRIVATE note",
+    ))
+    thread = await db.create_chat_thread(paper_id=paper_id, scope="paper", title="PRIVATE chat")
+    await db.add_chat_message(thread_id=thread.id, role="user", content_md="PRIVATE message")
+    return note, thread
+
+
+@pytest.mark.parametrize(("key", "slug"), [
+    ("arxiv:2501.12948", "arxiv_2501.12948"),
+    ("arxiv:math.AG/0601001", "arxiv_math.ag__0601001"),
+    ("arxiv:hep-th/9901001", "arxiv_hep-th__9901001"),
+    ("doi:10.1000/a/b", "doi_" + hashlib.sha256(b"10.1000/a/b").hexdigest()[:16]),
+])
+def test_canonical_slug(key, slug):
+    assert canonical_slug(key) == slug
+
+
+@pytest.mark.parametrize("key", ["arxiv:2501.12948v2", "arxiv:../0601001", "doi:10.1000/UPPER", "doi:10.1000/a\\b"])
+def test_rejects_invalid_canonical_key(key):
+    with pytest.raises(CommunityError):
+        canonical_slug(key)
+
+
+def test_identifier_parsing_is_local():
+    assert resolve_input("https://arxiv.org/pdf/math.ag/0601001v10.pdf") == ("arxiv:math.AG/0601001",)
+    assert resolve_input("https://doi.org/10.1000/Hello%28World%29") == ("doi:10.1000/hello(world)",)
+    assert resolve_input("10.48550/arXiv.2501.12948") == ("arxiv:2501.12948", "doi:10.48550/arxiv.2501.12948")
+    assert resolve_input("https://example.org/10.1000/test") == ()
+
+
+async def test_export_allowlist_assets_and_pdf(source_db, tmp_path):
+    paper, directory = await populate_paper(source_db)
+    await add_private_data(source_db, paper.id)
+    await source_db.update_settings(SettingsUpdate(default_model="current-settings-only"))
+    original_pdf = (directory / "dual.pdf").read_bytes()
+    output = tmp_path / "export"
+    exported = await export_paper_bundle(source_db, paper.id, output, contributor=LOGIN)
+    raw = (output / "bundle.json").read_bytes()
+    payload = json.loads(raw)
+    assert set(payload["paper"]) == set(PAPER_FIELDS)
+    for marker in (b"PRIVATE", paper.id.encode(), b"current-settings-only", b"quality_report", b"scope.css", b"mono.pdf", b".ico"):
+        assert marker not in raw
+    assert payload["contributor"]["models_used"] is None
+    assert payload["paper"]["source_url"] is None
+    assert payload["paper"]["original_url"] == "https://arxiv.org/abs/2501.12948"
+    assert "@article{" in payload["paper"]["bibtex"]
+    assert payload["paper"]["icon_rel_path"] == "assets/org.webp"
+    assert payload["paper"]["cover_rel_path"] == "assets/demo.webp"
+    block, = payload["blocks"]
+    assert block["dom_attrs"] == {"data-resolved": "prefix assets/demo.webp", "visual_asset": "assets/demo.webp"}
+    assert block["placeholders"][0]["raw_html"] == '<img src="assets/demo.webp"/>'
+    assert 'src="assets/demo.webp"' in block["en_html"] and "tracker" not in block["en_html"]
+    assert 'src="assets/demo.webp"' in block["draft_zh_html"]
+    assert 'src="assets/clean.svg"' in block["polished_zh_html"]
+    assert {path.name for path in (output / "assets").iterdir()} == {"org.webp", "demo.webp", "clean.svg"}
+    for path in (output / "assets").glob("*.webp"):
+        with Image.open(path) as image:
+            assert image.format == "WEBP"
+    svg = (output / "assets" / "clean.svg").read_text()
+    assert "foreignObject" not in svg and "onclick" not in svg and "example.org" not in svg and "<script" not in svg
+    assert '#shape' in svg
+    diagram = payload["diagram"]["visual_html"]
+    assert "<svg" in diagram and "<script" not in diagram and "onload" not in diagram
+    assert "paper_id" not in payload["focus_map"] and "paper_id" not in payload["layout_hints"]
+    assert (directory / "dual.pdf").read_bytes() == original_pdf
+    assert (output / "dual.pdf").stat().st_size < len(original_pdf)
+    with pymupdf.open(output / "dual.pdf") as pdf:
+        assert pdf.page_count == 1
+        assert pdf[0].get_text().strip() == "dual"
+    assert all(file.size == (output / file.path).stat().st_size for file in exported.files)
+    assert all(file.sha256 == hashlib.sha256((output / file.path).read_bytes()).hexdigest() for file in exported.files)
+    digest = hashlib.sha256(canonical_json({k: v for k, v in payload.items() if k != "revision"})).hexdigest()
+    hashes = {file.path: file.sha256 for file in exported.files}
+    assert payload["revision"] == compute_revision(
+        digest, hashes["origin.pdf"], hashes["dual.pdf"],
+        [(path, value) for path, value in hashes.items() if path.startswith("assets/")],
+    )
+    repeat = await export_paper_bundle(source_db, paper.id, tmp_path / "repeat", contributor=LOGIN)
+    assert repeat.bundle.revision == exported.bundle.revision
+
+
+async def test_orphan_diagram_and_recorded_provenance(app_env, tmp_path):
+    app, _, db = app_env
+    paper, _ = await populate_paper(db, insight_mode="none")
+
+    async def translate():
+        record_translation_model("effective-fallback")
+        return {"translated": 1}
+
+    async def empty_polish():
+        record_translation_model("unused-model")
+        return {"polished": 0}
+
+    await app.state.scheduler._record_translation_stage(paper.id, "translate", translate(), completed_key="translated")
+    await app.state.scheduler._record_translation_stage(paper.id, "polish", empty_polish(), completed_key="polished")
+    result = await export_paper_bundle(db, paper.id, tmp_path / "export", contributor=LOGIN)
+    assert result.bundle.diagram is None
+    assert result.bundle.contributor.models_used == {"translate": "effective-fallback"}
+
+
+async def test_export_does_not_package_local_asset_anchors_or_inline_only_files(source_db, tmp_path):
+    paper, directory = await populate_paper(source_db)
+    [block] = await source_db.list_blocks(paper.id)
+    prefix = f"/api/papers/{paper.id}/assets/"
+    for name in ("anchor-only.png", "text-only.png"):
+        Image.new("RGB", (8, 8)).save(directory / "assets" / name)
+    block.en_html += (
+        f'<a href="{prefix}anchor-only.png?v=2">Anchor only</a>'
+        f'<a href="{prefix}demo.png?v=2">Packaged image link</a>'
+        '<a href="https://example.org/paper">Citation</a>'
+        f'<p>Raw reference {prefix}text-only.png</p>'
+    )
+    await source_db.replace_paper_blocks(paper.id, [block], preserve_translation_state=True)
+    exported = await export_paper_bundle(source_db, paper.id, tmp_path / "export", contributor=LOGIN)
+    [public_block] = exported.bundle.blocks
+    assert "<a>Anchor only</a>" in public_block.en_html
+    assert "<a>Packaged image link</a>" in public_block.en_html
+    assert '<a href="https://example.org/paper">Citation</a>' in public_block.en_html
+    assert prefix not in public_block.en_html
+    assert not any("anchor-only" in file.path or "text-only" in file.path for file in exported.files)
+
+
+def mock_catalog(routes, *items):
+    return routes.get(f"{SOURCE_URL}/catalog.json").mock(return_value=httpx.Response(200, json={"schema_version": 1, "papers": list(items)}))
+
+
+def mock_edition(routes, exported, output, *, mutate=None):
+    item = exported.catalog_item().model_dump()
+    payload = json.loads((output / "bundle.json").read_bytes())
+    if mutate:
+        mutate(payload)
+        payload.pop("revision")
+        digest = hashlib.sha256(canonical_json(payload)).hexdigest()
+        files = {file.path: file.sha256 for file in exported.files}
+        revision = compute_revision(
+            digest, files.get("origin.pdf"), files.get("dual.pdf"),
+            [(path, sha) for path, sha in files.items() if path.startswith("assets/")],
+        )
+        payload["revision"] = revision
+        item.update(revision=revision, published_prefix=f"{item['slug']}/{revision}")
+    prefix = f"{SOURCE_URL}/{item['slug']}/{item['revision']}"
+    body = routes.get(f"{prefix}/bundle.json").mock(return_value=httpx.Response(200, content=canonical_json(payload)))
+    for file in exported.files:
+        if file.path != "bundle.json":
+            routes.get(f"{prefix}/{file.path}").mock(return_value=httpx.Response(200, content=(output / file.path).read_bytes()))
+    return item, body
+
+
+async def test_catalog_private_ssrf_and_opt_in(app_env, monkeypatch):
+    _, client, _ = app_env
+    assert (await client.get("/api/community/catalog")).json() == {
+        "configured": False, "reachable": False, "items": [], "error": None,
+    }
+    for url in ("file:///tmp", "https://user:password@host.example", "https://host.example:0", "https://host.example?redirect=x"):
+        assert (await client.patch("/api/settings", json={"community_source_url": url})).status_code == 422
+    assert (await client.patch("/api/settings", json={"community_source_url": "http://127.0.0.1:9090"})).status_code == 200
+    with respx.mock(assert_all_called=False) as routes:
+        route = routes.get("http://127.0.0.1:9090/catalog.json").mock(return_value=httpx.Response(200, json={"papers": []}))
+        blocked = (await client.get("/api/community/catalog")).json()
+        assert blocked["configured"] and not blocked["reachable"] and "blocked" in blocked["error"]
+        assert route.call_count == 0
+        monkeypatch.setenv("PAPERFLOW_ALLOW_PRIVATE_COMMUNITY_SOURCE", "1")
+        assert (await client.get("/api/community/catalog")).json()["reachable"]
+        assert route.call_count == 1
+
+
+@pytest.mark.parametrize("path", ["%2e%2E/published", "archive%2Fpublished", "archive%5cpublished", "%252e%252e/published"])
+async def test_community_settings_reject_encoded_traversal(app_env, path):
+    _, client, _ = app_env
+    url = f"https://example.org/{path}"
+    result = await client.patch("/api/settings", json={"community_source_url": url})
+    assert result.status_code == 422
+    result = await client.patch("/api/settings", json={"community_gateway_url": url})
+    assert result.status_code == 422
+
+
+async def test_community_import_rejects_invalid_slug_at_api_boundary(app_env):
+    _, client, _ = app_env
+    response = await client.post("/api/community/import", json={"slug": "arxiv_../../outside"})
+    assert response.status_code == 422
+
+
+async def test_public_community_redirect_to_private_is_blocked(app_env, public_dns):
+    _, client, _ = app_env
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    with respx.mock(assert_all_called=False) as routes:
+        routes.get(f"{SOURCE_URL}/catalog.json").mock(return_value=httpx.Response(302, headers={"Location": "http://169.254.169.254/private"}))
+        internal = routes.get("http://169.254.169.254/private").mock(return_value=httpx.Response(200, json=[]))
+        result = (await client.get("/api/community/catalog")).json()
+        assert not result["reachable"] and not internal.called
+
+
+async def test_import_idempotency_upgrade_and_search(app_env, source_db, public_dns, tmp_path):
+    _, client, target = app_env
+    article, _ = await populate_paper(source_db, arxiv_version="v2")
+    first = await export_paper_bundle(source_db, article.id, tmp_path / "first", contributor=LOGIN)
+    await source_db.update_paper(article.id, arxiv_version="v10", title="Improved community edition")
+    upgrade = await export_paper_bundle(source_db, article.id, tmp_path / "upgrade", contributor=LOGIN)
+
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    with respx.mock(assert_all_called=False) as routes:
+        item, bundle_route = mock_edition(routes, first, tmp_path / "first")
+        index = mock_catalog(routes, item)
+        checked = await client.post("/api/community/check", json={"inputs": ["https://arxiv.org/pdf/2501.12948v4", "doi:10.1000/TEST", "unresolved"]})
+        assert [entry["status"] for entry in checked.json()["items"]] == ["community_hit", "community_hit", "miss"]
+        assert checked.json()["items"][0]["contributor"] == LOGIN
+        assert (await client.get("/api/community/catalog")).json()["items"][0]["slug"] == first.bundle.slug
+        assert index.call_count == 1
+        imported = await client.post("/api/community/import", json={"slug": first.bundle.slug})
+        assert imported.status_code == 200, imported.text
+        paper_id = imported.json()["paper_id"]
+        assert imported.json()["status"] == "imported"
+        local = (await client.post("/api/community/check", json={"input": article.arxiv_id})).json()["items"][0]
+        assert local["status"] == "local_existing" and local["paper_id"] == paper_id
+        detail = await target.get_paper(paper_id)
+        assert detail.source_origin == "community" and detail.community_contributor == LOGIN
+        assert detail.community_revision == first.bundle.revision and detail.polished_blocks == 1
+        prefix = f"/api/papers/{paper_id}/assets/"
+        assert detail.cover_image_url == f"{prefix}demo.webp" and detail.icon_url == f"{prefix}org.webp"
+        [block] = await target.list_blocks(paper_id)
+        assert block.dom_attrs["visual_asset"] == "demo.webp"
+        assert block.dom_attrs["data-resolved"] == "prefix assets/demo.webp"
+        assert prefix in block.placeholders[0].raw_html
+        assert all(prefix in field for field in (block.en_html, block.draft_zh_html, block.polished_zh_html))
+        paper_dir = target.asset_data_dir / "papers" / paper_id
+        assert (paper_dir / "dual.pdf").is_file() and not (paper_dir / "mono.pdf").exists()
+        assert json.loads((paper_dir / "layout_hints.json").read_text())["paper_id"] == paper_id
+        assert json.loads((paper_dir / "focus_map.json").read_text())["paper_id"] == paper_id
+        assert (await target.get_paper_diagram(paper_id)).paper_id == paper_id
+
+        note, thread = await add_private_data(target, paper_id)
+        await target.update_paper(
+            paper_id, starred=True, reading_status="reading", reading_progress=0.65,
+            user_rating=4.5, last_scroll_anchor="b_0001",
+        )
+        existing = await client.post("/api/community/import", json={"slug": first.bundle.slug})
+        assert existing.json() == {"status": "existing", "paper_id": paper_id}
+        assert bundle_route.call_count == 1
+
+        def insert_active_markup(bundle):
+            bundle["diagram"]["visual_html"] += '<script>bad()</script><svg onclick="bad()"/>'
+            bundle["blocks"][0]["en_html"] += "<script>bad()</script>"
+
+        next_item, next_bundle = mock_edition(routes, upgrade, tmp_path / "upgrade", mutate=insert_active_markup)
+        index.mock(return_value=httpx.Response(200, json={"papers": [next_item]}))
+        await client.get("/api/community/catalog", params={"refresh": True})
+        updated = await client.post("/api/community/import", json={"slug": first.bundle.slug, "upgrade": True})
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == {"status": "upgraded", "paper_id": paper_id}
+        assert next_bundle.call_count == 1
+        after = await target.get_paper(paper_id)
+        assert after.title == "Improved community edition" and after.arxiv_version == "v10"
+        assert after.starred and after.reading_status == "reading" and after.reading_progress == 0.65
+        assert after.user_rating == 4.5 and after.last_scroll_anchor == "b_0001"
+        assert (await target.list_annotations(paper_id))[0] == note
+        assert (await target.list_chat_threads(paper_id))[0].id == thread.id
+        assert (await target.list_chat_messages(thread.id))[0].content_md == "PRIVATE message"
+        assert "<script" not in (await target.get_paper_diagram(paper_id)).visual_html
+        assert "onclick" not in (await target.get_paper_diagram(paper_id)).visual_html
+        assert "<script" not in (await target.list_blocks(paper_id))[0].en_html
+        queried = await client.get("/api/search", params={"q": "Improved community"})
+        assert any(hit["paper_id"] == paper_id for hit in queried.json()["hits"])
+
+
+async def test_import_only_discovers_structured_asset_references(app_env, source_db, public_dns, tmp_path):
+    _, client, target = app_env
+    paper, directory = await populate_paper(source_db)
+    [block] = await source_db.list_blocks(paper.id)
+    Image.new("RGB", (8, 8)).save(directory / "assets" / "visual-only.png")
+    block.dom_attrs["visual_asset"] = "visual-only.png"
+    await source_db.replace_paper_blocks(paper.id, [block], preserve_translation_state=True)
+    output = tmp_path / "export"
+    exported = await export_paper_bundle(source_db, paper.id, output, contributor=LOGIN)
+    prose = "assets/liabilities and assets/config.yaml and assets/demo.gif"
+
+    def append_prose(bundle):
+        block = bundle["blocks"][0]
+        for field in ("en_text", "en_plain", "draft_zh", "polished_zh"):
+            block[field] = prose
+        for field in ("en_html", "draft_zh_html", "polished_zh_html"):
+            block[field] += f'<p title="{prose}">{prose}</p>'
+        block["en_html"] += (
+            '<img srcset="assets/demo.webp 1x, assets/clean.svg 2x"/>'
+            '<svg><image href="assets/demo.webp" xlink:href="assets/clean.svg"/></svg>'
+        )
+        block["dom_attrs"]["data-example"] = prose
+        block["placeholders"][0]["raw_html"] += f"<span>{prose}</span>"
+        bundle["diagram"]["visual_html"] += (
+            "<svg><foreignObject><div>discarded</div></foreignObject></svg>"
+            f"<form><p>discarded</p></form><p>{prose}</p>"
+        )
+
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    with respx.mock(assert_all_called=False) as routes:
+        item, _ = mock_edition(routes, exported, output, mutate=append_prose)
+        mock_catalog(routes, item)
+        result = await client.post("/api/community/import", json={"slug": item["slug"]})
+        assert result.status_code == 200, result.text
+        assert not any("config.yaml" in str(call.request.url) for call in routes.calls)
+    paper_id = result.json()["paper_id"]
+    [imported] = await target.list_blocks(paper_id)
+    for field in ("en_text", "en_plain", "draft_zh", "polished_zh"):
+        assert getattr(imported, field) == prose
+    for field in ("en_html", "draft_zh_html", "polished_zh_html"):
+        assert f'<p title="{prose}">{prose}</p>' in getattr(imported, field)
+    assert imported.dom_attrs["data-example"] == prose
+    assert imported.dom_attrs["visual_asset"] == "visual-only.webp"
+    assert (target.asset_data_dir / "papers" / paper_id / "assets" / "visual-only.webp").is_file()
+    prefix = f"/api/papers/{paper_id}/assets/"
+    assert f'srcset="{prefix}demo.webp 1x, {prefix}clean.svg 2x"' in imported.en_html
+    assert f'href="{prefix}demo.webp"' in imported.en_html
+    assert f'xlink:href="{prefix}clean.svg"' in imported.en_html
+    assert prose in imported.placeholders[0].raw_html
+    diagram = await target.get_paper_diagram(paper_id)
+    assert prose in diagram.visual_html and "discarded" not in diagram.visual_html
+
+
+@pytest.mark.parametrize("invalid", ["assets/../escape.png", "assets/%2e%2e%2fescape.png", "assets/nested/ok.png"])
+async def test_import_rejects_unsafe_paths(app_env, source_db, public_dns, tmp_path, invalid):
+    _, client, db = app_env
+    paper, _ = await populate_paper(source_db)
+    exported = await export_paper_bundle(source_db, paper.id, tmp_path / "export", contributor=LOGIN)
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+
+    def invalid_path(bundle):
+        bundle["blocks"][0]["dom_attrs"]["visual_asset"] = invalid
+
+    with respx.mock(assert_all_called=False) as routes:
+        item, _ = mock_edition(routes, exported, tmp_path / "export", mutate=invalid_path)
+        mock_catalog(routes, item)
+        response = await client.post("/api/community/import", json={"slug": item["slug"]})
+        assert response.status_code == 502 and "asset path" in response.text
+        assert await db.count_papers() == 0
+        assert not list((db.asset_data_dir / "papers").iterdir())
+
+
+async def test_notes_import_large_body_annotations_and_idempotency(app_env):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    original, _ = await add_private_data(db, paper.id)
+    backup = {
+        "schema_version": 1,
+        "paper_states": [
+            {"canonical_key": paper.canonical_key, "reading_status": "read", "reading_progress": 0.95,
+             "starred": False, "user_rating": 3.5, "last_scroll_anchor": "b_0001"},
+            {"canonical_key": "arxiv:2504.10001", "reading_progress": 0.8},
+        ],
+        "annotations": [
+            {**original.model_dump(), "paper_id": paper.canonical_key},
+            {"id": "public-note", "paper_id": paper.canonical_key, "block_id": "b_0001",
+             "target_lang": "en", "start_offset": 1, "end_offset": 2, "note_md": "x" * (2 * 1024 * 1024 + 512)},
+        ],
+    }
+    imported = await client.post("/api/library/import-notes", json=backup)
+    assert imported.status_code == 200, imported.text
+    assert imported.json() == {
+        "matched_papers": 1, "missing_papers": 1, "updated_papers": 1,
+        "imported_annotations": 1, "skipped_annotations": 1,
+    }
+    detail = await db.get_paper(paper.id)
+    assert detail.starred and detail.user_rating == 3.5 and detail.reading_progress == 0.95
+    repeated = await client.post("/api/library/import-notes", json=backup)
+    assert repeated.json()["imported_annotations"] == 0
+    assert len(await db.list_annotations(paper.id)) == 2
+    over = b" " * (10 * 1024 * 1024 + 1)
+    assert (await client.post("/api/library/import-notes", content=over)).status_code == 413
+    assert (await client.post("/api/community/check", content=over)).status_code == 413
+
+
+@pytest.mark.parametrize("updated_at", [None, "2026-01-01T00:00:00Z"])
+async def test_notes_undated_or_stale_backup_preserves_local_state_and_imports_annotations(app_env, updated_at):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    async with db.write_tx() as conn:
+        await conn.execute("UPDATE papers SET last_opened_at = ? WHERE id = ?", ("2026-01-02T00:00:00Z", paper.id))
+    before = await db.get_paper(paper.id)
+    state = {
+        "canonical_key": paper.canonical_key, "reading_status": "archived", "reading_progress": 1.0,
+        "last_scroll_anchor": "remote-anchor", "user_rating": 5.0,
+    }
+    if updated_at is not None:
+        state["updated_at"] = updated_at
+    response = await client.post("/api/library/import-notes", json={
+        "paper_states": [state],
+        "annotations": [{
+            "id": "remote-note", "paper_id": paper.canonical_key, "block_id": "b_0001",
+            "target_lang": "en", "start_offset": 0, "end_offset": 1, "note_md": "Keep imported notes",
+        }],
+    })
+    assert response.status_code == 200
+    assert response.json()["updated_papers"] == 0
+    assert response.json()["imported_annotations"] == 1
+    assert await db.get_paper(paper.id) == before
+
+
+@pytest.mark.parametrize(("status", "progress"), [("unread", 0.0), ("reading", 0.4)])
+async def test_notes_newer_incomplete_backup_cannot_regress_local_values(app_env, status, progress):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    async with db.write_tx() as conn:
+        await conn.execute("UPDATE papers SET last_opened_at = ? WHERE id = ?", ("2026-01-02T00:00:00Z", paper.id))
+    before = await db.get_paper(paper.id)
+    response = await client.post("/api/library/import-notes", json={
+        "paper_states": [{
+            "canonical_key": paper.canonical_key, "updated_at": "2026-01-03T00:00:00Z", "starred": False,
+            "reading_progress": progress, "reading_status": status, "user_rating": None, "last_scroll_anchor": None,
+        }],
+    })
+    assert response.status_code == 200
+    assert response.json()["updated_papers"] == 0
+    assert await db.get_paper(paper.id) == before
+
+
+async def test_notes_equally_dated_backup_can_promote_local_state(app_env):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    await db.update_paper(paper.id, reading_status="unread", starred=False, reading_progress=0, user_rating=None)
+    stamp = "2026-01-02T00:00:00Z"
+    async with db.write_tx() as conn:
+        await conn.execute("UPDATE papers SET last_opened_at = ? WHERE id = ?", (stamp, paper.id))
+    response = await client.post("/api/library/import-notes", json={
+        "paper_states": [{
+            "canonical_key": paper.canonical_key, "updated_at": stamp, "reading_status": "read",
+            "reading_progress": 0.95, "last_scroll_anchor": "new-anchor", "starred": True, "user_rating": 4.0,
+        }],
+    })
+    assert response.json()["updated_papers"] == 1
+    detail = await db.get_paper(paper.id)
+    assert detail.reading_status == "read" and detail.reading_progress == 0.95
+    assert detail.starred and detail.user_rating == 4.0 and detail.last_scroll_anchor == "new-anchor"
+
+
+async def test_github_device_flow_and_token_mode(app_env, public_dns, monkeypatch):
+    app, client, db = app_env
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    current = 100.0
+    monkeypatch.setattr(github_auth, "time", type("Clock", (), {"monotonic": lambda: current}))
+    start_url = "https://github.com/login/device/code"
+    poll_url = "https://github.com/login/oauth/access_token"
+    token = "gho_offline_test_token_1234"
+    with respx.mock as routes:
+        start = routes.post(start_url).mock(return_value=httpx.Response(200, json={
+            "device_code": "remote-secret-code", "user_code": "AAAA-BBBB", "verification_uri": "https://github.com/login/device",
+            "expires_in": 600, "interval": 5,
+        }))
+        poll = routes.post(poll_url).mock(side_effect=[
+            httpx.Response(200, json={"error": "authorization_pending"}),
+            httpx.Response(200, json={"error": "slow_down"}),
+            httpx.Response(200, json={"access_token": token, "scope": "read:user", "token_type": "bearer"}),
+        ])
+        user = routes.get("https://api.github.com/user").mock(return_value=httpx.Response(200, json={
+            "login": LOGIN, "avatar_url": "https://avatars.githubusercontent.com/u/1",
+        }))
+        assert not (await client.get("/api/community/github/status")).json()["connected"]
+        response = await client.post("/api/community/github/device-start")
+        assert response.status_code == 200 and b"remote-secret-code" not in response.content
+        assert start.calls.last.request.content == b"client_id=unit-test-client&scope=read%3Auser"
+        body = {"device_code": response.json()["device_code"]}
+        assert (await client.post("/api/community/github/device-poll", json=body)).json()["status"] == "authorization_pending"
+        assert not poll.called
+        current += 5
+        assert (await client.post("/api/community/github/device-poll", json=body)).json()["status"] == "authorization_pending"
+        current += 5
+        slowed = (await client.post("/api/community/github/device-poll", json=body)).json()
+        assert slowed["status"] == "slow_down" and slowed["interval"] == 10
+        current += 10
+        connected = await client.post("/api/community/github/device-poll", json=body)
+        assert connected.json()["status"] == "connected" and token not in connected.text
+        assert user.calls.last.request.headers["Authorization"] == f"Bearer {token}"
+        assert poll.call_count == 3
+    token_path = db.asset_data_dir / ".github_token"
+    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    assert app.state.community_github.credential().login == LOGIN
+    status = await client.get("/api/community/github/status")
+    assert status.json()["login"] == LOGIN and token not in status.text
+    assert not (await client.delete("/api/community/github/disconnect")).json()["connected"]
+    assert not token_path.exists()
+
+
+@pytest.mark.parametrize("custom", [False, True])
+async def test_community_share_upload_contract(app_env, public_dns, monkeypatch, custom):
+    app, client, db = app_env
+    paper, _ = await populate_paper(db)
+    await add_private_data(db, paper.id)
+    token = "gho_mocked_local_token"
+    credential = github_auth.Credential(token=token, login=LOGIN)
+    app.state.community_github._save(credential)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", "https://official.example.org" if custom else GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY, "community_source_url": SOURCE_URL})
+    upload_root = "https://bucket.example.net/s3"
+    staged = f"{LOGIN}/ba56e88a-b72a-4fa1-91e3-8133a63d8305"
+    uploaded = {}
+    expected_files = {}
+
+    def presign(request):
+        assert request.headers["authorization"] == f"Bearer {token}"
+        body = json.loads(request.content)
+        assert body["canonical_key"] == paper.canonical_key and body["slug"] == "arxiv_2501.12948"
+        expected_files.update({file["path"]: file for file in body["files"]})
+        return httpx.Response(200, json={
+            "staging_id": staged, "github_login": LOGIN,
+            "uploads": [{
+                "path": path, "url": f"{upload_root}/{path}?X-Amz-Signature=signed",
+                "headers": {
+                    "x-amz-content-sha256": file["sha256"], "Content-Type": file["content_type"],
+                    "Content-Length": str(file["size"]),
+                },
+            } for path, file in expected_files.items()],
+        })
+
+    def put(request):
+        path = request.url.path.removeprefix("/s3/")
+        file = expected_files[path]
+        assert "authorization" not in request.headers
+        assert request.headers["x-amz-content-sha256"] == file["sha256"] == hashlib.sha256(request.content).hexdigest()
+        assert int(request.headers["content-length"]) == file["size"] == len(request.content)
+        assert request.headers["content-type"] == file["content_type"]
+        uploaded[path] = request.content
+        return httpx.Response(200)
+
+    def create_pr(request):
+        assert request.headers["authorization"] == f"Bearer {token}"
+        body = json.loads(request.content)
+        manifest = body["manifest"]
+        assert body["staging_id"] == manifest["staging_id"] == staged
+        assert {entry["path"] for entry in manifest["files"]} == uploaded.keys() == expected_files.keys()
+        assert manifest["translatable_blocks"] == 1 and b"PRIVATE" not in uploaded["bundle.json"]
+        return httpx.Response(201, json={
+            "pr_number": 42, "pr_url": "https://github.com/owner/paperflow-library/pull/42",
+            "branch": f"submit/{manifest['slug']}-{manifest['revision']}",
+        })
+
+    with respx.mock(assert_all_called=False) as routes:
+        mock_catalog(routes, {
+            "canonical_key": paper.canonical_key, "slug": "arxiv_2501.12948",
+            "arxiv_version": "v2", "revision": "abc123456789", "contributor": {"github_login": LOGIN}, "title": "Previous",
+        })
+        presign_route = routes.post(f"{GATEWAY}/api/submit/presign").mock(side_effect=presign)
+        routes.put(url__regex=re.compile(r"^https://bucket\.example\.net/s3/")).mock(side_effect=put)
+        routes.post(f"{GATEWAY}/api/submit/pr").mock(side_effect=create_pr)
+        preview = await client.post(f"/api/papers/{paper.id}/community-preview")
+        assert preview.json()["version_action"] == "upgrade"
+        assert preview.json()["stripped_private_counts"] == {"annotations": 1, "chats": 1}
+        if custom:
+            guarded = await client.post(f"/api/papers/{paper.id}/community-share")
+            assert guarded.status_code == 403 and not presign_route.called
+        shared = await client.post(f"/api/papers/{paper.id}/community-share", json={"allow_custom_gateway": custom})
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["pr_number"] == 42 and len(shared.json()["revision"]) == 12 and token not in shared.text
+        assert (await db.get_paper(paper.id)).community_pr_url == shared.json()["pr_url"]
+
+
+@pytest.mark.parametrize(("changes", "expected"), [
+    ({"title": " \t "}, "title"),
+    ({"authors": []}, "authors"),
+    ({"authors": ["A. Researcher", " "]}, "authors"),
+    ({"one_line_summary": " "}, "summary"),
+    ({"tags": ["machine-learning", "基座与架构"]}, "domain tag"),
+    ({}, "translated block"),
+])
+async def test_share_quality_preflight_runs_before_gateway(app_env, public_dns, monkeypatch, changes, expected):
+    app, client, db = app_env
+    paper, _ = await populate_paper(db)
+    if changes:
+        await db.update_paper(paper.id, **changes)
+    else:
+        [block] = await db.list_blocks(paper.id)
+        block.draft_zh_html = "<p> &nbsp; </p>"
+        block.polished_zh_html = "<math><mi>x</mi></math>"
+        await db.replace_paper_blocks(paper.id, [block], preserve_translation_state=True)
+        assert (await db.get_paper(paper.id)).translated_blocks == 1
+
+    app.state.community_github._save(github_auth.Credential(token="gho_mocked_local_token", login=LOGIN))
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL, "community_gateway_url": GATEWAY})
+    with respx.mock(assert_all_called=False) as routes:
+        catalog = mock_catalog(routes)
+        gateway = routes.post(f"{GATEWAY}/api/submit/presign").mock(return_value=httpx.Response(500))
+        preview = await client.post(f"/api/papers/{paper.id}/community-preview")
+        assert preview.status_code == 200
+        eligibility = preview.json()
+        assert eligibility["eligible"] is False and expected in eligibility["reason"]
+        rejected = await client.post(f"/api/papers/{paper.id}/community-share")
+        assert rejected.status_code == 409
+        assert rejected.json() == {"eligible": False, "reason": eligibility["reason"], "detail": eligibility["reason"]}
+        assert not catalog.called and not gateway.called
+
+
+async def test_seed_and_existing_database_migration(source_db, tmp_path):
+    paper, _ = await populate_paper(source_db)
+    output = tmp_path / "seed"
+    assert await seed_export(output, LOGIN, db_path=source_db.db_path, data_dir=source_db.asset_data_dir) == 1
+    published = output / "published"
+    [item] = json.loads((published / "catalog.json").read_bytes())["papers"]
+    slug, revision = item["slug"], item["revision"]
+    assert item["published_prefix"] == f"{slug}/{revision}"
+    manifest = json.loads((output / "manifests" / slug / "manifest.json").read_bytes())
+    assert manifest["revision"] == revision
+    for file in manifest["files"]:
+        resource = (published / slug / revision / file["path"]).read_bytes()
+        assert len(resource) == file["size"] and hashlib.sha256(resource).hexdigest() == file["sha256"]
+    assert not (output / "bundles").exists() and not (output / "catalog.json").exists()
+    await source_db.close()
+    with sqlite3.connect(source_db.db_path) as conn:
+        for column in ("source_origin", "community_revision", "community_contributor", "community_pr_url", "models_used_json"):
+            conn.execute(f"ALTER TABLE papers DROP COLUMN {column}")
+    await source_db.init_db()
+    await source_db.init_db()
+    migrated = await source_db.get_paper(paper.id)
+    assert migrated.source_origin == "local" and migrated.community_revision is None
+
+
+async def test_chunked_notes_body_limit(app_env):
+    _, client, _ = app_env
+
+    async def body():
+        for _ in range(11):
+            yield b" " * (1024 * 1024)
+
+    response = await client.post("/api/library/import-notes", headers={"content-type": "application/json"}, content=body())
+    assert response.status_code == 413
+
+
+async def test_bad_community_revision_rolls_back_upgrade(app_env, source_db, public_dns, tmp_path):
+    _, client, target = app_env
+    source, _ = await populate_paper(source_db)
+    local, local_dir = await populate_paper(target)
+    note, _ = await add_private_data(target, local.id)
+    original = (local_dir / "dual.pdf").read_bytes()
+    await source_db.update_paper(source.id, title="Corrupted upgrade")
+    output = tmp_path / "export"
+    export = await export_paper_bundle(source_db, source.id, output, contributor=LOGIN)
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    with respx.mock(assert_all_called=False) as routes:
+        item, bundle = mock_edition(routes, export, output)
+        payload = json.loads((output / "bundle.json").read_bytes())
+        payload["paper"]["title"] = "Tampered content"
+        bundle.mock(return_value=httpx.Response(200, json=payload))
+        mock_catalog(routes, item)
+        response = await client.post("/api/community/import", json={"slug": item["slug"], "upgrade": True})
+        assert response.status_code == 502 and "revision" in response.text
+    assert (local_dir / "dual.pdf").read_bytes() == original
+    assert (await target.get_paper(local.id)).title != "Tampered content"
+    assert await target.list_annotations(local.id) == [note]
+
+
+async def test_settings_env_defaults_and_overrides(app_env, monkeypatch):
+    _, client, _ = app_env
+    monkeypatch.setenv("PAPERFLOW_COMMUNITY_SOURCE_URL", SOURCE_URL + "/")
+    monkeypatch.setenv("PAPERFLOW_COMMUNITY_GATEWAY_URL", GATEWAY + "/")
+    settings = (await client.get("/api/settings")).json()
+    assert settings["community_source_url"] == SOURCE_URL
+    assert settings["community_gateway_url"] == GATEWAY
+    await client.patch("/api/settings", json={"theme": "light"})
+    monkeypatch.setenv("PAPERFLOW_COMMUNITY_SOURCE_URL", "https://new-source.example")
+    assert (await client.get("/api/settings")).json()["community_source_url"] == "https://new-source.example"
+    await client.patch("/api/settings", json={"community_source_url": ""})
+    assert (await client.get("/api/settings")).json()["community_source_url"] == ""
