@@ -15,11 +15,10 @@
   </p>
 
   <p>
-    <a href="https://paperflow.nowlab.app"><img src="https://img.shields.io/badge/免登录试读-paperflow.nowlab.app-B35442?style=flat-square&labelColor=23201D" alt="在线体验" /></a>
-    <a href="https://github.com/chiron-xu/paperflow/releases/latest"><img src="https://img.shields.io/github/v/release/chiron-xu/paperflow?style=flat-square&color=4A453F&labelColor=23201D&label=Release" alt="最新版本" /></a>
-    <a href="https://github.com/chiron-xu/paperflow/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/chiron-xu/paperflow/ci.yml?branch=main&style=flat-square&label=CI&labelColor=23201D" alt="CI 状态" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-5C5751?style=flat-square&labelColor=23201D" alt="开源协议" /></a>
-    <a href="https://github.com/chiron-xu/paperflow/stargazers"><img src="https://img.shields.io/github/stars/chiron-xu/paperflow?style=flat-square&color=B35442&labelColor=23201D" alt="GitHub Stars" /></a>
+    <a href="https://paperflow.nowlab.app"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E8%AF%95%E8%AF%BB-paperflow.nowlab.app-B35442?style=flat-square&amp;labelColor=23201D" alt="在线体验" /></a>
+    <a href="https://github.com/chiron-xu/paperflow-library"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fpaperflow-cdn.nowlab.app%2Fpublished%2Fcatalog.json&amp;query=%24.papers.length&amp;label=%E7%A4%BE%E5%8C%BA%E4%B9%A6%E5%BA%93&amp;suffix=%20%E7%AF%87&amp;color=4A453F&amp;labelColor=23201D&amp;style=flat-square" alt="社区书库收录论文数" /></a>
+    <a href="https://github.com/chiron-xu/paperflow/releases/latest"><img src="https://img.shields.io/github/v/release/chiron-xu/paperflow?style=flat-square&amp;color=4A453F&amp;labelColor=23201D&amp;label=Release" alt="最新版本" /></a>
+    <a href="https://github.com/chiron-xu/paperflow/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/chiron-xu/paperflow/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=23201D" alt="CI 状态" /></a>
   </p>
 
   <p>
@@ -87,7 +86,7 @@
 
 ## 先白嫖着读（免登录，免配 Key）
 
-点下面任意一篇直接进阅读器，划线、笔记和阅读进度自动保存在浏览器本地，随时导出带走：
+点下面任意一篇直接进阅读器，划线、笔记和阅读进度自动保存在浏览器本地，随时导出带走（完整书单见 [社区论文库](https://github.com/chiron-xu/paperflow-library)）：
 
 | 论文 | 年份 | arXiv | 入口 |
 | :--- | :---: | :---: | :--- |
