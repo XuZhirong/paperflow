@@ -96,7 +96,7 @@ S3_REGION=auto \
 .venv/bin/python infra/deploy/seed_upload.py /path/to/seed /path/to/paperflow-library --skip-existing
 ```
 
-`published/catalog.json` uses `Cache-Control: public, max-age=300, stale-while-revalidate=600` and versioned edition assets use `public, max-age=31536000, immutable`.
+`published/catalog.json` uses `Cache-Control: public, max-age=60, stale-while-revalidate=120` and versioned edition assets use `public, max-age=31536000, immutable`.
 
 ## 6. Live Verification
 
@@ -137,4 +137,4 @@ S3_REGION=auto \
 
 1. Restore a previous R2-compatible deployment in Pages for `paperflow-web` or Worker Deployments for `paperflow-api`. Keep the custom domains and R2 bindings in place.
 2. To withdraw the CDN, disconnect custom domain `paperflow-cdn.nowlab.app` from R2 bucket `nowlab-paperflow` and remove only Cache Rule ref `paperflow_cache_json`. Preserve all other zone records, rules, and zone-wide settings.
-3. To roll back catalog publication, keep the edition objects referenced by the prior catalog. Re-upload that `published/catalog.json` with `public, max-age=300, stale-while-revalidate=600` and purge only `https://paperflow-cdn.nowlab.app/published/catalog.json`.
+3. To roll back catalog publication, keep the edition objects referenced by the prior catalog. Re-upload that `published/catalog.json` with `public, max-age=60, stale-while-revalidate=120` and purge only `https://paperflow-cdn.nowlab.app/published/catalog.json`.

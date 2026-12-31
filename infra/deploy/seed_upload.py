@@ -16,7 +16,7 @@ from urllib.parse import quote, quote_from_bytes, unquote_to_bytes, urlsplit
 import httpx
 
 PUBLIC_BUCKET = "nowlab-paperflow"
-CATALOG_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=600"
+CATALOG_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=120"
 EDITION_CACHE_CONTROL = "public, max-age=31536000, immutable"
 SLUG = re.compile(r"(?:arxiv_[a-z0-9._-]+|doi_[a-f0-9]{16})")
 REVISION = re.compile(r"[a-f0-9]{12}")

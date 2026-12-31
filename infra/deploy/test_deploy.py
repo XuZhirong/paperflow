@@ -279,7 +279,7 @@ class SeedTests(unittest.TestCase):
         self.assertEqual([upload.key for upload in uploads], [self.key])
         catalog_path = "/nowlab-paperflow/published/catalog.json"
         expected_cache = {
-            catalog_path: "public, max-age=300, stale-while-revalidate=600",
+            catalog_path: "public, max-age=60, stale-while-revalidate=120",
             f"/nowlab-paperflow/{self.key}": "public, max-age=31536000, immutable",
         }
         remote = {}
