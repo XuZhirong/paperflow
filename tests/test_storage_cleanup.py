@@ -1022,7 +1022,9 @@ async def test_scheduler_llm_config_error_emits_clear_chinese_message(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
-def test_scripts_and_docs_invariants() -> None:
+def test_scripts_and_docs_invariants(tmp_path: Path) -> None:
+    import sys
+
     root = Path(__file__).resolve().parent.parent
 
     # Fallback HTML build command uses VITE_APP_MODE=local
@@ -1048,15 +1050,28 @@ def test_scripts_and_docs_invariants() -> None:
     assert "VITE_APP_MODE=local npm run build" in launch_sh
     assert "rotate_log_if_large" in launch_sh
 
-    # Verify start.sh port-occupied detection fails fast on a bound localhost port
+    # Verify start.sh port-occupied detection fails fast in an isolated stub workspace (no network/installs on CI)
+    sandbox = tmp_path / "start_sandbox"
+    (sandbox / ".venv" / "bin").mkdir(parents=True)
+    (sandbox / ".babeldoc" / "bin").mkdir(parents=True)
+    (sandbox / "frontend" / "dist").mkdir(parents=True)
+    (sandbox / "start.sh").write_text(start_sh, encoding="utf-8")
+    venv_stub = sandbox / ".venv" / "bin" / "python"
+    venv_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    venv_stub.chmod(0o755)
+    babel_stub = sandbox / ".babeldoc" / "bin" / "python"
+    babel_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    babel_stub.chmod(0o755)
+    (sandbox / "frontend" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         busy_port = srv.getsockname()[1]
         proc = subprocess.run(
-            ["bash", str(root / "start.sh"), "--port", str(busy_port)],
-            cwd=root,
+            ["bash", str(sandbox / "start.sh"), "--port", str(busy_port)],
+            cwd=sandbox,
             capture_output=True,
             text=True,
             timeout=20,
