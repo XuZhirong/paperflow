@@ -1184,21 +1184,23 @@ class AICompanionService:
                         await fill_known_org_domain(self.db, paper, changes)
 
             domain = changes.get("org_domain", paper.org_domain)
-            if emblem:
+            cached = (
+                cached_org_icon(paper, data_dir=self.data_dir)
+                if domain and domain == paper.org_domain
+                else None
+            )
+            icon_url = cached
+            if domain and (force or (not cached and (not recent or domain != paper.org_domain))):
+                attempted = True
+                icon_url = await fetch_org_icon(
+                    paper_id, domain, data_dir=self.data_dir, db=self.db, links=links,
+                ) or cached
+            if icon_url:
+                icon_kind = "org"
+            elif emblem:
                 icon_url, icon_kind = emblem, "emblem"
             else:
-                cached = (
-                    cached_org_icon(paper, data_dir=self.data_dir)
-                    if domain and domain == paper.org_domain
-                    else None
-                )
-                icon_url = cached
-                if domain and (force or (not cached and (not recent or domain != paper.org_domain))):
-                    attempted = True
-                    icon_url = await fetch_org_icon(
-                        paper_id, domain, data_dir=self.data_dir, db=self.db, links=links,
-                    ) or cached
-                icon_kind = "org" if icon_url else None
+                icon_kind = None
             changes.update(icon_url=icon_url, icon_kind=icon_kind)
 
             # Bound retries for unknown affiliations and missing icons, including concurrent refreshes.
@@ -1207,7 +1209,7 @@ class AICompanionService:
                 or not changes.get("primary_org", paper.primary_org)
                 or changes.get("ai_rating", paper.ai_rating) is None
                 or not changes.get("ai_rating_reason", paper.ai_rating_reason)
-                or not icon_url
+                or icon_kind != "org"
             ):
                 if len(self._card_meta_attempts) >= _CARD_META_ATTEMPT_LIMIT:
                     self._card_meta_attempts.pop(next(iter(self._card_meta_attempts)))

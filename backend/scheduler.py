@@ -877,7 +877,8 @@ class JobScheduler:
                 current = await self.db.get_paper(paper_id)
                 if current is None or (
                     current.ai_rating is not None and current.ai_rating_reason
-                    and current.primary_org and current.org_domain and current.icon_url
+                    and current.primary_org and current.org_domain
+                    and current.icon_url and current.icon_kind == "org"
                 ):
                     return {}
             layout = self._layout_tasks.get(paper_id)

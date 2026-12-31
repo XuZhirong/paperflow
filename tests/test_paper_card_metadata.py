@@ -167,30 +167,32 @@ def test_sort_by_year_orders_before_pagination(tmp_path: Path) -> None:
             assert [paper["id"] for paper in response.json()] == expected[offset:offset + 2]
 
 
-@pytest.mark.parametrize("marked", [False, True])
-async def test_paper_emblem_takes_priority_over_org_fetch(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+@pytest.mark.parametrize("org_available", [True, False])
+async def test_org_icon_takes_priority_over_paper_emblem(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org_available: bool
 ) -> None:
     paper = await _paper(db)
     emblem = _write_emblem(paper.id, tmp_path)
-    blocks = [_image_block(paper.id, emblem, order_index=18 if marked else 0)]
-    if marked:
-        save_layout_hints(
-            paper.id, PaperLayoutHints(paper_id=paper.id, block_roles={"b_logo": "masthead_emblem"}),
-            data_dir=tmp_path,
-        )
-    await db.replace_paper_blocks(paper.id, blocks)
+    save_layout_hints(
+        paper.id, PaperLayoutHints(paper_id=paper.id, block_roles={"b_logo": "masthead_emblem"}),
+        data_dir=tmp_path,
+    )
+    await db.replace_paper_blocks(paper.id, [_image_block(paper.id, emblem, order_index=18)])
     await db.update_paper(
         paper.id, primary_org="Example Research", org_domain="example.org",
         ai_rating=3.0, ai_rating_reason="适合选读方法章节。",
     )
-    network = AsyncMock(side_effect=AssertionError("emblem should prevent network fetch"))
-    monkeypatch.setattr(security, "safe_fetch", network)
+    org_icon = f"/api/papers/{paper.id}/assets/org_icon.png"
+    fetch = AsyncMock(return_value=org_icon if org_available else None)
+    monkeypatch.setattr("backend.sources.paper_identity.fetch_org_icon", fetch)
 
     service = AICompanionService(db, None, data_dir=tmp_path)
     updated = await service.ensure_paper_card_metadata(paper.id)
-    assert (updated.icon_url, updated.icon_kind) == (emblem, "emblem")
-    network.assert_not_awaited()
+    fetch.assert_awaited_once()
+    if org_available:
+        assert (updated.icon_url, updated.icon_kind) == (org_icon, "org")
+    else:
+        assert (updated.icon_url, updated.icon_kind) == (emblem, "emblem")
 
 
 @pytest.mark.parametrize("in_figure", [False, True])
