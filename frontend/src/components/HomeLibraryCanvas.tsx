@@ -180,6 +180,7 @@ const LibraryPaperCard = memo(function LibraryPaperCard({
           if (event.currentTarget.parentElement?.hasAttribute("data-tucked")) onReturn();
           else openPaper();
         }}>
+        <span className="pf-card-sheen-clip" aria-hidden="true"><span data-card-sheen /></span>
         <header className="pf-library-rail">
           <div className="pf-library-byline" data-fan-byline>
             <PaperOrgMark paper={paper} />

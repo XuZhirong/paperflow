@@ -51,6 +51,74 @@ interface ReaderBlockItemProps {
 const EXISTING_LIST_MARKER_RE =
   /^(\d+[.)]|[•·\-–—*]|\([a-z0-9]+\)|[a-z]\)|[ivx]+\.)\s/i;
 
+const MIN_ROSTER_NAMES = 6;
+const ROSTER_NAME_WORD = /^(?=[\p{L}\p{M}'’\p{Pd}]*\p{Ll})(?:\p{Ll}['’])?\p{Lu}[\p{L}\p{M}]*(?:['’\p{Pd}]\p{L}[\p{L}\p{M}]*)*$/u;
+const ROSTER_INITIAL = /^(?:\p{Lu}|(?:\p{Lu}\.)+)$/u;
+const ROSTER_NAME_PARTICLE = /^(?!of$|and$|for$|the$)\p{Ll}{1,3}$/u;
+
+function isRosterName(name: string): boolean {
+  const words = name.split(" ");
+  return words.length <= 5 && words.some((word) => ROSTER_NAME_WORD.test(word)) &&
+    words.every((word, index) => ROSTER_NAME_WORD.test(word) || ROSTER_INITIAL.test(word) ||
+      (index > 0 && index < words.length - 1 && ROSTER_NAME_PARTICLE.test(word)));
+}
+
+function flowLegacyRoster(html: string): string {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const { content } = template;
+  if (content.querySelector(".pf-author-roster, .pf-math, .katex, math, code, pre, img, svg, table")) return html;
+  const breaks = [...content.querySelectorAll("br.ltx_break")];
+  const parent = breaks[0]?.parentNode;
+  if (!parent || breaks.length < MIN_ROSTER_NAMES - 1 || !breaks.every((br) => br.parentNode === parent)) return html;
+  const children = [...parent.childNodes];
+  if (children.some((node) => node instanceof Element && !node.matches("br.ltx_break, a, span, b, strong, em, i, sup"))) return html;
+
+  const roster = document.createElement("span");
+  roster.className = "pf-author-roster";
+  let name = document.createElement("span");
+  name.className = "pf-roster-name";
+  for (const node of children) {
+    if (!(node instanceof HTMLBRElement && node.classList.contains("ltx_break"))) {
+      name.append(node);
+      continue;
+    }
+    node.remove();
+    if (name.textContent?.trim()) {
+      roster.append(name);
+      name = name.cloneNode(false) as HTMLSpanElement;
+    }
+  }
+  if (name.textContent?.trim()) roster.append(name);
+  const entries = [...roster.children];
+  const names = entries.map((entry) => (entry.textContent ?? "").normalize("NFC").trim().replace(/\s+/g, " "));
+  const lead = entries[0];
+  const boldLead = lead?.querySelector("b, strong, .ltx_font_bold") ||
+    [...(lead?.querySelectorAll<HTMLElement>("[style]") ?? [])].some((el) =>
+      /^(?:bold|bolder|[6-9]\d{2}|1000)$/.test(el.style.fontWeight));
+  if (new Set(names.map((value) => value.toLowerCase())).size < MIN_ROSTER_NAMES ||
+      boldLead || !names.every(isRosterName)) return html;
+
+  for (const entry of entries.slice(1)) {
+    const separator = document.createElement("span");
+    separator.className = "pf-roster-sep";
+    separator.setAttribute("aria-hidden", "true");
+    separator.textContent = "·";
+    entry.before(separator);
+  }
+  parent.appendChild(roster);
+  return template.innerHTML;
+}
+
+function normalizedCopyText(html: string): string {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  if (template.content.querySelector("img, svg, math, .katex, table, pre")) return "";
+  for (const br of template.content.querySelectorAll("br")) br.replaceWith("\n");
+  for (const paragraph of template.content.querySelectorAll("p, li, div")) paragraph.before("\n");
+  return (template.content.textContent ?? "").normalize("NFC").replace(/[\s、,，·;；]+/g, " ").trim();
+}
+
 export const ReaderBlockItem = memo(function ReaderBlockItem({
   block,
   tocSectionId,
@@ -85,19 +153,26 @@ export const ReaderBlockItem = memo(function ReaderBlockItem({
 }: ReaderBlockItemProps) {
   const leadKind = block.kind === "caption" ? "caption" :
     block.kind === "heading" && block.section_level <= 1 && editorialRole !== "runin_heading" ? "section" : null;
+  const isRoster = block.dom_attrs?.["data-pf-roster"] === "true";
+  const flowRoster = isRoster || (isCompact && block.kind === "paragraph");
   const safeEnHtml = useMemo(() => {
     const html = sanitizePaperHtml(block.en_html);
-    return leadKind && html ? renderPaperLead(html, leadKind) : html;
-  }, [block.en_html, leadKind]);
+    if (leadKind && html) return renderPaperLead(html, leadKind);
+    return flowRoster && html.includes("ltx_break") ? flowLegacyRoster(html) : html;
+  }, [block.en_html, leadKind, flowRoster]);
   const rawZhHtml = getBlockZhHtml(block);
   const isHeading = block.kind === "heading" || block.kind === "title";
   const safeZhHtml = useMemo(
     () => {
       const html = rawZhHtml ? formatZhHtml(sanitizePaperHtml(rawZhHtml)) : null;
       const formatted = leadKind && html ? renderPaperLead(html, leadKind) : html;
-      return isHeading && formatted ? distinctHeadingTranslation(safeEnHtml, formatted) : formatted;
+      if (!formatted) return formatted;
+      if (isHeading) return distinctHeadingTranslation(safeEnHtml, formatted);
+      const enText = normalizedCopyText(safeEnHtml);
+      if (enText && enText === normalizedCopyText(formatted)) return null;
+      return isRoster && formatted.includes("ltx_break") ? flowLegacyRoster(formatted) : formatted;
     },
-    [rawZhHtml, formatZhHtml, leadKind, isHeading, safeEnHtml],
+    [rawZhHtml, formatZhHtml, leadKind, isHeading, isRoster, safeEnHtml],
   );
   const visualInfo = useMemo(() => detectPinnableVisual(block), [block]);
   const missingVisual = block.dom_attrs?.["data-missing-visual"] === "true" ||
@@ -184,7 +259,7 @@ export const ReaderBlockItem = memo(function ReaderBlockItem({
     inExhibit ? "pf-block-in-exhibit" : "",
     inGridGroup ? "pf-block-in-grid-group" : "",
     callout ? `pf-block-callout pf-callout-${callout.style}` : "",
-    isCompact ? "pf-block-compact" : "",
+    isCompact || isRoster ? "pf-block-compact" : "",
   ]
     .filter(Boolean)
     .join(" ");

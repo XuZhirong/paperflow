@@ -52,8 +52,9 @@ export function PaperOrgMark({ paper }: { paper: PaperSummary }) {
           onLoad={async ({ currentTarget }) => {
             const { naturalWidth, naturalHeight } = currentTarget;
             const isSvg = /^[^?#]*\.svg(?:[?#]|$)/i.test(iconUrl);
-            const validSize = isSvg || Math.min(naturalWidth, naturalHeight) >= 24;
-            const hasPaint = !isSvg || !isAllowedPaperAssetUrl(iconUrl) || await hasStandaloneSvgPaint(iconUrl);
+            const isPaperAsset = isAllowedPaperAssetUrl(iconUrl);
+            const validSize = isSvg || Math.min(naturalWidth, naturalHeight) >= (isPaperAsset ? 16 : 24);
+            const hasPaint = !isSvg || !isPaperAsset || await hasStandaloneSvgPaint(iconUrl);
             if (currentTarget.isConnected) setImage({ url: iconUrl, loaded: validSize && hasPaint });
           }}
           onError={() => setImage({ url: iconUrl, loaded: false })} />

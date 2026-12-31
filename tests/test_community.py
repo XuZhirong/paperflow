@@ -1832,3 +1832,17 @@ async def test_community_clients_support_tun_fake_ip_and_https_proxy(
     assert proxied["reachable"] is False
     assert seen == [b"CONNECT community.example:443 HTTP/1.1"]
 
+
+async def test_export_strips_internal_brief_organization_reviewed(source_db: Database, tmp_path: Path):
+    from backend.schemas import TranslationBrief
+
+    paper, _ = await populate_paper(source_db)
+    await source_db.update_paper(
+        paper.id,
+        brief=TranslationBrief(domain="AI", organization_reviewed=True),
+    )
+    out = tmp_path / "export_brief"
+    await export_paper_bundle(source_db, paper.id, out, contributor=LOGIN)
+    raw = json.loads((out / "bundle.json").read_bytes())
+    assert "organization_reviewed" not in raw["paper"]["brief"]
+

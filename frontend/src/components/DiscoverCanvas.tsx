@@ -581,6 +581,7 @@ const DiscoverRow = memo(function DiscoverRow({
           activateCard(e.currentTarget);
         }}
       >
+        <span className="pf-card-sheen-clip" aria-hidden="true"><span data-card-sheen /></span>
         {isSelected && <m.span className="pf-discover-active-rule" aria-hidden="true"
           layoutId={reduced ? undefined : "discover-active-row"} transition={MOTION.spatialSpring} />}
         <header className="pf-discover-rail">
@@ -722,6 +723,7 @@ const CommunityDiscoverRow = memo(function CommunityDiscoverRow({
       if (event.currentTarget.parentElement?.hasAttribute("data-tucked") &&
           event.target instanceof Element && !event.target.closest("button, a")) onMove(index);
     }}>
+      <span className="pf-card-sheen-clip" aria-hidden="true"><span data-card-sheen /></span>
       <header className="pf-discover-rail">
         <div className="pf-discover-byline" data-fan-byline>
           <span data-fan-org aria-hidden="true">

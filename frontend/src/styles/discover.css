@@ -789,8 +789,7 @@
 .pf-discover-list[data-fan] { margin-block-end: var(--pf-fan-last-overflow, 0px); }
 .pf-discover-slot { min-width: 0; }
 .pf-discover-list[data-fan] .pf-discover-row {
-  overflow: clip;
-  contain: layout style paint;
+  contain: layout style;
   pointer-events: auto;
   transform-origin: top center;
   transition-property: border-color;

@@ -116,7 +116,7 @@
 <summary><strong>习惯自己敲命令？3 行直接启动</strong></summary>
 
 ```bash
-git clone --branch v0.1.1 --depth 1 https://github.com/chiron-xu/paperflow.git
+git clone --branch v0.1.2 --depth 1 https://github.com/chiron-xu/paperflow.git
 cd paperflow
 ./start.sh --open
 ```

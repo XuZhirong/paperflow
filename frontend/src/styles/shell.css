@@ -805,6 +805,8 @@
 }
 
 :is(.pf-library-list, .pf-discover-list)[data-fan] {
+  /* The denser porcelain at the overlap keeps lettering on each rail legible. */
+  --pf-deck-edge-layer: var(--pf-deck-card-edge);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(var(--pf-fan-card-height), 1fr);
@@ -829,29 +831,95 @@
 :is(.pf-library-card, .pf-discover-row) {
   border: 1px solid var(--pf-border);
   border-radius: 22px;
-  background: var(--pf-deck-card-gloss), var(--pf-deck-card-fill);
+  background: var(--pf-deck-card-gloss), var(--pf-deck-edge-layer, none), var(--pf-deck-card-fill);
   box-shadow: var(--pf-deck-card-rim), var(--pf-deck-card-shadow);
 }
 
 :root[data-palette="adaptive"] :is(.pf-library-card, .pf-discover-row) {
   background: linear-gradient(122deg, transparent 34%, color-mix(in srgb, var(--pf-accent) 5%, transparent), transparent 86%),
-    var(--pf-deck-card-gloss), var(--pf-deck-card-fill);
+    var(--pf-deck-card-gloss), var(--pf-deck-edge-layer, none), var(--pf-deck-card-fill);
 }
 
-[data-focal]:not([data-fan-hidden]) > :is(.pf-library-card, .pf-discover-row):not([inert] *) {
-  box-shadow: var(--pf-deck-card-rim), var(--pf-deck-focal-shadow);
+:is(.pf-library-card, .pf-discover-row)::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  box-shadow: var(--pf-deck-focal-shadow);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--pf-ease-enter);
+}
+
+[data-focal]:not([data-fan-hidden]) > [data-fan-card]::before { opacity: 1; }
+
+:is(.pf-library-list, .pf-discover-list):not([data-fan-scrolling]) >
+  [data-focal]:not([data-fan-hidden]) > [data-fan-card]:not([inert] *) {
+  -webkit-backdrop-filter: blur(14px) saturate(155%);
+  backdrop-filter: blur(14px) saturate(155%);
 }
 
 [data-fan] > :not([data-fan-hidden]) > [data-fan-card] {
-  will-change: transform, opacity;
+  will-change: transform;
 }
 
-[data-fan] > :not([data-fan-hidden]) :is([data-fan-body], [data-fan-actions], [data-fan-summary], [data-fan-colophon], [data-fan-provenance], [data-fan-filament]) {
+[data-fan-morph] > [data-fan-card]::before {
   will-change: opacity;
 }
 
-[data-fan] > :not([data-fan-hidden]) :is([data-fan-byline], [data-fan-spine]) {
+[data-fan-morph] [data-fan-body] {
+  will-change: opacity;
+}
+
+[data-fan-morph] [data-fan-byline] {
+  will-change: transform;
+}
+
+[data-fan-morph] [data-fan-spine] {
   will-change: transform, opacity;
+}
+
+.pf-card-sheen-clip {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+[data-card-sheen] { display: none; }
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  [data-card-sheen] {
+    display: block;
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: min(80%, 36rem);
+    height: 16rem;
+    background: var(--pf-deck-card-sheen);
+    translate: -50% -50%;
+    transform: translate(var(--pf-sheen-x, 0px), var(--pf-sheen-y, 0px));
+    opacity: 0;
+    transition: opacity 180ms var(--pf-ease-enter);
+  }
+
+  [data-sheen-active] {
+    opacity: 1;
+    transform: translate3d(var(--pf-sheen-x, 0px), var(--pf-sheen-y, 0px), 0);
+    will-change: transform, opacity;
+  }
+
+  [data-fan-scrolling] [data-card-sheen] {
+    opacity: 0;
+    transition: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.pf-library-card, .pf-discover-row)::before { transition: none; }
 }
 
 .pf-library-list[data-fan] > [data-fan-hidden] > [data-fan-card] {
@@ -867,13 +935,12 @@
   min-width: 0;
   height: var(--pf-fan-card-height);
   padding: var(--pf-library-card-top) 24px 16px 28px;
-  overflow: clip;
-  contain: layout style paint;
+  contain: layout style;
   transform-origin: top center;
   pointer-events: auto;
 }
 
-.pf-library-slot:is([data-focal], :focus-within) > .pf-library-card {
+.pf-library-slot:focus-within > .pf-library-card {
   border-color: color-mix(in srgb, var(--pf-border) 78%, var(--pf-accent));
 }
 
@@ -1161,8 +1228,9 @@
 
 .pf-library-filament {
   position: absolute;
-  inset: auto 0 0;
+  inset: auto 16px 2px;
   height: 2px;
+  border-radius: 999px;
   background: var(--pf-accent);
   box-shadow: 0 -1px 6px var(--pf-accent-soft);
   transform: scaleX(var(--pf-library-read-ratio));
@@ -1255,7 +1323,6 @@
     height: 1px;
     border-radius: 1px;
     background: currentColor;
-    will-change: transform;
     transition: transform var(--pf-dur-tactile) var(--pf-ease-enter);
   }
   .pf-fan-ruler > button:is([aria-current], :hover, :focus-visible) { color: var(--pf-accent); }

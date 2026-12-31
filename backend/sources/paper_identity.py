@@ -14,12 +14,12 @@ from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 from lxml import etree
-from PIL import Image
+from PIL import IcoImagePlugin, Image
 
 from .. import security
 from ..config import SAFE_FETCH_MAX_REDIRECTS, get_paper_assets_dir
@@ -57,12 +57,16 @@ CARD_META_GUIDANCE = f"""论文卡片字段：
 - `ai_rating_reason` 用一句不超过 140 字的中文写具体贡献和证据，有实质缺口时点出最影响评分的一项。评分规则只用于判断，禁止写免责声明、审查过程、空泛的「边界」或套话，例如「仅基于给定文本」「值得注意的是」「总体而言」。不要声称核查过外部仓库或讨论。"""
 
 _ICON_MAX_BYTES = 512 * 1024
+_MAX_ICON_DIMENSION = 8192
 _ICON_HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
 _ICON_PROFILE_MAX_BYTES = 16 * 1024
 _ICON_ATTEMPT_TIMEOUT = 3.0
 _ICON_DISCOVERY_TIMEOUT = 4.0
 _ICON_TOTAL_TIMEOUT = 12.0
-_MIN_SERVICE_ICON_SIZE = 32
+_PREFERRED_SITE_ICON_SIZE = 24
+_PREFERRED_SERVICE_ICON_SIZE = 32
+_MIN_SERVICE_ICON_SIZE = 16
+_INVALID_RASTER_ERRORS = (OSError, ValueError, SyntaxError, struct.error, IndexError, Image.DecompressionBombError)
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".ico", ".svg", ".svgz", ".gif", ".avif", ".bmp"}
 _SVG_CLASS_SHAPES = {"path", "polygon", "circle", "rect", "ellipse", "polyline", "g"}
 _SVG_EMPTY_PAINTS = frozenset({"", "none", "transparent"})
@@ -360,6 +364,39 @@ def _has_standalone_svg_paint(root: etree._Element) -> bool:
     return class_shapes < 2
 
 
+def _ico_as_png(data: bytes) -> bytes | None:
+    count = int.from_bytes(data[4:6], "little")
+    end = 6 + count * 16
+    if not count or end > len(data):
+        return None
+
+    entries = sorted(
+        range(6, end, 16),
+        key=lambda entry: (data[entry] or 256) * (data[entry + 1] or 256),
+        reverse=True,
+    )
+    for entry in entries:
+        length, offset = struct.unpack_from("<II", data, entry + 8)
+        if offset < end or not 0 < length <= len(data) - offset:
+            continue
+        size = (data[entry] or 256, data[entry + 1] or 256)
+        # Isolate the frame from adjacent bytes and rebase its offset to the end of the single-entry directory.
+        frame_data = data[:4] + b"\x01\0" + data[entry:entry + 12] + (6 + 16).to_bytes(4, "little")
+        frame_data += data[offset:offset + length]
+        try:
+            ico = IcoImagePlugin.IcoFile(io.BytesIO(frame_data))
+            with ico.getimage(size) as frame:
+                # Matching the directory also bounds both dimensions to the ICO limit of 256.
+                if frame.size != size:
+                    continue
+                output = io.BytesIO()
+                frame.convert("RGBA").save(output, format="PNG")
+                return output.getvalue()
+        except _INVALID_RASTER_ERRORS:
+            continue
+    return None
+
+
 def _icon_image(data: bytes) -> tuple[str, bytes] | None:
     if not data or len(data) > _ICON_MAX_BYTES:
         return None
@@ -367,31 +404,28 @@ def _icon_image(data: bytes) -> tuple[str, bytes] | None:
         if (
             (end := _png_end(data))
             and (dimensions := _peek_raster_dimensions(data))
-            and all(0 < size <= 8192 for size in dimensions)
+            and all(0 < size <= _MAX_ICON_DIMENSION for size in dimensions)
         ):
             return "png", data[:end]
         return None
     if data.startswith(b"\xff\xd8\xff"):
         end = data.rfind(b"\xff\xd9") + 2
         if end > 3 and (dimensions := _peek_raster_dimensions(data[:end])) and all(
-            0 < size <= 8192 for size in dimensions
+            0 < size <= _MAX_ICON_DIMENSION for size in dimensions
         ):
             return "jpg", data[:end]
         return None
-    if len(data) >= 20 and data[:4] == b"RIFF" and data[8:12] == b"WEBP" and (
-        int.from_bytes(data[4:8], "little") + 8 == len(data)
-    ):
-        return "webp", data
-    if data.startswith(b"\0\0\x01\0"):
-        count = int.from_bytes(data[4:6], "little")
-        end = 6 + count * 16
-        if count > 0 and end <= len(data) and all(
-            end <= (offset := int.from_bytes(data[i + 12:i + 16], "little"))
-            and 0 < int.from_bytes(data[i + 8:i + 12], "little") <= len(data) - offset
-            for i in range(6, end, 16)
+    if len(data) >= 20 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        if (
+            int.from_bytes(data[4:8], "little") + 8 == len(data)
+            and (dimensions := _peek_raster_dimensions(data))
+            and all(0 < size <= _MAX_ICON_DIMENSION for size in dimensions)
         ):
-            return "ico", data
+            return "webp", data
         return None
+    if data.startswith(b"\0\0\x01\0"):
+        png = _ico_as_png(data)
+        return ("png", png) if png else None
     try:
         parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
         root = etree.fromstring(data, parser=parser)
@@ -405,6 +439,13 @@ def _icon_image(data: bytes) -> tuple[str, bytes] | None:
     return None
 
 
+def _icon_meets_size(image: tuple[str, bytes], minimum: int) -> bool:
+    if image[0] == "svg":
+        return True
+    dimensions = _peek_raster_dimensions(image[1])
+    return dimensions is not None and min(dimensions) >= minimum
+
+
 def _service_icon_image(data: bytes) -> tuple[str, bytes] | None:
     image = _icon_image(data)
     if image is None or image[0] == "svg":
@@ -414,7 +455,43 @@ def _service_icon_image(data: bytes) -> tuple[str, bytes] | None:
             if min(raster.size) < _MIN_SERVICE_ICON_SIZE:
                 return None
             raster.verify()
-    except (OSError, ValueError, SyntaxError, struct.error, Image.DecompressionBombError):
+    except _INVALID_RASTER_ERRORS:
+        return None
+    return image
+
+
+def _is_identicon_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return "/identicons/" in unquote(parsed.path).casefold() or any(
+        key.casefold() in {"d", "default"} and value.casefold() == "identicon"
+        for key, value in parse_qsl(parsed.query)
+    )
+
+
+def _github_avatar_image(data: bytes) -> tuple[str, bytes] | None:
+    image = _icon_image(data)
+    if image is None or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return image
+    dimensions = _peek_raster_dimensions(image[1])
+    if dimensions is None or dimensions[0] != dimensions[1] or not 200 <= dimensions[0] <= 1024:
+        return image
+    try:
+        with Image.open(io.BytesIO(image[1])) as raster:
+            rgba = raster.convert("RGBA")
+            background = rgba.getpixel((0, 0))
+            red, green, blue, alpha = background
+            if not (0xe8 <= red <= 0xf8 and red == green == blue and alpha == 255):
+                return image
+            last = rgba.width - 1
+            corners = [(last, 0), (0, last), (last, last)]
+            if any(rgba.getpixel(point) != background for point in corners):
+                return image
+            # The grid has five cells plus a half-cell margin on each side. Sample four points per cell.
+            sample = rgba.resize((24, 24), Image.Resampling.NEAREST)
+            mirror = sample.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            if sample.tobytes() == mirror.tobytes() and rgba.getcolors(2):
+                return None
+    except _INVALID_RASTER_ERRORS:
         return None
     return image
 
@@ -517,6 +594,15 @@ async def fetch_org_icon(
         parent_hosts.append(f"www.{parent}")
     attempted: set[str] = set()
     publishers = _linked_publishers(links)
+    small_fallback: tuple[str, bytes] | None = None
+
+    def prefer_large(image: tuple[str, bytes] | None, minimum: int) -> tuple[str, bytes] | None:
+        nonlocal small_fallback
+        if image is None or _icon_meets_size(image, minimum):
+            return image
+        if small_fallback is None and _icon_meets_size(image, _MIN_SERVICE_ICON_SIZE):
+            small_fallback = image
+        return None
 
     async def fetch(
         url: str, *, max_bytes: int = _ICON_MAX_BYTES, max_redirects: int = SAFE_FETCH_MAX_REDIRECTS,
@@ -544,20 +630,25 @@ async def fetch_org_icon(
         attempted.add(result.url)
         return result
 
-    async def fetch_image(url: str, *, service: bool = False) -> tuple[str, bytes] | None:
+    async def fetch_image(url: str, *, service: bool = False, github_avatar: bool = False) -> tuple[str, bytes] | None:
+        if _is_identicon_url(url):
+            return None
         try:
             timeout = min(_ICON_ATTEMPT_TIMEOUT, _ICON_TOTAL_TIMEOUT / 6) if service else _ICON_ATTEMPT_TIMEOUT
             result = await fetch(url, timeout=timeout)
         except (security.SSRFBlockedError, TimeoutError, httpx.TimeoutException):
             return None
-        if result and result.status_code == 200:
-            validate = _service_icon_image if service else _icon_image
-            return await asyncio.to_thread(validate, result.content)
-        return None
+        if (
+            result is None or result.status_code != 200
+            or any(map(_is_identicon_url, (*result.redirect_chain, result.url)))
+        ):
+            return None
+        validate = _service_icon_image if service else _github_avatar_image if github_avatar else _icon_image
+        return await asyncio.to_thread(validate, result.content)
 
-    async def pick(urls: list[str]) -> tuple[str, bytes] | None:
+    async def pick_website_icon(urls: list[str]) -> tuple[str, bytes] | None:
         for url in urls:
-            if image := await fetch_image(url):
+            if image := prefer_large(await fetch_image(url), _PREFERRED_SITE_ICON_SIZE):
                 return image
         return None
 
@@ -576,12 +667,12 @@ async def fetch_org_icon(
             if homepage and homepage.status_code == 200:
                 with suppress(TimeoutError):
                     async with asyncio.timeout(_ICON_DISCOVERY_TIMEOUT):
-                        if image := await pick(await asyncio.to_thread(_homepage_icons, homepage)):
+                        if image := await pick_website_icon(await asyncio.to_thread(_homepage_icons, homepage)):
                             return image
                 guesses[:0] = [urljoin(homepage.url, path) for path in standard_paths]
-            if image := await pick(guesses):
+            if image := await pick_website_icon(guesses):
                 return image
-        return await pick(deferred)
+        return await pick_website_icon(deferred)
 
     async def service_icon() -> tuple[str, bytes] | None:
         for endpoint in (
@@ -591,8 +682,9 @@ async def fetch_org_icon(
             images = await asyncio.gather(*(
                 fetch_image(endpoint.format(host), service=True) for host in (*hosts, *parent_hosts)
             ))
-            if image := next((image for image in images if image is not None), None):
-                return image
+            for image in images:
+                if preferred := prefer_large(image, _PREFERRED_SERVICE_ICON_SIZE):
+                    return preferred
         return None
 
     async def publisher_icon() -> tuple[str, bytes] | None:
@@ -620,47 +712,52 @@ async def fetch_org_icon(
                     continue
             except (ValueError, RecursionError):
                 continue
-            if image := await pick([avatar]):
+            candidate = await fetch_image(avatar, github_avatar=host == "github.com")
+            if image := prefer_large(candidate, _PREFERRED_SITE_ICON_SIZE):
                 return image
         return None
 
     deadline = asyncio.get_running_loop().time() + _ICON_TOTAL_TIMEOUT
     try:
-        async with asyncio.timeout_at(deadline):
-            image = None
-            # Leave time for a favicon service even if site or publisher requests stall.
-            with suppress(TimeoutError):
-                async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / (3 if publishers else 4)):
-                    with suppress(TimeoutError):
-                        async with asyncio.timeout(_ICON_TOTAL_TIMEOUT / 2 if parent_hosts else None):
-                            image = await website_icon(hosts)
-                    if image is None and parent_hosts:
-                        image = await website_icon(parent_hosts)
-            if image is None and publishers:
+        image = None
+        try:
+            async with asyncio.timeout_at(deadline):
+                # Leave time for a favicon service even if site or publisher requests stall.
                 with suppress(TimeoutError):
-                    async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / 4):
-                        image = await publisher_icon()
-            if image is None:
-                image = await service_icon()
-            if image is None:
+                    async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / (3 if publishers else 4)):
+                        with suppress(TimeoutError):
+                            async with asyncio.timeout(_ICON_TOTAL_TIMEOUT / 2 if parent_hosts else None):
+                                image = await website_icon(hosts)
+                        if image is None and parent_hosts:
+                            image = await website_icon(parent_hosts)
+                if image is None and publishers:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / 4):
+                            image = await publisher_icon()
+                if image is None:
+                    image = await service_icon()
+        except security.SSRFBlockedError:
+            logger.debug("Organization icon lookup blocked for %s", paper_id)
+        except TimeoutError:
+            logger.debug("Organization icon lookup timed out for %s", paper_id)
+        image = image or small_fallback
+        if image is None:
+            return None
+        ext, data = image
+        filename = f"org_icon.{ext}"
+        assets_dir = get_paper_assets_dir(paper_id, data_dir=data_dir)
+        if db is None:
+            if not assets_dir.parent.is_dir():
                 return None
-            ext, data = image
-            filename = f"org_icon.{ext}"
-            assets_dir = get_paper_assets_dir(paper_id, data_dir=data_dir)
-            if db is None:
-                if not assets_dir.parent.is_dir():
-                    return None
-                _store_org_icon(assets_dir / filename, data)
-            elif not await db.write_paper_cache(
-                paper_id, lambda: _store_org_icon(assets_dir / filename, data), data_dir=data_dir
-            ):
-                return None
-            sha8 = hashlib.sha256(data).hexdigest()[:8]
-            return f"/api/papers/{paper_id}/assets/{filename}?v={sha8}"
-    except security.SSRFBlockedError:
-        logger.debug("Organization icon lookup blocked for %s", paper_id)
+            _store_org_icon(assets_dir / filename, data)
+        elif not await db.write_paper_cache(
+            paper_id, lambda: _store_org_icon(assets_dir / filename, data), data_dir=data_dir
+        ):
+            return None
+        sha8 = hashlib.sha256(data).hexdigest()[:8]
+        return f"/api/papers/{paper_id}/assets/{filename}?v={sha8}"
     except TimeoutError:
-        logger.debug("Organization icon lookup timed out for %s", paper_id)
+        logger.debug("Organization icon cache write timed out for %s", paper_id)
     except OSError as exc:
         logger.debug("Organization icon could not be stored for %s: %s", paper_id, exc)
     return None

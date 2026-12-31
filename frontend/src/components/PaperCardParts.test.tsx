@@ -47,17 +47,23 @@ it("renders valid GitHub attribution and suppresses ambiguous handles", () => {
   expect(links[0]?.textContent).toBe("由 @Alice-2 共享");
 });
 
-it("keeps the monogram when one raster icon dimension is below 24 pixels", async () => {
+it.each([
+  ["/api/papers/pap_23/assets/favicon.ico", 16, 16, true],
+  ["/api/papers/pap_23/assets/favicon.ico", 32, 15, false],
+  ["https://avatars.githubusercontent.com/example.png", 16, 16, false],
+  ["https://avatars.githubusercontent.com/example.png", 32, 23, false],
+  ["https://avatars.githubusercontent.com/example.png", 24, 24, true],
+] as const)("validates %s at %d×%d (accepts: %s)", async (icon_url, naturalWidth, naturalHeight, valid) => {
   vi.stubEnv("VITE_APP_MODE", "local");
-  mount(<PaperOrgMark paper={paper({ primary_org: "Tsinghua University", icon_url: "/api/papers/pap_23/assets/favicon.ico" })} />);
+  mount(<PaperOrgMark paper={paper({ primary_org: "Tsinghua University", icon_url })} />);
   const image = container.querySelector("img")!;
-  Object.defineProperties(image, { naturalWidth: { value: 32 }, naturalHeight: { value: 23 } });
+  Object.defineProperties(image, { naturalWidth: { value: naturalWidth }, naturalHeight: { value: naturalHeight } });
   await act(async () => image.dispatchEvent(new Event("load")));
 
   const mark = container.querySelector(".pf-library-org-mark")!;
-  expect(mark.classList.contains("is-loaded")).toBe(false);
-  expect(mark.querySelector("img")).toBeNull();
-  expect(mark.textContent).toBe("TU");
+  expect(mark.classList.contains("is-loaded")).toBe(valid);
+  expect(mark.querySelector("img")).toBe(valid ? image : null);
+  expect(mark.textContent).toBe(valid ? "" : "TU");
 });
 
 it.each([

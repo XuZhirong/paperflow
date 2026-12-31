@@ -341,7 +341,11 @@ function captionMatchesVisual(
 }
 
 function matchesCaptionPreview(text: string, preview: string): boolean {
-  const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/g, " ").trim();
+  const normalize = (value: string) => value.normalize("NFKC")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([),.;:!?])/g, "$1")
+    .replace(/([(])\s+/g, "$1")
+    .trim();
   const caption = normalize(text);
   const normalizedPreview = normalize(preview);
   return Boolean(caption && (normalizedPreview === caption || normalizedPreview.startsWith(`${caption} `)));
@@ -841,6 +845,7 @@ export const HtmlReaderCanvas = memo(function HtmlReaderCanvas({
         if (getCalloutId(cap)) break;
         if (cap.dom_attrs?.caption_role !== "subcaption") {
           const text = cap.en_plain || cap.en_text;
+          if (/^\s*(?:algorithm|listing|program|算法|清单)\s+\d+/i.test(text)) break;
           const reference = numberedCaption(text);
           const panel = reference?.panel || PANEL_CAPTION.test(text);
           if (!captionMatchesVisual(reference, visual, visualRef) || (hasMain && (reference || panel))) break;
@@ -854,6 +859,8 @@ export const HtmlReaderCanvas = memo(function HtmlReaderCanvas({
                 ? nextRef?.table === reference.table && nextRef.number === reference.number
                 : matchesCaptionPreview(text, visualCaptionPreview(following));
               if (belongsToNext) break;
+            } else if (!reference && matchesCaptionPreview(text, visualCaptionPreview(following))) {
+              break;
             }
           }
           if (reference && !panel) hasMain = true;

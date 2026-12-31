@@ -141,10 +141,10 @@ describe("PaperOrgMark", () => {
   });
 
   it.each([
-    { file: "favicon.ico", width: 16, height: 16, loaded: false },
+    { file: "favicon.ico", width: 16, height: 16, loaded: true },
     { file: "favicon.ico", width: 24, height: 24, loaded: true },
     { file: "favicon.ico", width: 32, height: 32, loaded: true },
-    { file: "favicon.ico", width: 16, height: 32, loaded: false },
+    { file: "favicon.ico", width: 15, height: 32, loaded: false },
     { file: "emblem.SVG?v=1", width: 16, height: 16, loaded: true },
   ])("sets loaded=$loaded for $file at $width×$height", async ({ file, width, height, loaded }) => {
     const iconUrl = `/api/papers/${read.id}/assets/${file}`;
@@ -613,6 +613,25 @@ describe("HomeLibraryCanvas", () => {
     expect(focalId()).toBe("archive");
   });
 
+  it("starts keyboard navigation from the actual focal card after an interrupted smooth scroll settles", () => {
+    vi.useFakeTimers();
+    mockLibraryGeometry({ fan: true });
+    render(<HomeLibraryCanvas {...libraryProps} />);
+    const canvas = libraryCanvas();
+    const scrollTo = vi.spyOn(canvas, "scrollTo").mockImplementationOnce(() => {
+      canvas.scrollTop = FIRST_DOCK + 30;
+      canvas.dispatchEvent(new Event("scroll"));
+    });
+    pressLibraryKey("j");
+    act(() => vi.advanceTimersByTime(160));
+    expect(focalId()).toBe("read");
+    pressLibraryKey("j");
+    expect(scrollTo.mock.calls).toEqual([
+      [{ top: FIRST_DOCK + FAN_STRIDE, behavior: "smooth" }],
+      [{ top: FIRST_DOCK + FAN_STRIDE, behavior: "smooth" }],
+    ]);
+  });
+
   it("keeps parted cards steady across brief gaps and during the next card's hover intent", () => {
     vi.useFakeTimers();
     mockLibraryGeometry({ fan: true });
@@ -624,6 +643,10 @@ describe("HomeLibraryCanvas", () => {
     Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
     const move = (target: HTMLElement) => {
       hit.mockReturnValue(target);
+      if (target === canvas) {
+        act(() => canvas.querySelector(".pf-library-list")!.dispatchEvent(new Event("pointerleave")));
+        return;
+      }
       const event = new MouseEvent("pointermove", { bubbles: true });
       Object.defineProperty(event, "pointerType", { value: "mouse" });
       act(() => target.dispatchEvent(event));
@@ -769,27 +792,34 @@ describe("HomeLibraryCanvas", () => {
     expect(onFocalPaperChange.mock.calls).toEqual([[papers[5]], [papers[4]]]);
   });
 
-  it("clamps spring overshoot on rapid upward scroll reversal near index 0 without throwing", () => {
+  it("paints native scroll and reversals on the next frame and only promotes the fold zone", () => {
     vi.useFakeTimers();
     mockLibraryGeometry({ fan: true, maxScroll: 2400 });
-    render(<HomeLibraryCanvas {...libraryProps} />);
-    const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
-    // Build fast downward then strong upward velocity toward index 0, then nudge slightly down.
-    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE);
-    time(700);
-    scrollLibrary(FIRST_DOCK);
-    time(48);
+    const papers = Array.from({ length: 8 }, (_, index) => paper(`p-${index}`, `Paper ${index}`, {
+      created_at: `2026-01-1${7 - index}`,
+    }));
+    render(<HomeLibraryCanvas {...libraryProps} papers={papers} />);
+    const frame = () => act(() => vi.advanceTimersToNextFrame());
+    const morphing = () => [...host.querySelectorAll<HTMLElement>("[data-fan-morph] > [data-fan-card]")]
+      .map(({ dataset }) => dataset.fanCard);
+
+    expect(morphing()).toEqual(["p-0", "p-1"]);
+    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE + 6);
+    frame();
+    expect(focalId()).toBe("p-2");
+    expect(morphing()).toEqual(["p-1", "p-2", "p-3"]);
+    const next = host.querySelector<HTMLElement>('[data-fan-card="p-3"]')!;
+    expect(next.style.transform).toContain(`translate3d(0, ${fanPose(0.98, CARD_HEIGHT).y.toFixed(2)}px, 0)`);
+
     scrollLibrary(FIRST_DOCK + 6);
-    expect(() => time(700)).not.toThrow();
-    expect(focalId()).toBe("read");
-    // Also verify clamping at the bottom boundary.
-    scrollLibrary(FIRST_DOCK);
-    time(48);
-    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE);
-    time(48);
-    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE - 6);
-    expect(() => time(700)).not.toThrow();
-    expect(focalId()).toBe("archive");
+    frame();
+    expect(focalId()).toBe("p-0");
+    expect(morphing()).toEqual(["p-0", "p-1"]);
+    scrollLibrary(2400);
+    frame();
+    expect(focalId()).toBe("p-7");
+    expect(morphing()).toEqual(["p-6", "p-7"]);
+    expect(host.querySelector("[data-fan-hidden][data-fan-morph]")).toBeNull();
   });
 
   it("renders a single folio with figure fallback, thesis and independently clickable actions", () => {

@@ -1,8 +1,11 @@
 """Regression tests for LaTeXML paragraph and front-matter extraction."""
 
+from unittest.mock import Mock
+
 import pytest
 from bs4 import BeautifulSoup
 
+from backend.sources import dom_extractor
 from backend.sources.dom_extractor import extract_blocks_and_quality, extract_document_metadata
 
 
@@ -14,6 +17,87 @@ def _extract(body: str):
     )
     assert report.passed
     return blocks[1:]
+
+
+def test_standalone_citation_only_paragraphs_are_dropped():
+    citations = '<cite><a href="#ref">1</a></cite><cite><a href="#ref">2</a></cite>'
+    blocks = _extract(f"""
+      <p id="prose">Earlier work {citations} reported a similar result.</p>
+      <p class="ltx_p" id="phantom"> {citations} </p>
+      <div class="ltx_p" id="wrapped"><span>{citations}</span></div>
+      <p id="single"><cite><a href="#ref">1</a></cite></p>
+      <p id="punctuation">({citations})</p>
+      <p id="media">{citations}<img src="result.png" alt="Result"/></p>
+      <ol><li><p id="list-item">{citations}</p></li></ol>
+      <section class="ltx_bibliography" id="references">
+        <ol><li class="ltx_bibitem" id="ref"><p>{citations}</p>Bibliography entry.</li></ol>
+      </section>
+    """)
+    assert [block.dom_attrs.get("id") for block in blocks] == [
+        "prose", "single", "punctuation", "media", "list-item", "references",
+    ]
+    assert blocks[0].translatable and len([ph for ph in blocks[0].placeholders if ph.kind == "cite"]) == 2
+    assert "Bibliography entry." in blocks[-1].en_plain
+    assert len(BeautifulSoup(blocks[-1].en_html, "html.parser").select(".ltx_bibitem p cite")) == 2
+
+
+@pytest.mark.parametrize(("tag", "separator"), [
+    ("p", '<br class="ltx_break"/>'), ("div", ", "), ("p", "; "),
+])
+def test_compacts_person_name_rosters_without_submitting_them_for_translation(tag, separator, monkeypatch):
+    collect_names = Mock(wraps=dom_extractor._roster_entries)
+    monkeypatch.setattr(dom_extractor, "_roster_entries", collect_names)
+    names = ["Ada Brooks", "B. Rivera", "Célia de la Cruz", "Dae-hyun Kim", "Elsa Wang", "Farah I"]
+    source = [
+        '<a href="https://example.org/ada" onclick="alert(1)">Ada Brooks</a><sup>1,2</sup>',
+        "B. Rivera", "Célia de la Cruz†", "Dae-hyun Kim", "Elsa Wang", "Farah I",
+    ]
+    trailing_break = separator if "<br" in separator else ""
+    [heading, roster] = _extract(
+        f'<h2 id="people">Research team</h2><{tag} id="roster">'
+        f'<span id="inline">{separator.join(source)}{trailing_break}</span></{tag}>'
+    )
+
+    assert collect_names.call_count == 1
+    assert roster.kind == "passthrough" and roster.status == "skipped"
+    assert not roster.translatable and not roster.span_full_width and not roster.en_text
+    assert roster.section_id == heading.section_id
+    assert roster.dom_tag == "div" and roster.dom_attrs["id"] == "roster"
+    assert roster.dom_attrs["data-pf-roster"] == "true"
+    assert roster.en_plain == " · ".join(names)
+    markup = BeautifulSoup(roster.en_html, "html.parser")
+    assert len(markup.select(".pf-author-roster > .pf-roster-name")) == len(names)
+    assert [span.text for span in markup.select('.pf-roster-sep[aria-hidden="true"]')] == ["·"] * (len(names) - 1)
+    assert markup.select_one(".pf-roster-name a")["href"] == "https://example.org/ada"
+    assert markup.select_one(".pf-roster-name sup").text == "1,2"
+    assert len(markup.select("#inline")) == 1
+    assert not markup.select("br, [onclick]")
+
+
+@pytest.mark.parametrize("body", [
+    "Ada Brooks, Ben Torres, Cora Smith, Dee Cho, Emma King",
+    "Alice Smith was here, Bob Rivera left late, Clark Kim called, Dee Cho spoke, Eva Wu typed, Fred Lu wrote",
+    "Ada Brooks: Lead<br>Ben Torres<br>Cora Smith<br>Dee Cho<br>Emma King<br>Fred Lu",
+    "1. Ada Brooks<br>2. Ben Torres<br>3. Cora Smith<br>4. Dee Cho<br>5. Emma King<br>6. Fred Lu",
+    "<b>Data Labeling</b><br>A. Brooks<br>Ben Torres<br>Cora Smith<br>Dee Cho<br>Emma King<br>Fred Lu",
+    "Sparse Attention<br>Gradient Descent<br>Forward Pass<br>Batch Normalization<br>Loss Function<br>Self-Attention Mechanisms",
+    "Roses are red<br>Violets are blue<br>The moon rises<br>The wind falls<br>Stars shine softly<br>Clouds pass slowly",
+    "Ada Brooks<br>Ben Torres<br>Cora Smith<br>Dee Cho<br>Emma King<br>Fred Lu <code>cache</code>",
+    "Ada Brooks<br>Ben Torres<br>Cora Smith<br>Dee Cho<br>Emma King<br>Fred Lu <math><mi>x</mi></math>",
+])
+def test_non_roster_paragraphs_keep_their_translation(body):
+    [block] = _extract(f"<p>{body}</p>")
+    assert block.kind == "paragraph" and block.translatable
+    assert "data-pf-roster" not in block.dom_attrs
+
+
+def test_plain_alphabetical_roster_and_structured_name_list_use_different_rendering():
+    names = ["Ada Brooks", "Ben Torres", "Cora Smith", "Dee Cho", "Emma King", "Fred Lu"]
+    line_list = "<br>".join(names)
+    [roster, item] = _extract(f"<p>{line_list}</p><ul><li><p>{line_list}</p></li></ul>")
+    assert roster.en_plain == " · ".join(names)
+    assert roster.dom_attrs["data-pf-roster"] == "true"
+    assert item.kind == "list_item" and item.translatable
 
 
 @pytest.mark.parametrize("label", ["Keywords:", "key words：", "INDEX TERMS:"])

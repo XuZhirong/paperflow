@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
 import { displayDiscoverTitle } from "../lib/labels";
-import { FAN_MEDIA, FOCAL_GAP, STICKY_TOP } from "../lib/libraryFan";
+import { CARD_SHEEN_MEDIA, FAN_MEDIA, FOCAL_GAP, STICKY_TOP } from "../lib/libraryFan";
 import { bundle, data, edition, prefix } from "../testFixtures/communityEdition";
 import type { DiscoverFeedResponse, DiscoverPaperItem, PaperSummary } from "../types/api";
 import type { CommunityCatalogItem, CommunityCatalogResponse, CommunityImportResult } from "../types/community";
@@ -129,6 +129,11 @@ describe("DiscoverCanvas", () => {
   const scroll = (top: number) => act(() => emitScroll(top));
   const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
   const folio = (index: number) => list().querySelectorAll<HTMLElement>(".pf-discover-row")[index]!;
+  const pointAt = (card: HTMLElement, x: number, y: number, type = "pointermove") => act(() => {
+    const event = new MouseEvent(type, { bubbles: true, clientX: x, clientY: y });
+    Object.defineProperty(event, "pointerType", { value: "mouse" });
+    card.dispatchEvent(event);
+  });
   const button = (label: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>("button:not([inert])")]
     .find((candidate) => candidate.textContent?.trim() === label)!;
   const search = () => host.querySelector<HTMLInputElement>(".pf-discover-search-input")!;
@@ -430,8 +435,9 @@ describe("DiscoverCanvas", () => {
 
   function mockFanGeometry(viewportHeight = 600, cardHeights: Record<string, number> = {}) {
     const media = Object.assign(new EventTarget(), { matches: true, media: FAN_MEDIA });
+    const sheenMedia = Object.assign(new EventTarget(), { matches: true, media: CARD_SHEEN_MEDIA });
     vi.stubGlobal("matchMedia", (query: string) => query === FAN_MEDIA ? media :
-      Object.assign(new EventTarget(), { matches: false, media: query }));
+      query === CARD_SHEEN_MEDIA ? sheenMedia : Object.assign(new EventTarget(), { matches: false, media: query }));
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(viewportHeight);
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(4500);
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
@@ -448,7 +454,7 @@ describe("DiscoverCanvas", () => {
       if (element.matches(".pf-discover-list[data-fan] > .pf-discover-slot:not(:last-child)")) style.marginBlockEnd = "62px";
       return style;
     });
-    return media;
+    return { media, sheenMedia };
   }
 
   it.each([
@@ -456,7 +462,7 @@ describe("DiscoverCanvas", () => {
     ["error", "alphaxiv", "暂时无法加载该榜单"],
   ] as const)("detaches the fan while an uncached slice loads and settles %s", async (outcome, channel, message) => {
     vi.useFakeTimers();
-    const media = mockFanGeometry();
+    const { media, sheenMedia } = mockFanGeometry();
     const added = vi.spyOn(EventTarget.prototype, "addEventListener");
     const removed = vi.spyOn(EventTarget.prototype, "removeEventListener");
     class TestResizeObserver {
@@ -483,15 +489,15 @@ describe("DiscoverCanvas", () => {
       const target = added.mock.contexts[index];
       const isCanvasListener = target === scrollCanvas &&
         (event === "pointerleave" || (typeof options === "object" && options.passive));
-      const isFanListener = isCanvasListener || (target === exitingList && event === "focusin") ||
-        (target === media && event === "change");
+      const isFanListener = isCanvasListener || (target === exitingList && ["focusin", "pointerover", "pointermove", "pointerleave"].includes(event)) ||
+        ((target === media || target === sheenMedia) && event === "change");
       return isFanListener && !removed.mock.calls.some(([name, listener], removedIndex) =>
         removed.mock.contexts[removedIndex] === target && name === event && listener === callback);
     });
     expect(exitingList.hasAttribute("data-fan")).toBe(true);
     expect(scrollCanvas.style.getPropertyValue(viewportHeight)).toBe("600px");
     expect(watchingList()).toHaveLength(1);
-    expect(liveFanListeners()).toHaveLength(8);
+    expect(liveFanListeners()).toHaveLength(10);
 
     await render({ channel });
     expect(exitingList.isConnected).toBe(true);
@@ -516,7 +522,7 @@ describe("DiscoverCanvas", () => {
 
   it("activates the fan, returns from a tucked spine, and clears physics for flat media", async () => {
     vi.useFakeTimers();
-    const media = mockFanGeometry();
+    const { media } = mockFanGeometry();
     vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
     await render();
     expect(list().hasAttribute("data-fan")).toBe(true);
@@ -579,7 +585,7 @@ describe("DiscoverCanvas", () => {
   it("reserves overflow clearance for a tall final card so pagination does not overlap it", async () => {
     vi.useFakeTimers();
     const tallLastHeight = 223;
-    const media = mockFanGeometry(600, { [article.canonical_key]: tallLastHeight });
+    const { media } = mockFanGeometry(600, { [article.canonical_key]: tallLastHeight });
     vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
     await render();
     expect(canvas().style.getPropertyValue("--pf-fan-last-overflow")).toBe(`${tallLastHeight - CARD_HEIGHT}px`);
@@ -716,11 +722,7 @@ describe("DiscoverCanvas", () => {
     vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
     await render();
     const lower = folio(1);
-    const pointAtLowerCard = () => act(() => {
-      const event = new MouseEvent("pointermove", { bubbles: true, clientX: 100, clientY: 500 });
-      Object.defineProperty(event, "pointerType", { value: "mouse" });
-      lower.dispatchEvent(event);
-    });
+    const pointAtLowerCard = () => pointAt(lower, 100, 500);
     const parted = () => lower.parentElement?.hasAttribute("data-parted");
     pointAtLowerCard();
     time(40);
@@ -737,6 +739,92 @@ describe("DiscoverCanvas", () => {
     pointAtLowerCard();
     time(500);
     expect(parted()).toBe(true);
-    expect(lower.style.getPropertyValue("--pf-fan-light-x")).toBe("");
+  });
+
+  it("coalesces pointer moves and reacquires sheen after scroll and motion preference changes", async () => {
+    vi.useFakeTimers();
+    const { sheenMedia } = mockFanGeometry();
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    const card = folio(0);
+    const sheen = card.querySelector<HTMLElement>("[data-card-sheen]")!;
+    const bounds = vi.fn(() => new DOMRect(0, 0, 860, 600));
+    Object.defineProperty(card, "getBoundingClientRect", { value: bounds });
+    pointAt(card, 100, 280, "pointerover");
+    pointAt(card, 200, 280);
+    pointAt(card, 250, 280);
+    expect(bounds).not.toHaveBeenCalled();
+    expect(sheen.hasAttribute("data-sheen-active")).toBe(false);
+    act(() => vi.advanceTimersToNextFrame());
+    expect(bounds).toHaveBeenCalledTimes(1);
+    expect(sheen.hasAttribute("data-sheen-active")).toBe(true);
+    expect(sheen.style.getPropertyValue("--pf-sheen-x")).toBe("-180px");
+    expect(sheen.style.getPropertyValue("--pf-sheen-y")).toBe("-20px");
+
+    pointAt(card, 275, 280);
+    act(() => vi.advanceTimersToNextFrame());
+    expect(sheen.style.getPropertyValue("--pf-sheen-x")).toBe("-155px");
+    expect(bounds).toHaveBeenCalledTimes(1);
+
+    scroll(firstDock + STRIDE);
+    const next = folio(1);
+    const nextSheen = next.querySelector<HTMLElement>("[data-card-sheen]")!;
+    pointAt(next, 300, 280);
+    time(160);
+    expect(focalId()).toBe(article.canonical_key);
+    expect(sheen.hasAttribute("data-sheen-active")).toBe(false);
+    expect(nextSheen.hasAttribute("data-sheen-active")).toBe(false);
+    expect(bounds).toHaveBeenCalledTimes(1);
+    pointAt(next, 300, 280);
+    act(() => vi.advanceTimersToNextFrame());
+    expect(nextSheen.hasAttribute("data-sheen-active")).toBe(true);
+    expect(nextSheen.style.getPropertyValue("--pf-sheen-x")).toBe("-130px");
+
+    sheenMedia.matches = false;
+    act(() => sheenMedia.dispatchEvent(new Event("change")));
+    expect(nextSheen.hasAttribute("data-sheen-active")).toBe(false);
+    sheenMedia.matches = true;
+    act(() => sheenMedia.dispatchEvent(new Event("change")));
+    pointAt(next, 350, 280);
+    act(() => vi.advanceTimersToNextFrame());
+    expect(nextSheen.style.getPropertyValue("--pf-sheen-x")).toBe("-80px");
+  });
+
+  it("measures the hovered card after resize and hover springs change its transform", async () => {
+    vi.useFakeTimers();
+    const heights = { [paper.canonical_key]: CARD_HEIGHT };
+    mockFanGeometry(600, heights);
+    const resize = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private callback: (entries: { target: Element }[]) => void) {}
+      observe(target: Element) { resize.set(target, () => this.callback([{ target }])); }
+      disconnect() {}
+    });
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    const card = folio(1);
+    const sheen = card.querySelector<HTMLElement>("[data-card-sheen]")!;
+    const rect = () => new DOMRect(0, Number(card.style.transform.match(/, (-?[\d.]+)px/)?.[1]), 860, CARD_HEIGHT);
+    const bounds = vi.fn(rect);
+    Object.defineProperty(card, "getBoundingClientRect", { value: bounds });
+    const y = rect().top + CARD_HEIGHT / 2;
+    const expectedY = () => Math.round(y - rect().top - CARD_HEIGHT / 2) + "px";
+
+    pointAt(card, 300, y, "pointerover");
+    act(() => vi.advanceTimersToNextFrame());
+    expect(sheen.style.getPropertyValue("--pf-sheen-y")).toBe("0px");
+
+    heights[paper.canonical_key] = CARD_HEIGHT + 60;
+    act(() => resize.get(list())!());
+    expect(bounds).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersToNextFrame());
+    expect(sheen.style.getPropertyValue("--pf-sheen-y")).toBe("-60px");
+    expect(bounds).toHaveBeenCalledTimes(2);
+
+    pointAt(card, 300, y);
+    time(400);
+    expect(card.parentElement?.hasAttribute("data-parted")).toBe(true);
+    expect(expectedY()).not.toBe("-60px");
+    expect(sheen.style.getPropertyValue("--pf-sheen-y")).toBe(expectedY());
   });
 });

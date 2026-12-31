@@ -529,6 +529,56 @@ function normalizeLatexmlLayout(fragment: DocumentFragment): void {
   for (const table of [...fragment.querySelectorAll("span.ltx_tabular")].reverse()) restoreSpanTable(table);
 }
 
+function renderPaperMath(latex: string, displayMode: boolean, hasMathmlFallback = false): DocumentFragment | null {
+  try {
+    let requiresTrust = false;
+    // HTML-only output keeps selection offsets from counting hidden MathML and TeX.
+    const rendered = katex.renderToString(latex, {
+      displayMode,
+      output: "html",
+      throwOnError: hasMathmlFallback,
+      strict: "ignore",
+      maxSize: 100,
+      trust: () => {
+        requiresTrust = true;
+        return false;
+      },
+    });
+    // KaTeX can render denied commands as error text even in throw-on-error mode.
+    if (hasMathmlFallback && requiresTrust) return null;
+    return DOMPurify.sanitize(rendered, {
+      ADD_TAGS: KATEX_ALLOWED_TAGS,
+      ADD_ATTR: KATEX_ALLOWED_ATTR,
+      FORBID_TAGS: [...FORBIDDEN_CONTENT_TAGS, "img"],
+      RETURN_DOM_FRAGMENT: true,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAlgorithmLines(fragment: DocumentFragment): void {
+  for (const line of fragment.querySelectorAll(".ltx_float_algorithm .ltx_listingline")) {
+    if (line.querySelector(":scope > .pf-algorithm-statement")) continue;
+    const statement = document.createElement("span");
+    statement.className = "pf-algorithm-statement";
+    const comments: HTMLElement[] = [];
+    for (const node of [...line.childNodes]) {
+      if (node instanceof HTMLElement && node.classList.contains("ltx_tag_listingline")) continue;
+      if (node instanceof HTMLElement && node.style.float === "right") {
+        node.classList.add("pf-algorithm-comment");
+        comments.push(node);
+        continue;
+      }
+      // Keep inline text, punctuation and math together as a single flex item.
+      if (!statement.parentNode && node.textContent?.trim()) node.before(statement);
+      statement.append(node);
+    }
+    if (!statement.parentNode && statement.childElementCount) line.append(statement);
+    line.append(...comments);
+  }
+}
+
 export function sanitizePaperHtml(rawHtml: string): string {
   if (!rawHtml) return "";
   const fragment = DOMPurify.sanitize(rawHtml, {
@@ -559,26 +609,27 @@ export function sanitizePaperHtml(rawHtml: string): string {
   normalizeLatexmlLayout(fragment);
   for (const el of fragment.querySelectorAll("span.pf-math[data-latex]")) {
     const latex = el.getAttribute("data-latex") ?? "";
-    try {
-      // HTML-only output keeps selection offsets from counting hidden MathML and TeX.
-      const rendered = katex.renderToString(latex, {
-        displayMode: el.getAttribute("data-display") === "block",
-        output: "html",
-        throwOnError: false,
-        strict: "ignore",
-        maxSize: 100,
-      });
-      const safeMath = DOMPurify.sanitize(rendered, {
-        ADD_TAGS: KATEX_ALLOWED_TAGS,
-        ADD_ATTR: KATEX_ALLOWED_ATTR,
-        FORBID_TAGS: [...FORBIDDEN_CONTENT_TAGS, "img"],
-        RETURN_DOM_FRAGMENT: true,
-      });
-      el.replaceChildren(safeMath ?? latex);
-    } catch {
-      el.textContent = latex;
-    }
+    el.replaceChildren(renderPaperMath(latex, el.getAttribute("data-display") === "block") ?? latex);
   }
+  for (const math of fragment.querySelectorAll(":is(.ltx_float_algorithm, .ltx_listing, .ltx_lstlisting) math")) {
+    if (!fragment.contains(math) || math.closest(".pf-math, .katex")) continue;
+    const latex = math.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ||
+      math.getAttribute("alttext")?.trim();
+    if (!latex) continue;
+    const displayMode = math.getAttribute("display") === "block";
+    const rendered = renderPaperMath(latex, displayMode, true);
+    if (!rendered) continue;
+    const inline = document.createElement("span");
+    inline.className = "pf-math";
+    inline.dataset.latex = latex;
+    if (displayMode) inline.dataset.display = "block";
+    if (math.id) inline.id = math.id;
+    inline.setAttribute("role", "math");
+    inline.setAttribute("aria-label", latex);
+    inline.append(rendered);
+    math.replaceWith(inline);
+  }
+  normalizeAlgorithmLines(fragment);
   const template = document.createElement("template");
   template.content.append(fragment);
   return template.innerHTML;

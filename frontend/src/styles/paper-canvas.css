@@ -354,6 +354,7 @@
   overflow-y: hidden;
 }
 .paper-canvas :where(.ltx_listingline) { min-height: 1em; white-space: nowrap; }
+.paper-canvas .ltx_listingline math { font-family: math; }
 .paper-canvas :where(.ltx_lst_space) { white-space: pre; }
 
 /* Preserved subfigure / table-cell #id anchors from pdf_visuals.py take zero layout space */
@@ -804,7 +805,7 @@
 }
 
 /* Zero nested figure/table borders inside .pf-exhibit-card */
-.paper-canvas .pf-exhibit-card figure,
+.paper-canvas .pf-exhibit-card figure:not(.ltx_float_algorithm),
 .paper-canvas .pf-exhibit-card .ltx_figure,
 .paper-canvas .pf-exhibit-card .ltx_table,
 .paper-canvas .pf-exhibit-card figure.pf-pdf-visual,
@@ -820,9 +821,78 @@
   overflow-y: hidden;
 }
 
-.paper-canvas :is(.ltx_float_algorithm, .ltx_lstlisting, .ltx_listing),
-.paper-canvas .pf-exhibit-card :is(.ltx_float_algorithm, .ltx_lstlisting, .ltx_listing) {
+.paper-canvas :is(.ltx_lstlisting, .ltx_listing) { text-align: left; }
+
+.paper-canvas > .pf-exhibit-card:has(.ltx_float_algorithm) {
+  max-inline-size: var(--pf-prose-max-w);
+  margin-inline: auto;
+}
+
+.paper-canvas .pf-block.pf-block-caption:has(+ :is(.pf-block, .pf-exhibit-card) .ltx_float_algorithm),
+.paper-canvas .ltx_float_algorithm {
+  --pf-algorithm-inset: clamp(10px, 3cqi, 24px);
+  --pf-algorithm-rule: color-mix(in srgb, var(--pf-text-secondary) 64%, var(--pf-border));
+  background: color-mix(in srgb, var(--pf-bg-sheet) 74%, var(--pf-bg-canvas));
+  border-block-start: 1.5px solid var(--pf-algorithm-rule);
+  padding-inline: var(--pf-algorithm-inset);
+}
+
+.paper-canvas .pf-block.pf-block-caption:has(+ :is(.pf-block, .pf-exhibit-card) .ltx_float_algorithm) {
+  margin-block: 1.35rem 0;
+  padding-block: 0.65rem 0.55rem;
+  border-block-end: none;
+}
+
+.paper-canvas .pf-block.pf-block-caption + .pf-exhibit-card:has(.ltx_float_algorithm) {
+  margin-block-start: 0;
+}
+
+.paper-canvas .ltx_float_algorithm {
+  max-inline-size: var(--pf-prose-max-w);
+  margin: 0 auto;
+  padding-block: 0.55rem 0.7rem;
+  border-block-end: 1.5px solid var(--pf-algorithm-rule);
+  font-size: 0.92rem;
+  line-height: 1.58;
   text-align: left;
+}
+
+.paper-canvas :is(.pf-block-caption + .pf-block, .pf-block-caption + .pf-exhibit-card) .ltx_float_algorithm {
+  border-block-start: 1px solid var(--pf-border-strong);
+}
+
+.paper-canvas .ltx_float_algorithm .ltx_listingline {
+  --pf-algorithm-number-width: 1.6rem;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 0.5em;
+  padding-block: 0.08em;
+  white-space: normal !important;
+  font-family: var(--pf-font-serif);
+  font-size: inherit;
+}
+
+.paper-canvas .ltx_float_algorithm .ltx_tag_listingline {
+  flex: 0 0 var(--pf-algorithm-number-width);
+  text-align: end;
+  font-family: var(--pf-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--pf-text-muted);
+}
+
+.pf-algorithm-statement {
+  min-inline-size: 0;
+  max-inline-size: calc(100% - var(--pf-algorithm-number-width) - 0.5em);
+}
+
+.paper-canvas .ltx_float_algorithm .ltx_listingline :is(.pf-algorithm-comment, [style*="float:right"], [style*="float: right"]) {
+  float: none !important;
+  margin-inline-start: auto;
+  padding-inline-start: 1.5em;
+  color: var(--pf-text-muted);
+  font-style: italic;
+  font-size: 0.92em;
 }
 
 .pf-hero-figure .pf-block-visual > .pf-block-text {
@@ -1352,6 +1422,23 @@
   font-size: 0.89em;
 }
 
+.pf-author-roster {
+  display: block;
+  margin-block: 0.25em 0.55em;
+  color: var(--pf-text-secondary);
+  font-size: 0.9em;
+  line-height: 1.75;
+}
+
+.pf-block-compact .pf-author-roster { font-size: 1em; }
+.pf-roster-name { display: inline-block; max-inline-size: 100%; }
+.pf-roster-sep { display: none; }
+.pf-roster-name:not(:last-child)::after {
+  content: "\00a0\00b7";
+  margin-inline: 0.2em 0.44em;
+  color: var(--pf-text-muted);
+}
+
 /* Bibliography Section */
 .pf-block-bibliography {
   font-size: 0.84em;
@@ -1462,7 +1549,7 @@
 }
 
 .paper-canvas img,
-.paper-canvas svg {
+.paper-canvas svg:not(.katex svg) {
   max-width: 100%;
   height: auto;
 }
@@ -2208,7 +2295,7 @@
 }
 
 .pf-ref-popover-body img,
-.pf-ref-popover-body svg {
+.pf-ref-popover-body svg:not(.katex svg) {
   max-width: 100%;
   height: auto;
 }
@@ -2343,7 +2430,7 @@
 .pf-pinned-plate { min-width: 0; margin-inline: auto; }
 
 .pf-pinned-body img,
-.pf-pinned-body svg {
+.pf-pinned-body svg:not(.katex svg) {
   max-width: 100%;
   height: auto;
 }

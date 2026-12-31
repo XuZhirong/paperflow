@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import {
-  advanceSpring, clamp, createSpring, FAN_MEDIA, FAN_SCROLL_EPSILON_PX, FAN_SCROLL_OMEGA, FAN_SLOT_GAP, FAN_STEP,
+  advanceSpring, CARD_SHEEN_MEDIA, clamp, createSpring, FAN_MEDIA, FAN_SLOT_GAP, FAN_STEP,
   fanFooterReveal, fanPose, FOCAL_GAP, HOVER_INTENT_MS,
   recedingCardReveal, smoothstep, STICKY_TOP, TUCKED_SPINE_STEP,
 } from "../lib/libraryFan";
@@ -58,11 +58,7 @@ export function useOverlapFan({
     getIndex: () => focal.current,
   }), []);
   const requested = useRef<number | null>(null);
-  const savedAnchor = useRef<{
-    id: string;
-    offset: number;
-    spring: ReturnType<typeof createSpring> | null;
-  } | null>(null);
+  const savedAnchor = useRef<{ id: string; offset: number } | null>(null);
   const previousView = useRef<string | null>(null);
   const previousTopRequest = useRef(scrollToTopRequest);
   const interactionPaused = useRef(paused);
@@ -102,13 +98,15 @@ export function useOverlapFan({
         summary: card.querySelector<HTMLElement>("[data-fan-summary]"),
         colophon: card.querySelector<HTMLElement>("[data-fan-colophon]"),
         filament: card.querySelector<HTMLElement>("[data-fan-filament]"),
-        height: 0, part: createSpring(), lift: createSpring(), hidden: false, tucked: false, parted: false, prewarmed: false,
+        sheen: card.querySelector<HTMLElement>("[data-card-sheen]"),
+        height: 0, part: createSpring(), lift: createSpring(),
+        hidden: false, tucked: false, parted: false, morphing: false, prewarmed: false,
       }];
     });
     const indices = new Map(slots.map(({ card }, index) => [card, index]));
     const lastIndex = slots.length - 1;
     const media = window.matchMedia?.(FAN_MEDIA);
-    const front = createSpring();
+    const sheenMedia = window.matchMedia?.(CARD_SHEEN_MEDIA);
     const flatTops: number[] = [];
     const styles = new Map<HTMLElement, Partial<Record<AnimatedProperty, string>>>();
     let enabled = false;
@@ -119,8 +117,9 @@ export function useOverlapFan({
     let railCenter = 0;
     let stride = 1;
     let scrollTop = 0;
-    let rawFront = 0;
+    let requestedTop = 0;
     let frame: number | null = null;
+    let fanPending = false;
     let previousTime: number | null = null;
     let scheduledTime: number | null = null;
     let intentTimer: number | undefined;
@@ -128,6 +127,7 @@ export function useOverlapFan({
     let intentOrigin: { x: number; y: number } | null = null;
     let hovered = -1;
     let pointer: { index: number; x: number; y: number } | null = null;
+    let sheen: { card: HTMLElement; layer: HTMLElement; rect: DOMRect | null; x: number; y: number; dirty: boolean } | null = null;
     let settledFocal: number | undefined;
     let scrolling = false;
     let scrollIdleTimer: number | undefined;
@@ -148,13 +148,20 @@ export function useOverlapFan({
       window.clearTimeout(scrollIdleTimer);
       scrollIdleTimer = undefined;
       scrolling = false;
-      if (enabled) list!.removeAttribute("data-fan-scrolling");
+      list!.removeAttribute("data-fan-scrolling");
       onFocalScrollChange?.(false);
     }
 
     function settleFocal() {
-      if (scrollIdleTimer !== undefined || (enabled && front.value !== rawFront)) return;
-      stopWaitingForScroll();
+      if (scrollIdleTimer !== undefined || fanPending) return;
+      if (scrolling) {
+        if (!enabled && requested.current !== null) {
+          const index = flatFocal();
+          report(index, slots[index]?.slot ?? null);
+        }
+        requested.current = null;
+        stopWaitingForScroll();
+      }
       if (onFocalSettled && settledFocal !== focal.current) {
         settledFocal = focal.current;
         onFocalSettled(settledFocal);
@@ -162,10 +169,10 @@ export function useOverlapFan({
     }
 
     function waitForScrollIdle() {
-      if (!enabled && !onFocalSettled && !onFocalScrollChange) return;
       if (!scrolling) {
         scrolling = true;
-        if (enabled) list!.setAttribute("data-fan-scrolling", "");
+        list!.setAttribute("data-fan-scrolling", "");
+        clearHover();
         onFocalScrollChange?.(true);
       }
       window.clearTimeout(scrollIdleTimer);
@@ -176,15 +183,18 @@ export function useOverlapFan({
     }
 
     function readFront() {
-      scrollTop = canvas!.scrollTop;
       return clamp((scrollTop + STICKY_TOP - listTop) / stride, 0, lastIndex);
     }
 
     function schedule() {
-      if (enabled && frame === null) {
-        if (previousTime === null && scheduledTime === null) scheduledTime = performance.now();
-        frame = requestAnimationFrame(tick);
-      }
+      if (frame === null) frame = requestAnimationFrame(tick);
+    }
+
+    function scheduleFan() {
+      if (!enabled) return;
+      fanPending = true;
+      if (previousTime === null && scheduledTime === null) scheduledTime = performance.now();
+      schedule();
     }
 
     function prewarmImages(entry: typeof slots[number]) {
@@ -209,6 +219,13 @@ export function useOverlapFan({
       entry.hidden = hidden;
       entry.slot.toggleAttribute("data-fan-hidden", hidden);
       entry.card.inert = hidden;
+      if (hidden) setMorphing(entry, false);
+    }
+
+    function setMorphing(entry: typeof slots[number], morphing: boolean) {
+      if (entry.morphing === morphing) return;
+      entry.morphing = morphing;
+      entry.slot.toggleAttribute("data-fan-morph", morphing);
     }
 
     function writeStyle(target: HTMLElement | null, property: AnimatedProperty, value: string) {
@@ -222,6 +239,7 @@ export function useOverlapFan({
       cached[property] = value;
       if (value) target.style.setProperty(property, value);
       else target.style.removeProperty(property);
+      if (property === "transform" && target === sheen?.card) sheen.rect = null;
     }
 
     function writeOpacity(target: HTMLElement | null, opacity: number, base = 1) {
@@ -236,33 +254,29 @@ export function useOverlapFan({
     }
 
     function paintFan(dt: number) {
-      let moving = advanceSpring(front, rawFront, dt, FAN_SCROLL_OMEGA, FAN_SCROLL_EPSILON_PX / stride);
-      const clampedFront = clamp(front.value, 0, lastIndex);
-      if (clampedFront !== front.value) {
-        front.value = clampedFront;
-        front.velocity = 0;
-        moving ||= front.value !== rawFront;
-      }
+      // Native scroll already supplies the motion curve. Only hover uses springs.
+      const front = readFront();
+      let moving = false;
       const dock = Math.max(STICKY_TOP, listTop - scrollTop);
       const anchor = releaseAtEnd ? Math.min(dock, listBottom - scrollTop - slotHeight) : dock;
-      const passing = clamp(Math.floor(front.value), 0, lastIndex);
+      const passing = Math.floor(front);
       // Slot height controls scroll distance. The rendered sheets determine the visible gaps.
       const passingHeight = slots[passing]!.height;
       const nextHeight = slots[passing + 1]?.height ?? passingHeight;
-      const stackHeight = passingHeight + (nextHeight - passingHeight) * (front.value - passing);
+      const stackHeight = passingHeight + (nextHeight - passingHeight) * (front - passing);
       let focalIndex = passing;
       let focalExposure = 0;
       const frontEdges: { index: number; edge: number }[] = [];
       const partAfter = hovered > passing ? hovered : Infinity;
       const partOffset = Math.max(0, (slots[partAfter]?.height ?? stackHeight) * HOVER_SCALE + FOCAL_GAP - fanStep
-        - FIRST_CARD_PEEK * (2 + smoothstep(1, 2, partAfter - front.value)));
+        - FIRST_CARD_PEEK * (2 + smoothstep(1, 2, partAfter - front)));
 
       let nextVisualTop = Infinity;
       let lastVisibleIndex = passing;
       for (let index = lastIndex; index >= 0; index -= 1) {
         const entry = slots[index]!;
         const { slot, card, railLink, focusTarget, body, actions, byline, orgMark, provenance, summary, part, lift, height } = entry;
-        const distance = index - front.value;
+        const distance = index - front;
         const partTarget = index > partAfter ? partOffset : 0;
         // Beyond the folded spines and lower viewport, the pose cannot affect a visible card.
         const canCullBelow = distance > 1; // Keep the next card in the Tab order on short screens.
@@ -296,12 +310,13 @@ export function useOverlapFan({
           continue;
         }
         if (index > lastVisibleIndex) lastVisibleIndex = index;
+        setMorphing(entry, distance >= -1.15 && distance <= 1.25);
 
         const unfold = lift.value * (1 - pose.fold);
         const scale = pose.scale + (HOVER_SCALE - pose.scale) * unfold;
         const tilt = pose.tilt * (1 - unfold);
         const visibleEdge = clamp((nextVisualTop - visualTop) / scale, 0, height + FOCAL_GAP);
-        if (index === passing || (index === passing + 1 && front.value > passing)) {
+        if (index === passing || (index === passing + 1 && front > passing)) {
           const exposed = Math.min(nextVisualTop, visualTop + height * scale, viewportHeight) - Math.max(0, visualTop);
           if (exposed >= focalExposure) {
             focalIndex = index;
@@ -328,8 +343,8 @@ export function useOverlapFan({
         const bylineShift = spine ? Math.round((spineCenter - railCenter) * spine * 4) / 4 : 0;
         writeStyle(byline, "transform", spine ? `translateY(${bylineShift.toFixed(2)}px)` : "");
         writeStyle(orgMark, "transform", spine ? `scale(${(1 - 0.18 * spine).toFixed(4)})` : "");
-        writeOpacity(provenance, Math.max(0, 1 - 2 * spine));
-        writeOpacity(railLink, spine, 0);
+        writeOpacity(provenance, 1 - smoothstep(0, 0.5, spine));
+        writeOpacity(railLink, smoothstep(0.5, 1, spine), 0);
         writeStyle(railLink, "transform", spine ? `translateY(${(3 * (1 - spine)).toFixed(2)}px)` : "");
         writeOpacity(body, bodyOpacity);
         writeOpacity(actions, bodyOpacity);
@@ -358,26 +373,30 @@ export function useOverlapFan({
       }
       report(focalIndex, slots[focalIndex]?.slot ?? null);
       settleFocal();
-      if (!moving && requested.current === focalIndex) requested.current = null;
+      if (requested.current !== null && Math.abs(scrollTop - requestedTop) < 1) requested.current = null;
       return moving;
     }
 
     function tick(now: number) {
       frame = null;
-      const dt = previousTime === null
-        ? (scheduledTime === null ? 1 / 60 : clamp((now - scheduledTime) / 1000, 1 / 240, 1 / 60))
-        : Math.max(0, (now - previousTime) / 1000);
-      previousTime = now;
-      scheduledTime = null;
-      if (paintFan(dt)) schedule();
-      else {
-        previousTime = null;
-        // Springs can move a card away from a stationary pointer without another pointermove.
-        if (pointer && pointer.index === hovered && document.elementFromPoint &&
-            document.elementFromPoint(pointer.x, pointer.y)?.closest(FAN_CARD) !== slots[hovered]?.card) {
-          deferHoverClear();
+      if (fanPending) {
+        fanPending = false;
+        const dt = previousTime === null
+          ? (scheduledTime === null ? 1 / 60 : clamp((now - scheduledTime) / 1000, 1 / 240, 1 / 60))
+          : Math.max(0, (now - previousTime) / 1000);
+        previousTime = now;
+        scheduledTime = null;
+        if (paintFan(dt)) scheduleFan();
+        else {
+          previousTime = null;
+          // Springs can move a card away from a stationary pointer without another pointermove.
+          if (pointer && pointer.index === hovered && document.elementFromPoint &&
+              document.elementFromPoint(pointer.x, pointer.y)?.closest(FAN_CARD) !== slots[hovered]?.card) {
+            deferHoverClear();
+          }
         }
       }
+      paintSheen();
     }
 
     function cancelIntent() {
@@ -390,25 +409,86 @@ export function useOverlapFan({
       leaveTimer = undefined;
     }
 
-    function clearHover() {
+    function clearFanHover() {
       cancelIntent();
       cancelLeave();
       pointer = null;
       if (hovered === -1) return;
       hovered = -1;
-      schedule();
+      scheduleFan();
     }
 
     function deferHoverClear() {
       cancelIntent();
       pointer = null;
-      if (hovered >= 0 && leaveTimer === undefined) leaveTimer = window.setTimeout(clearHover, HOVER_LEAVE_MS);
+      if (hovered >= 0 && leaveTimer === undefined) leaveTimer = window.setTimeout(clearFanHover, HOVER_LEAVE_MS);
+    }
+
+    function clearSheen() {
+      sheen?.layer.removeAttribute("data-sheen-active");
+      sheen = null;
+    }
+
+    function clearHover() {
+      clearFanHover();
+      clearSheen();
+    }
+
+    function paintSheen() {
+      if (!sheen || scrolling || !sheenMedia?.matches || (sheen.rect && !sheen.dirty)) return;
+      sheen.dirty = false;
+      const { x, y, layer, card } = sheen;
+      if (card.inert) {
+        clearSheen();
+        return;
+      }
+      // Measure after the fan has applied any new transforms for this frame.
+      const rect = sheen.rect ??= card.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) {
+        layer.removeAttribute("data-sheen-active");
+        return;
+      }
+      layer.style.setProperty("--pf-sheen-x", `${Math.round(x - rect.left - rect.width / 2)}px`);
+      layer.style.setProperty("--pf-sheen-y", `${Math.round(y - rect.top - rect.height / 2)}px`);
+      layer.setAttribute("data-sheen-active", "");
+    }
+
+    function trackSheen(index: number | undefined, { clientX, clientY }: PointerEvent) {
+      if (scrolling || !sheenMedia?.matches) return;
+      const entry = index === undefined ? undefined : slots[index];
+      if (!entry?.sheen) {
+        clearSheen();
+        return;
+      }
+      if (sheen?.card === entry.card) {
+        sheen.x = clientX;
+        sheen.y = clientY;
+        sheen.dirty = true;
+      } else {
+        clearSheen();
+        sheen = { card: entry.card, layer: entry.sheen, rect: null, x: clientX, y: clientY, dirty: true };
+      }
+      schedule();
+    }
+
+    function onPointerOver(event: PointerEvent) {
+      if (interactionPaused.current || event.pointerType !== "mouse" || event.buttons || !(event.target instanceof Element)) return;
+      const card = event.target.closest<HTMLElement>(FAN_CARD);
+      if (card === sheen?.card) return;
+      trackSheen(card ? indices.get(card) : undefined, event);
+    }
+
+    function onPointerLeave() {
+      clearSheen();
+      deferHoverClear();
     }
 
     function onPointerMove(event: PointerEvent) {
-      if (!enabled || interactionPaused.current || event.pointerType !== "mouse" || event.buttons || !(event.target instanceof Element)) return;
+      if (interactionPaused.current || event.pointerType !== "mouse" || event.buttons || !(event.target instanceof Element)) return;
       const card = event.target.closest<HTMLElement>(FAN_CARD);
       const index = card ? indices.get(card) : undefined;
+      trackSheen(index, event);
+      if (!enabled || scrolling) return;
       if (index === undefined) {
         deferHoverClear();
         return;
@@ -426,7 +506,7 @@ export function useOverlapFan({
       intentTimer = window.setTimeout(() => {
         intentOrigin = null;
         hovered = index;
-        schedule();
+        scheduleFan();
       }, HOVER_INTENT_MS);
     }
 
@@ -440,18 +520,14 @@ export function useOverlapFan({
 
     function onScroll() {
       if (!slots.length) return;
-      const didScroll = scrollTop !== canvas!.scrollTop;
+      const previousTop = scrollTop;
+      scrollTop = canvas!.scrollTop;
+      if (previousTop !== scrollTop) waitForScrollIdle();
       if (enabled) {
-        rawFront = readFront();
-        if (didScroll) waitForScrollIdle();
-        schedule();
+        scheduleFan();
       } else if (requested.current !== null) {
-        scrollTop = canvas!.scrollTop;
-        const maxScroll = Math.max(0, canvas!.scrollHeight - canvas!.clientHeight);
-        if (Math.abs(scrollTop - Math.min(maxScroll, scrollTarget(requested.current))) < 1) requested.current = null;
+        if (Math.abs(scrollTop - requestedTop) < 1) requested.current = null;
       } else {
-        scrollTop = canvas!.scrollTop;
-        if (didScroll) waitForScrollIdle();
         const index = flatFocal();
         report(index, slots[index]?.slot ?? null);
         settleFocal();
@@ -460,7 +536,7 @@ export function useOverlapFan({
 
     function onManualScroll() {
       requested.current = null;
-      clearHover();
+      clearFanHover();
     }
 
     function onPointerDown(event: PointerEvent) {
@@ -481,15 +557,14 @@ export function useOverlapFan({
       const maxScroll = Math.max(0, canvas!.scrollHeight - canvas!.clientHeight);
       const top = Math.min(maxScroll, scrollTarget(index));
       const atTarget = Math.abs(top - canvas!.scrollTop) < 1;
+      requestedTop = top;
       requested.current = atTarget ? null : index;
       canvas!.scrollTo({ top, behavior: scrollBehavior(instant || atTarget) });
       if (enabled && instant) {
         stopWaitingForScroll();
-        front.value = rawFront = readFront();
-        front.velocity = 0;
+        scrollTop = canvas!.scrollTop;
         paintFan(0);
       } else if (!enabled) {
-        stopWaitingForScroll();
         report(index, slots[index]?.slot ?? null);
         settleFocal();
       }
@@ -500,7 +575,7 @@ export function useOverlapFan({
           event.target.matches(FAN_SPINE)) return;
       const card = event.target.closest<HTMLElement>(FAN_CARD);
       const index = card ? indices.get(card) : undefined;
-      if (index !== undefined && event.relatedTarget !== slots[index]!.railLink && Math.abs(index - front.value) > 0.002) {
+      if (index !== undefined && event.relatedTarget !== slots[index]!.railLink && Math.abs(index - readFront()) > 0.002) {
         moveTo(index, true);
       }
     }
@@ -536,9 +611,7 @@ export function useOverlapFan({
           else canvas!.style.removeProperty("--pf-fan-last-overflow");
         }
         listBottom = listTop + list!.offsetHeight;
-        rawFront = readFront();
       } else {
-        scrollTop = canvas!.scrollTop;
         for (let index = 0; index < slots.length; index += 1) flatTops[index] = slots[index]!.slot.offsetTop;
       }
     }
@@ -546,12 +619,14 @@ export function useOverlapFan({
     function resetFan() {
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
+      fanPending = false;
       previousTime = null;
       scheduledTime = null;
       stopWaitingForScroll();
       settledFocal = undefined;
       cancelIntent();
       cancelLeave();
+      clearSheen();
       pointer = null;
       hovered = -1;
       requested.current = null;
@@ -569,6 +644,7 @@ export function useOverlapFan({
       for (const entry of slots) {
         const { slot, railLink, focusTarget, body, actions, part, lift } = entry;
         setHidden(entry, false);
+        setMorphing(entry, false);
         if (body.inert) body.inert = actions.inert = false;
         if (entry.tucked) {
           entry.tucked = false;
@@ -592,14 +668,10 @@ export function useOverlapFan({
       savedAnchor.current = null;
       const restored = anchor ? slots.findIndex(({ card }) => card.dataset.fanCard === anchor.id) : -1;
       if (anchor && restored >= 0) canvas!.scrollTop = cardScrollTop(restored) + anchor.offset;
+      scrollTop = canvas!.scrollTop;
       if (enabled) {
-        rawFront = readFront();
-        const spring = restored >= 0 ? anchor?.spring : null;
-        front.value = spring ? clamp(restored + spring.value, 0, lastIndex) : rawFront;
-        front.velocity = spring?.velocity ?? 0;
-        if (paintFan(0)) schedule();
+        if (paintFan(0)) scheduleFan();
       } else {
-        scrollTop = canvas!.scrollTop;
         const index = flatFocal();
         report(index, slots[index]?.slot ?? null);
         settleFocal();
@@ -627,6 +699,10 @@ export function useOverlapFan({
       }
       measure();
       onScroll();
+      if (sheen) {
+        sheen.rect = null;
+        schedule();
+      }
     }
 
     setup();
@@ -634,11 +710,13 @@ export function useOverlapFan({
     canvas.addEventListener("scroll", onScroll, { passive: true });
     canvas.addEventListener("wheel", onManualScroll, { passive: true });
     canvas.addEventListener("touchstart", onManualScroll, { passive: true });
-    canvas.addEventListener("pointermove", onPointerMove, { passive: true });
     canvas.addEventListener("pointerdown", onPointerDown, { passive: true });
-    canvas.addEventListener("pointerleave", deferHoverClear);
+    list.addEventListener("pointerover", onPointerOver, { passive: true });
+    list.addEventListener("pointermove", onPointerMove, { passive: true });
+    list.addEventListener("pointerleave", onPointerLeave);
     list.addEventListener("focusin", onFocus);
     media?.addEventListener("change", setup);
+    sheenMedia?.addEventListener("change", clearSheen);
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
     observer?.observe(canvas);
     observer?.observe(list);
@@ -651,21 +729,19 @@ export function useOverlapFan({
       const index = focal.current;
       const id = slots[index]?.card.dataset.fanCard;
       savedAnchor.current = id && canvas.scrollTop > Math.max(0, listTop - STICKY_TOP)
-        ? {
-          id,
-          offset: canvas.scrollTop - cardScrollTop(index),
-          spring: enabled ? { value: front.value - index, velocity: front.velocity } : null,
-        }
+        ? { id, offset: canvas.scrollTop - cardScrollTop(index) }
         : null;
       resetFan();
       observer?.disconnect();
       media?.removeEventListener("change", setup);
+      sheenMedia?.removeEventListener("change", clearSheen);
       canvas.removeEventListener("scroll", onScroll);
       canvas.removeEventListener("wheel", onManualScroll);
       canvas.removeEventListener("touchstart", onManualScroll);
-      canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
-      canvas.removeEventListener("pointerleave", deferHoverClear);
+      list.removeEventListener("pointerover", onPointerOver);
+      list.removeEventListener("pointermove", onPointerMove);
+      list.removeEventListener("pointerleave", onPointerLeave);
       list.removeEventListener("focusin", onFocus);
       navigation.current = null;
     };

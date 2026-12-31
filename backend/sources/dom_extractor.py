@@ -110,6 +110,15 @@ _ABSTRACT_LABELS = {"abstract", "摘要"}
 _KEYWORDS_LABEL = re.compile(r"^\s*(?:key\s*words|index\s+terms)\s*[:：]\s*", re.IGNORECASE)
 _MATH_OR_MEDIA = "math, .pf-math, img, svg"
 _RENDERABLE_NON_PROSE = f"{_MATH_OR_MEDIA}, table, pre, a, cite, code"
+_LIST_OR_BIBLIOGRAPHY = "ol, ul, dl, li, .ltx_item, .ltx_bibliography, .ltx_bibitem"
+_TEXT_FORMATTING_TAGS = frozenset({"a", "b", "em", "i", "small", "span", "strong", "sup"})
+_CITATION_INLINE_TAGS = _TEXT_FORMATTING_TAGS | {"cite", "sub"}
+_ROSTER_INLINE_TAGS = _TEXT_FORMATTING_TAGS | {"br"}
+_ROSTER_SEPARATOR = re.compile(r"[,;]")
+_ROSTER_MARKERS = re.compile(r"\s*[*†‡⁰¹²³⁴⁵⁶⁷⁸⁹]+$")
+_ROSTER_SUPERSCRIPT = re.compile(r"[\w, *†‡]{1,8}")
+_NAME_PART_SEPARATOR = re.compile(r"[-‐‑'’]")
+_MIN_ROSTER_ENTRIES = 6
 _MATH_ANNOTATIONS = frozenset({"annotation", "annotation-xml"})
 _ZERO_DIMENSION_DECL = re.compile(
     r"\s*(width|height)\s*:\s*[+-]?(?:0+(?:\.0+)?|\.0+)[a-z%]*(?:\s*!\s*important)?\s*", re.I,
@@ -1969,6 +1978,139 @@ def _is_text_node(node: Any) -> bool:
     )
 
 
+def _is_citation_only_paragraph(tag: Tag) -> bool:
+    """Recognize LaTeXML's standalone runs of otherwise invisible citations."""
+    if len(tag.find_all("cite", limit=2)) < 2 or tag.css.closest(_LIST_OR_BIBLIOGRAPHY):
+        return False
+    cites = 0
+    for child in tag.descendants:
+        if isinstance(child, Tag):
+            if child.name not in _CITATION_INLINE_TAGS:
+                return False
+            if _tag_classes(child) & (_EQUATION_CLASSES | _STRUCTURAL_LTX_CLASSES | {"pf-math"}):
+                return False
+            if child.name == "cite" and child.find_parent("cite") is None:
+                cites += 1
+        elif _is_text_node(child) and child.strip() and child.find_parent("cite") is None:
+            return False
+    return cites >= 2
+
+
+def _split_roster_entries(tag: Tag, *, line_breaks: bool) -> list[list[Tag | NavigableString]]:
+    """Split at HTML line breaks or text delimiters, keeping inline markup with each entry."""
+    entries: list[list[Tag | NavigableString]] = [[]]
+    for child in tag.children:
+        if _is_text_node(child):
+            parts = [str(child)] if line_breaks else _ROSTER_SEPARATOR.split(str(child))
+            pieces = [[NavigableString(part)] if part else [] for part in parts]
+        elif not isinstance(child, Tag):
+            continue
+        elif child.name == "br":
+            pieces = [[], []]
+        elif child.name == "sup":
+            pieces = [[copy.copy(child)]]
+        else:
+            pieces = []
+            attrs = child.attrs.copy()
+            for part in _split_roster_entries(child, line_breaks=line_breaks):
+                if not part:
+                    pieces.append([])
+                    continue
+                wrapper = Tag(name=child.name, attrs=attrs.copy())
+                wrapper.extend(part)
+                pieces.append([wrapper])
+                attrs.pop("id", None)
+                attrs.pop("name", None)
+        entries[-1].extend(pieces[0])
+        entries.extend(pieces[1:])
+    return entries
+
+
+def _roster_entries(tag: Tag, *, line_breaks: bool) -> list[tuple[Tag, str]]:
+    entries = []
+    for nodes in _split_roster_entries(tag, line_breaks=line_breaks):
+        span = Tag(name="span", attrs={"class": ["pf-roster-name"]})
+        span.extend(nodes)
+        if not span.get_text(strip=True):
+            continue
+        name = "".join(str(part) for part in span.strings if part.find_parent("sup") is None)
+        entries.append((span, _ROSTER_MARKERS.sub("", _clean_ws(name))))
+    return entries
+
+
+def _is_name_token(token: str) -> bool:
+    if token.endswith("."):
+        return all(len(part) == 1 and part.isupper() for part in token[:-1].split("."))
+    if len(token) == 1:
+        return token.isupper()
+    parts = _NAME_PART_SEPARATOR.split(token)
+    starts_like_name = token[0].isupper() or (
+        len(parts) > 1 and parts[1][:1].isupper() and ("'" in token or "’" in token)
+    )
+    return (
+        all(part.isalpha() for part in parts)
+        and starts_like_name
+        and not token.isupper()
+    )
+
+
+def _extract_person_name_roster(tag: Tag) -> list[tuple[Tag, str]] | None:
+    if tag.name not in {"p", "div"} or any(
+        isinstance(child, Tag) and child.name not in _ROSTER_INLINE_TAGS for child in tag.children
+    ):
+        return None
+    breaks = tag.find_all("br", limit=_MIN_ROSTER_ENTRIES - 1)
+    if breaks:
+        if len(breaks) < _MIN_ROSTER_ENTRIES - 1:
+            return None
+    elif len(_ROSTER_SEPARATOR.findall(tag.get_text())) < _MIN_ROSTER_ENTRIES - 1:
+        return None
+    if tag.css.closest(f"{_LIST_OR_BIBLIOGRAPHY}, blockquote, .ltx_quote, figure, table, pre"):
+        return None
+    for child in tag.find_all(True):
+        if child.name not in _ROSTER_INLINE_TAGS or _tag_classes(child) & (
+            _EQUATION_CLASSES | _STRUCTURAL_LTX_CLASSES | {"pf-math", "ltx_font_typewriter", "ltx_note", "ltx_footnote"}
+        ):
+            return None
+        if child.name == "sup" and (
+            child.find("br") is not None or not _ROSTER_SUPERSCRIPT.fullmatch(child.get_text(strip=True))
+        ):
+            return None
+
+    entries = _roster_entries(tag, line_breaks=bool(breaks))
+    names = [unicodedata.normalize("NFC", name) for _, name in entries]
+    if len({name.casefold() for name in names}) < _MIN_ROSTER_ENTRIES:
+        return None
+    # A single emphasized lead line can be a heading inside the paragraph.
+    if entries[0][0].find(_is_bold_tag) and not any(span.find(_is_bold_tag) for span, _ in entries[1:]):
+        return None
+    tokens = [name.split() for name in names]
+    for words in tokens:
+        if not 1 <= len(words) <= 5 or not _is_name_token(words[0]) or not _is_name_token(words[-1]):
+            return None
+        if not any(len(word) > 1 and word[0].isupper() and any(ch.islower() for ch in word) for word in words):
+            return None
+        particles = [word for word in words[1:-1] if not _is_name_token(word)]
+        if len(particles) > 2 or any(not (word.isalpha() and word.islower() and len(word) <= 3) for word in particles):
+            return None
+    if sum(len(words) == 1 for words in tokens) * _MIN_ROSTER_ENTRIES > len(tokens):
+        return None
+
+    # Plain title case also describes glossaries and headings. Require name
+    # punctuation, affiliation markup, or ordering by given/family name.
+    if any(
+        span.find("sup") or _ROSTER_MARKERS.search(span.get_text(strip=True))
+        or any(ch in ".’'" for ch in name)
+        for span, name in entries
+    ):
+        return entries
+    for index in (0, -1):
+        keys = [words[index].casefold() for words in tokens]
+        if keys == sorted(keys):
+            return entries
+    return None
+
+
 def _is_inline_child_node(node: Any) -> bool:
     """Return True if `node` can join a container's inline prose run rather than walking as a block."""
     if _is_text_node(node):
@@ -2121,12 +2263,16 @@ class _DomBlockBuilder:
         html_override: str | None = None,
         dom_tag_override: str | None = None,
         dom_attrs_override: dict[str, str] | None = None,
+        plain_override: str | None = None,
+        span_full_width: bool = True,
     ) -> None:
         raw_html = html_override if html_override is not None else str(tag)
         wrapped_html = _wrap_wide_elements_in_fragment(raw_html)
         if not wrapped_html.strip():
             return
-        plain = render_plain_with_placeholders(_plain_without_annotations(BeautifulSoup(wrapped_html, "lxml")))
+        plain = plain_override
+        if plain is None:
+            plain = render_plain_with_placeholders(_plain_without_annotations(BeautifulSoup(wrapped_html, "lxml")))
         block_id = self._next_block_id()
         self.blocks.append(
             PaperBlock(
@@ -2138,7 +2284,7 @@ class _DomBlockBuilder:
                 section_level=self.current_section_level,
                 kind="passthrough",
                 translatable=False,
-                span_full_width=True,
+                span_full_width=span_full_width,
                 dom_tag=dom_tag_override or tag.name.lower(),
                 dom_attrs=dom_attrs_override if dom_attrs_override is not None else _collect_dom_attrs(tag),
                 en_html=wrapped_html,
@@ -2147,6 +2293,23 @@ class _DomBlockBuilder:
                 placeholders=[],
                 status="skipped",
             )
+        )
+
+    def _emit_person_name_roster(self, tag: Tag, entries: list[tuple[Tag, str]]) -> None:
+        roster = self.soup.new_tag("div", attrs={"class": "pf-author-roster"})
+        for index, (span, _) in enumerate(entries):
+            if index:
+                separator = self.soup.new_tag("span", attrs={"class": "pf-roster-sep", "aria-hidden": "true"})
+                separator.string = "·"
+                roster.append(separator)
+            roster.append(span)
+        self.emit_passthrough(
+            tag,
+            html_override=str(roster),
+            dom_tag_override="div",
+            dom_attrs_override={**_collect_dom_attrs(tag), "data-pf-roster": "true"},
+            plain_override=" · ".join(name for _, name in entries),
+            span_full_width=False,
         )
 
     def emit_translatable(
@@ -2977,6 +3140,12 @@ class _DomBlockBuilder:
         # 13. Captions appearing standalone outside <figure>
         if name in {"figcaption", "caption"} or "ltx_caption" in classes:
             self._emit_caption_tag(node)
+            return
+
+        if (name == "p" or "ltx_p" in classes) and _is_citation_only_paragraph(node):
+            return
+        if self._current_prose_kind() == "paragraph" and (roster := _extract_person_name_roster(node)) is not None:
+            self._emit_person_name_roster(node, roster)
             return
 
         # 14. Paragraphs (`<p>` or `.ltx_p`)

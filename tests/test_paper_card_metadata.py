@@ -7,20 +7,18 @@ import hashlib
 import io
 import json
 import socket
-import struct
-from base64 import b64decode
 from collections.abc import AsyncIterator
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from backend import security
 from backend.companion import AICompanionService
@@ -51,7 +49,15 @@ from backend.sources.paper_identity import (
 from backend.translator.llm_client import _LLM_PRIORITY, LLMRequestError, llm_priority
 from backend.translator.pipeline import TranslationPipeline, build_prescan_input
 
-_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+B9p0AAAAASUVORK5CYII=")
+
+def _image_bytes(image: Image.Image, image_format: str = "PNG", **options: Any) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=image_format, **options)
+    return buffer.getvalue()
+
+
+_PNG = _image_bytes(Image.new("RGB", (48, 48), "navy"))
+_UNPEEKABLE_WEBP = b"RIFF\x0c\0\0\0WEBPJUNK\0\0\0\0"
 _CLASS_ONLY_SVG = (
     b'<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red}.b{fill:blue}</style>'
     b'<path class="a" d="M0 0h10v10z"/><polygon class="b" points="0,10 10,0 10,10"/></svg>'
@@ -443,7 +449,9 @@ async def test_org_icon_www_fallback_only_for_missing_dns(
 ) -> None:
     domain = "example.edu"
     private_ip = "10.0.0.1"
-    ico = b"\0\0\1\0\1\0" + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(_PNG), 22) + _PNG
+    ico = _image_bytes(Image.new("RGBA", (24, 24), (0, 64, 128, 192)), "ICO", sizes=[(16, 16), (24, 24)])
+    with Image.open(io.BytesIO(ico)) as source:
+        assert source.info["sizes"] == {(16, 16), (24, 24)}
     assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
     assets.mkdir(parents=True)
     lookups: list[str] = []
@@ -485,8 +493,10 @@ async def test_org_icon_www_fallback_only_for_missing_dns(
     else:
         assert lookups == [domain] * 3 + [f"www.{domain}"] * 3
         assert requests == [f"https://www.{domain}/{path}" for path in ("", "apple-touch-icon.png", "favicon.ico")]
-        assert icon_url and "/org_icon.ico?v=" in icon_url
-        assert (assets / "org_icon.ico").read_bytes() == ico
+        assert icon_url and "/org_icon.png?v=" in icon_url
+        with Image.open(assets / "org_icon.png") as result:
+            assert result.format == "PNG" and result.size == (24, 24)
+            assert result.getpixel((12, 12)) == (0, 64, 128, 192)
 
 
 async def test_org_icon_falls_back_when_apple_icon_stalls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -708,6 +718,8 @@ async def test_org_icon_shares_total_deadline_with_avatar_fallback(
         calls.append(url)
         if url == "https://example.org/" or (url == avatar and avatar_stalls):
             await asyncio.Event().wait()
+        if url in _EXAMPLE_ICON_SERVICE_URLS:
+            return security.SafeFetchResult(url, url, 404, {}, "", b"")
         payload = json.dumps({"avatarUrl": avatar}).encode() if url == api else _PNG
         return security.SafeFetchResult(url, url, 200, {}, "", payload)
 
@@ -836,12 +848,147 @@ async def test_org_icon_checks_www_homepage_before_guessing_paths_on_a_stalled_a
     assert (assets / "org_icon.png").read_bytes() == _PNG
 
 
+@pytest.mark.parametrize("larger_source", ["same-page", "www", "publisher", "service", "blocked-www", "none"])
+async def test_small_official_favicon_is_a_fallback(tmp_path, monkeypatch, larger_source):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    home = "https://example.org/"
+    www = "https://www.example.org/"
+    icon = _image_bytes(Image.new("RGB", (16, 16), "red"), "ICO")
+    small_service = _image_bytes(Image.new("RGB", (24, 24), "blue"))
+    avatar = "https://avatars.githubusercontent.com/u/42?v=4"
+    payloads = {
+        home: b'<link rel="apple-touch-icon" href="/small.ico" sizes="180x180">',
+        home + "small.ico": icon,
+    }
+    if larger_source == "same-page":
+        payloads[home] += b'<link rel="icon" href="/large.png" sizes="48x48">'
+        payloads[home + "large.png"] = _PNG
+    elif larger_source == "www":
+        payloads[www] = b'<link rel="icon" href="/large.png" sizes="48x48">'
+        payloads[www + "large.png"] = _PNG
+    elif larger_source == "publisher":
+        payloads["https://api.github.com/users/signal-lab"] = json.dumps(
+            {"avatar_url": avatar, "type": "Organization"}
+        ).encode()
+        payloads[avatar] = _PNG
+    payloads[_EXAMPLE_ICON_SERVICE_URLS[0]] = _PNG if larger_source == "service" else small_service
+
+    async def fetch(url, **kwargs):
+        if larger_source == "blocked-www" and url == www:
+            raise security.SSRFBlockedError("Private address")
+        payload = payloads.get(url)
+        return security.SafeFetchResult(url, url, 200 if payload is not None else 404, {}, "", payload or b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    result = await fetch_org_icon(
+        "pap_icon", "example.org", data_dir=tmp_path, links=["https://github.com/signal-lab/research"],
+    )
+    assert result and "/org_icon.png?v=" in result
+    with Image.open(assets / "org_icon.png") as stored:
+        if larger_source in {"blocked-www", "none"}:
+            assert stored.size == (16, 16)
+            assert stored.getpixel((8, 8)) == (255, 0, 0, 255)
+        else:
+            assert (assets / "org_icon.png").read_bytes() == _PNG
+
+
+@pytest.mark.parametrize("pixels", [1, 12])
+async def test_tiny_site_raster_cannot_shadow_a_usable_favicon(tmp_path, monkeypatch, pixels):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    favicon = _image_bytes(Image.new("RGB", (16, 16), "navy"))
+    responses = {
+        "https://example.org/apple-touch-icon.png": _image_bytes(Image.new("RGB", (pixels, pixels), "red")),
+        "https://example.org/favicon.ico": favicon,
+    }
+
+    async def fetch(url, **kwargs):
+        body = responses.get(url)
+        return security.SafeFetchResult(url, url, 200 if body else 404, {}, "", body or b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    assert await fetch_org_icon("pap_icon", "example.org", data_dir=tmp_path)
+    assert (assets / "org_icon.png").read_bytes() == favicon
+
+
+@pytest.mark.parametrize("scenario", [
+    "raster", "path", "query", "redirect", "real-avatar", "asymmetric-avatar", "official-raster",
+])
+async def test_org_icon_filters_github_and_gravatar_identicons(tmp_path, monkeypatch, scenario):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    default = "https://avatars.githubusercontent.com/identicons/signal-lab.png"
+    avatar = {
+        "path": default,
+        "query": "https://secure.gravatar.com/avatar/abc?d=identicon",
+    }.get(scenario, "https://avatars.githubusercontent.com/u/42?v=4")
+    image = Image.new("RGB", (420, 420), "#f0f0f0" if scenario != "real-avatar" else "white")
+    draw = ImageDraw.Draw(image)
+    cells = [(0, 0), (4, 0), (1, 2), (3, 2), (2, 4)]
+    if scenario == "asymmetric-avatar":
+        cells.remove((4, 0))
+    for x, y in cells:
+        draw.rectangle((35 + 70 * x, 35 + 70 * y, 104 + 70 * x, 104 + 70 * y), fill="green")
+    raster = _image_bytes(image)
+    network_calls = []
+
+    async def fetch(url, **kwargs):
+        network_calls.append(url)
+        if url == "https://api.github.com/users/signal-lab":
+            profile = json.dumps({"avatar_url": avatar, "type": "Organization"}).encode()
+            return security.SafeFetchResult(url, url, 200, {}, "", profile)
+        if url == avatar or (scenario == "official-raster" and url == "https://example.org/favicon.ico"):
+            final_url = default if scenario == "redirect" else url
+            return security.SafeFetchResult(final_url, url, 200, {}, "image/png", raster)
+        if url == _EXAMPLE_ICON_SERVICE_URLS[0]:
+            return security.SafeFetchResult(url, url, 200, {}, "image/png", _PNG)
+        return security.SafeFetchResult(url, url, 404, {}, "", b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    assert await fetch_org_icon(
+        "pap_icon", "example.org", data_dir=tmp_path, links=["https://github.com/signal-lab/research"],
+    )
+    if scenario in {"path", "query", "official-raster"}:
+        assert avatar not in network_calls
+    expected = raster if scenario in {"real-avatar", "asymmetric-avatar", "official-raster"} else _PNG
+    assert (assets / "org_icon.png").read_bytes() == expected
+
+
+def test_large_github_avatar_skips_pixel_decoding(monkeypatch):
+    avatar = _image_bytes(Image.new("RGB", (1025, 1025), "#f0f0f0"))
+    open_image = Mock(side_effect=AssertionError("oversized avatar reached the pixel decoder"))
+    monkeypatch.setattr(Image, "open", open_image)
+
+    assert paper_identity._github_avatar_image(avatar) == ("png", avatar)
+    open_image.assert_not_called()
+
+
+@pytest.mark.parametrize("damage", ["frame", "dimensions", "offset"])
+def test_ico_uses_next_largest_frame_when_the_largest_is_invalid(damage):
+    ico = bytearray(_image_bytes(Image.new("RGB", (48, 48), "navy"), "ICO", sizes=[(16, 16), (24, 24), (48, 48)]))
+    frame_count = int.from_bytes(ico[4:6], "little")
+    largest = next(entry for entry in range(6, 6 + frame_count * 16, 16) if ico[entry:entry + 2] == bytes((48, 48)))
+    offset = int.from_bytes(ico[largest + 12:largest + 16], "little")
+    if damage == "frame":
+        ico[offset:offset + 8] = b"\0" * 8
+    elif damage == "dimensions":
+        ico[largest:largest + 2] = bytes((64, 64))
+    else:
+        ico[largest + 12:largest + 16] = len(ico).to_bytes(4, "little")
+
+    normalized = _icon_image(bytes(ico))
+    assert normalized is not None
+    ext, png = normalized
+    with Image.open(io.BytesIO(png)) as result:
+        assert ext == "png" and result.format == "PNG" and result.size == (24, 24)
+        assert result.getpixel((12, 12)) == (0, 0, 128, 255)
+
+
 async def test_org_icon_tries_parent_after_exact_origins_and_accepts_a_small_direct_ico(tmp_path, monkeypatch):
     assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
     assets.mkdir(parents=True)
-    buffer = io.BytesIO()
-    Image.new("RGB", (24, 24), "navy").save(buffer, format="ICO", sizes=[(24, 24)])
-    ico = buffer.getvalue()
+    ico = _image_bytes(Image.new("RGB", (24, 24), "navy"), "ICO", sizes=[(24, 24)])
     parent_home = "https://example.edu.cn/"
     icon = parent_home + "favicon.ico"
     calls = []
@@ -857,13 +1004,14 @@ async def test_org_icon_tries_parent_after_exact_origins_and_accepts_a_small_dir
 
     monkeypatch.setattr(security, "safe_fetch", fetch)
     result = await fetch_org_icon("pap_icon", "dept.example.edu.cn", data_dir=tmp_path)
-    assert result and "/org_icon.ico?v=" in result
+    assert result and "/org_icon.png?v=" in result
     assert calls == [
         f"https://{host}/{path}"
         for host in ("dept.example.edu.cn", "www.dept.example.edu.cn")
         for path in ("", "apple-touch-icon.png", "favicon.ico")
     ] + [parent_home, icon]
-    assert (assets / "org_icon.ico").read_bytes() == ico
+    with Image.open(assets / "org_icon.png") as stored:
+        assert stored.format == "PNG" and stored.size == (24, 24)
 
 
 @pytest.mark.parametrize("suffix", [
@@ -893,19 +1041,13 @@ async def test_org_icon_does_not_prepend_duplicate_www_on_parent_host(tmp_path, 
     assert any("https://www.example.org/" in url for url in calls)
 
 
-@pytest.mark.parametrize("source", ["google", "duckduckgo", "miss"])
-async def test_favicon_service_rejects_small_rasters_and_uses_only_site_candidates(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("source", ["google", "duckduckgo", "small", "too-small", "miss"])
+async def test_favicon_service_prefers_large_icons_and_requires_a_successful_response(tmp_path, monkeypatch, source):
     assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
     assets.mkdir(parents=True)
-    raster = io.BytesIO()
-    Image.new("RGB", (16, 16), "white").save(raster, format="PNG")
-    placeholder = raster.getvalue()
-    raster = io.BytesIO()
-    Image.new("RGB", (48, 48), "navy").save(raster, format="ICO", sizes=[(48, 48)])
-    ico = raster.getvalue()
-    raster = io.BytesIO()
-    Image.new("RGB", (48, 48), "navy").save(raster, format="PNG")
-    png = raster.getvalue()
+    small_icon = _image_bytes(Image.new("RGB", (16, 16), "red"))
+    too_small = _image_bytes(Image.new("RGB", (15, 15), "red"))
+    ico = _image_bytes(Image.new("RGB", (48, 48), "navy"), "ICO", sizes=[(16, 16), (48, 48)])
     hosts = ["aps.anl.gov", "www.aps.anl.gov", "anl.gov", "www.anl.gov"]
     google_urls = [f"https://www.google.com/s2/favicons?domain={host}&sz=128" for host in hosts]
     duckduckgo_urls = [f"https://icons.duckduckgo.com/ip3/{host}.ico" for host in hosts]
@@ -913,12 +1055,14 @@ async def test_favicon_service_rejects_small_rasters_and_uses_only_site_candidat
 
     async def fetch(url, **kwargs):
         calls.append(url)
+        status = 404 if source == "miss" else 200
+        fallback = too_small if source == "too-small" else small_icon
         if url in google_urls:
-            data = png if source == "google" and url == google_urls[-1] else placeholder
-            return security.SafeFetchResult(url, url, 200, {}, "image/png", data)
+            data = _PNG if source == "google" and url == google_urls[-1] else fallback
+            return security.SafeFetchResult(url, url, status, {}, "image/png", data)
         if url in duckduckgo_urls:
-            data = ico if source == "duckduckgo" and url == duckduckgo_urls[-1] else placeholder
-            return security.SafeFetchResult(url, url, 200, {}, "", data)
+            data = ico if source == "duckduckgo" and url == duckduckgo_urls[-1] else fallback
+            return security.SafeFetchResult(url, url, status, {}, "", data)
         return security.SafeFetchResult(url, url, 403, {}, "", b"")
 
     monkeypatch.setattr(security, "safe_fetch", fetch)
@@ -926,12 +1070,13 @@ async def test_favicon_service_rejects_small_rasters_and_uses_only_site_candidat
     assert calls == [
         f"https://{host}/{path}" for host in hosts for path in ("", "apple-touch-icon.png", "favicon.ico")
     ] + google_urls + ([] if source == "google" else duckduckgo_urls)
-    if source == "miss":
+    if source in {"miss", "too-small"}:
         assert result is None and not list(assets.iterdir())
     else:
-        ext, expected = ("png", png) if source == "google" else ("ico", ico)
-        assert result and f"/org_icon.{ext}?v=" in result
-        assert (assets / f"org_icon.{ext}").read_bytes() == expected
+        assert result and "/org_icon.png?v=" in result
+        with Image.open(assets / "org_icon.png") as stored:
+            assert stored.format == "PNG" and stored.size == ((16, 16) if source == "small" else (48, 48))
+            assert stored.convert("RGB").getpixel((0, 0)) == ((255, 0, 0) if source == "small" else (0, 0, 128))
 
 
 def test_padded_icon_images_require_a_complete_png_and_jpeg_header() -> None:
@@ -942,6 +1087,14 @@ def test_padded_icon_images_require_a_complete_png_and_jpeg_header() -> None:
     assert _icon_image(jpeg[:-2] + b"no end marker") is None
     assert _icon_image(b"\xff\xd8\xff\xd9" + b"missing frame header") is None
     assert _icon_image(_PNG[:33] + _PNG[-12:] + b"missing pixel chunk") is None
+
+
+def test_webp_icon_requires_valid_header_dimensions():
+    webp = _image_bytes(Image.new("RGB", (16, 16), "navy"), "WEBP")
+    large_canvas = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\x20\0\x0f\0\0"
+    assert _icon_image(webp) == ("webp", webp)
+    assert _icon_image(_UNPEEKABLE_WEBP) is None
+    assert _icon_image(large_canvas) is None
 
 
 async def test_concurrent_atomic_asset_writes_use_distinct_staging_files(

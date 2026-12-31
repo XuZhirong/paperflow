@@ -98,10 +98,14 @@
   --pf-library-translucent-rest: 76%;
   --pf-library-translucent-active: 87%;
   --pf-deck-card-fill: linear-gradient(128deg,
-    rgb(255 255 255), rgb(255 253 249) 45%, rgb(246 241 233) 82%, rgb(255 251 246));
+    rgb(255 255 255 / 0.89), rgb(255 253 249 / 0.81) 45%,
+    rgb(246 241 233 / 0.77) 82%, rgb(255 251 246 / 0.85));
   --pf-deck-card-rim: inset 0 1.5px 0 rgb(255 255 255 / 0.98), inset 0 0 0 1px rgb(255 255 255 / 0.58);
   --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.57), rgb(255 255 255 / 0.12) 28%,
     transparent 50%, color-mix(in srgb, var(--pf-accent) 3%, transparent));
+  --pf-deck-card-edge: linear-gradient(rgb(255 254 252 / 0.97), rgb(255 253 249 / 0.84) 36px, transparent 96px);
+  --pf-deck-card-sheen: radial-gradient(ellipse at center,
+    rgb(255 255 255 / 0.63), rgb(255 249 234 / 0.27) 38%, transparent 72%);
   --pf-deck-card-shadow: 0 -4px 18px rgb(49 38 27 / 0.085), var(--pf-shadow-sm);
   --pf-deck-focal-shadow: 0 -5px 22px rgb(49 38 27 / 0.10), var(--pf-shadow-md);
   --pf-deck-command-shadow: 0 12px 34px rgb(49 38 27 / 0.075), 0 2px 6px rgb(49 38 27 / 0.035),
@@ -255,10 +259,13 @@
   --pf-library-translucent-rest: 70%;
   --pf-library-translucent-active: 84%;
   --pf-deck-card-fill: linear-gradient(132deg,
-    rgb(44 42 39), rgb(33 32 30) 52%, rgb(26 25 24));
+    rgb(44 42 39 / 0.86), rgb(33 32 30 / 0.79) 52%, rgb(26 25 24 / 0.83));
   --pf-deck-card-rim: inset 0 1px 0 rgb(255 255 255 / 0.15), inset 0 0 0 1px rgb(255 255 255 / 0.05);
   --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.085), rgb(255 255 255 / 0.018) 34%,
     transparent 54%, color-mix(in srgb, var(--pf-accent) 4%, transparent));
+  --pf-deck-card-edge: linear-gradient(rgb(39 37 35 / 0.97), rgb(39 37 35 / 0.84) 36px, transparent 96px);
+  --pf-deck-card-sheen: radial-gradient(ellipse at center,
+    rgb(255 237 211 / 0.19), rgb(222 200 180 / 0.075) 38%, transparent 72%);
   --pf-deck-card-shadow: 0 -4px 18px rgb(0 0 0 / 0.36), var(--pf-shadow-sm);
   --pf-deck-focal-shadow: 0 -5px 22px rgb(0 0 0 / 0.42), var(--pf-shadow-md);
   --pf-deck-command-shadow: 0 12px 32px rgb(0 0 0 / 0.42), var(--pf-glass-rim);

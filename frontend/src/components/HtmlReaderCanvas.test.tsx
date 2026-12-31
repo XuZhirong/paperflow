@@ -210,6 +210,49 @@ describe("HTML reader", () => {
   const mouse = (element: Element, type: string, relatedTarget: Element | null = null) =>
     act(() => element.dispatchEvent(new MouseEvent(type, { bubbles: true, relatedTarget })));
   const tick = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  const rosterNames = ["Alice Smith", "Robin Roy", "María Gómez", "J. M. O’Neill", "Jean-Baptiste Leroux", "Sofie von Essen"];
+  const legacyLines = (lines: string[]) => `<p>${lines.join('<br class="ltx_break">')}</p>`;
+
+  it("flows older contributor lists and omits duplicate translations in old and new rosters", () => {
+    const legacy = block("legacy", legacyLines(rosterNames.map((name) =>
+      name === "María Gómez" ? `<a href="#maria">${name}</a>` : name)), {
+      draft_zh_html: `<p>${rosterNames.join("、")}</p>`,
+    });
+    const current = block("current", '<div class="pf-author-roster"><span class="pf-roster-name">Alice Smith</span>' +
+      '<span class="pf-roster-sep" aria-hidden="true">·</span><span class="pf-roster-name">Robin Roy</span></div>', {
+      dom_attrs: { "data-pf-roster": "true" }, draft_zh: "Alice Smith，\nRobin Roy",
+    });
+    const translated = block("translated", legacy.en_html, {
+      draft_zh_html: `<p>${rosterNames.join("; ")} 负责模型训练。</p>`,
+    });
+    render({ blocks: [legacy, current, translated], layoutHints: layout({ compact_block_ids: [legacy.block_id, translated.block_id] }) });
+
+    const legacyBlock = getBlock(legacy.block_id)!;
+    expect([...legacyBlock.querySelectorAll(".pf-roster-name")].map((entry) => entry.textContent?.trim()))
+      .toEqual(rosterNames);
+    expect(legacyBlock.querySelector('.pf-roster-name a[href="#maria"]')).not.toBeNull();
+    expect(legacyBlock.querySelector("br.ltx_break")).toBeNull();
+    expect(legacyBlock.querySelector('[data-lang="zh"]')).toBeNull();
+    expect(getBlock(current.block_id)?.querySelectorAll(".pf-roster-name")).toHaveLength(2);
+    expect(getBlock(current.block_id)?.querySelector('[data-lang="zh"]')).toBeNull();
+    expect(getBlock(translated.block_id)?.querySelector('[data-lang="zh"]')?.textContent).toContain("负责模型训练。");
+  });
+
+  it.each([
+    { kind: "short list", lines: rosterNames.slice(0, 5) },
+    { kind: "repeated lines", lines: [...rosterNames.slice(0, 5), "ALICE Smith"] },
+    { kind: "bold lead-in", lines: ['<span style="font-weight: 700">Project Contributors</span>', ...rosterNames] },
+    { kind: "affiliation", lines: ["Department of Physics", "Research Group", "North Campus", "Central Building", "Third Floor", "London Office"] },
+    { kind: "prompt", lines: ["Summarize the paper.", "Input: Abstract", "Output: Summary", "Format: Markdown", "Max tokens: 1024", "Send the output!"] },
+    { kind: "nested code", lines: [`<span><code>${rosterNames[0]}</code></span>`, ...rosterNames.slice(1)] },
+    { kind: "nested formula", lines: [`${rosterNames[0]}<span><span class="pf-math" data-latex="x"></span></span>`, ...rosterNames.slice(1)] },
+  ])("keeps compact $kind blocks on separate lines", ({ lines }) => {
+    const compact = block("compact", legacyLines(lines));
+    render({ blocks: [compact], layoutHints: layout({ compact_block_ids: [compact.block_id] }) });
+    const pane = getBlock(compact.block_id)?.querySelector('[data-lang="en"]');
+    expect(pane?.querySelector(".pf-author-roster")).toBeNull();
+    expect(pane?.querySelectorAll("br.ltx_break")).toHaveLength(lines.length - 1);
+  });
 
   it("preserves mixed-script masthead text and labels the original subtitle and translation by language", () => {
     const title_zh = "MiniMax-M4：将 LLM 扩展至 2.74T";
@@ -304,6 +347,23 @@ describe("HTML reader", () => {
     expect(getBlock(first.block_id)?.parentElement?.classList.contains("paper-canvas")).toBe(true);
     expect(getBlock(native.block_id)?.closest(".pf-callout-card")).not.toBeNull();
     expect(getBlock(caption.block_id)?.closest(".pf-exhibit-card")).toBe(getBlock(figure.block_id)?.parentElement);
+  });
+
+  it("does not let a preceding figure exhibit absorb the caption of a following algorithm block", () => {
+    const figCap = block("fig_cap", "<p>Figure 2: Pipeline.</p>", { kind: "caption", en_plain: "Figure 2: Pipeline." });
+    const algCap = block("alg_cap", "<p>Algorithm 1: Aspect-Ratio Resizing.</p>", {
+      kind: "caption", en_plain: "Algorithm 1: Aspect-Ratio Resizing.",
+    });
+    const algBody = block("alg_body", '<figure class="ltx_float ltx_float_algorithm"><div class="ltx_listingline">1: x</div></figure>', {
+      kind: "passthrough",
+      translatable: false,
+      dom_tag: "figure",
+      dom_attrs: { class: "ltx_float ltx_float_algorithm", caption_text: "Algorithm 1: Aspect-Ratio Resizing." },
+    });
+    render({ blocks: [figure, figCap, algCap, algBody] });
+    expect(getBlock(figCap.block_id)?.closest(".pf-exhibit-card")).toBe(getBlock(figure.block_id)?.parentElement);
+    expect(getBlock(algCap.block_id)?.closest(".pf-exhibit-card")).toBeNull();
+    expect(getBlock(algCap.block_id)?.nextElementSibling).toBe(getBlock(algBody.block_id));
   });
 
   it("renders steps and secondary prose in order without changing text selection offsets", () => {

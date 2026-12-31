@@ -304,6 +304,9 @@ def _build_export(
     assets.materialize()
     files = [_describe_file(output, path) for path in (*pdf_paths, *assets.paths)]
     raw_size += assets.raw_bytes
+    paper_payload = public_paper.model_dump(mode="json", include=set(PAPER_FIELDS))
+    if isinstance(paper_payload.get("brief"), dict):
+        paper_payload["brief"].pop("organization_reviewed", None)
     payload = {
         "schema_version": SCHEMA_VERSION,
         "canonical_key": key,
@@ -311,7 +314,7 @@ def _build_export(
         "arxiv_version": public_paper.arxiv_version,
         "exported_at": paper["updated_at"],
         "contributor": attribution.model_dump(mode="json"),
-        "paper": public_paper.model_dump(mode="json", include=set(PAPER_FIELDS)),
+        "paper": paper_payload,
         "blocks": [block.model_dump(mode="json", exclude={"paper_id"}) for block in public_blocks],
         "diagram": public_diagram.model_dump(mode="json", exclude={"paper_id"}) if public_diagram else None,
         **{key: scrub_value(_read_cache(paper_dir / f"{key}.json", model, paper_id)) for key, model in _CACHE_FILES.items()},
