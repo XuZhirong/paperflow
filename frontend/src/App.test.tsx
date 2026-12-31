@@ -66,7 +66,7 @@ it("applies the focal accent, refreshes Home after retranslation and tagging, an
     url === newer.icon_url ? 205 : url === older.icon_url ? 332 : null);
 
   vi.spyOn(api, "bootstrap").mockResolvedValue({ client_token: "", version: "test", settings: {
-    base_url: "", api_key: "", default_model: "", prescan_model: "", translate_model: "", polish_model: "",
+    base_url: "", api_key_configured: false, api_key_preview: null, default_model: "", prescan_model: "", translate_model: "", polish_model: "",
     companion_model: "", fallback_model: "", paper_concurrency: 2, llm_concurrency: 6, theme: "light",
     enabled_glossary_categories: [],
   } });
@@ -428,7 +428,7 @@ it("keeps reading saves in order and updates the Home scopes from their response
     paper: detail, blocks: [block], active_job: null, annotations: [], server_time: detail.updated_at,
   };
   vi.spyOn(api, "bootstrap").mockResolvedValue({ client_token: "", version: "test", settings: {
-    base_url: "", api_key: "", default_model: "", prescan_model: "", translate_model: "", polish_model: "",
+    base_url: "", api_key_configured: false, api_key_preview: null, default_model: "", prescan_model: "", translate_model: "", polish_model: "",
     companion_model: "", fallback_model: "", paper_concurrency: 2, llm_concurrency: 6, theme: "light",
     enabled_glossary_categories: [],
   } });
@@ -503,5 +503,56 @@ it("keeps reading saves in order and updates the Home scopes from their response
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  }
+});
+
+it("shows retrying feedback on bootError, blocks duplicate concurrent retries, and recovers", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", (media: string) => ({ media, matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
+  vi.stubGlobal("CSS", { supports: () => true });
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  window.history.replaceState(null, "", "/");
+  localStorage.clear();
+
+  let resolveRetry!: (value: Awaited<ReturnType<typeof api.bootstrap>>) => void;
+  const bootstrap = vi.spyOn(api, "bootstrap")
+    .mockRejectedValueOnce(new Error("服务正在启动"))
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve; }));
+  vi.spyOn(api, "listPapers").mockResolvedValue([newer]);
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<LazyMotion features={domAnimation}><App /></LazyMotion>));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("服务正在启动");
+    const retryBtn = host.querySelector<HTMLButtonElement>("button")!;
+    expect(retryBtn.textContent).toBe("重试连接");
+
+    await act(async () => {
+      retryBtn.click();
+      retryBtn.click();
+    });
+    expect(bootstrap).toHaveBeenCalledTimes(2);
+    expect(retryBtn.disabled).toBe(true);
+    expect(retryBtn.textContent).toContain("正在重试连接");
+
+    await act(async () => {
+      resolveRetry({
+        client_token: "tok",
+        version: "test",
+        settings: {
+          base_url: "https://api.openai.com/v1", api_key_configured: true, api_key_preview: "sk-••••1234",
+          default_model: "gpt-4o", prescan_model: "", translate_model: "", polish_model: "",
+          companion_model: "", fallback_model: "", paper_concurrency: 2, llm_concurrency: 6,
+          theme: "light", enabled_glossary_categories: [],
+        },
+      });
+    });
+    expect(host.querySelector(".pf-library-card")).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   }
 });

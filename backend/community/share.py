@@ -88,6 +88,16 @@ class ShareResult(_PullRequest):
     revision: Revision
 
 
+def _has_translated_prose(markup: str | None) -> bool:
+    if not markup:
+        return False
+    soup = BeautifulSoup(markup, "lxml")
+    for tag in soup.find_all(("svg", "math", "pre", "code", "ph", "style")):
+        if tag.parent is not None:
+            tag.decompose()
+    return bool(soup.get_text(strip=True))
+
+
 def _quality_issue(paper: PaperSummary, blocks: Iterable[PaperBlock]) -> str | None:
     if not paper.title.strip():
         return "The paper needs a title"
@@ -98,16 +108,21 @@ def _quality_issue(paper: PaperSummary, blocks: Iterable[PaperBlock]) -> str | N
     if not PAPER_DOMAIN_LABELS.keys() & set(paper.tags):
         return "The paper needs at least one canonical domain tag"
 
+    translatable_total = 0
+    translated_nonempty = 0
     for block in blocks:
-        if not block.translatable or not (markup := block.active_zh_html()):
+        if not block.translatable:
             continue
-        soup = BeautifulSoup(markup, "lxml")
-        for tag in soup.find_all(("svg", "math", "pre", "code", "ph", "style")):
-            if tag.parent is not None:
-                tag.decompose()
-        if soup.get_text(strip=True):
-            return None
-    return "The paper needs at least one non-empty translated block"
+        translatable_total += 1
+        if _has_translated_prose(block.active_zh_html()):
+            translated_nonempty += 1
+
+    if translated_nonempty == 0:
+        return "The paper needs at least one non-empty translated block"
+    if translatable_total > 0 and translated_nonempty * 10 < translatable_total * 9:
+        pct = int((translated_nonempty / translatable_total) * 100)
+        return f"论文翻译完成度不足（当前 {pct}%，至少需要 90% 才可分享至社区）"
+    return None
 
 
 async def submission_preflight(db: Database, paper: PaperSummary) -> tuple[str | None, str | None]:
@@ -138,10 +153,14 @@ def _gateway_error(response: security.SafeFetchResult, *, attributed: bool) -> C
         error = payload.get("error") if isinstance(payload, dict) else None
     except (ValueError, RecursionError):
         error = None
+    err_lower = error.lower() if isinstance(error, str) else ""
     if status == 401 and attributed:
         return GatewayAuthExpired("Community gateway rejected GitHub authorization")
-    if status == 403 and error == _ANONYMOUS_DISABLED:
-        return GatewayAnonymousDisabled("社区暂未开放匿名分享，请勾选 GitHub 署名后提交")
+    if status == 403:
+        if error == _ANONYMOUS_DISABLED:
+            return GatewayAnonymousDisabled("社区暂未开放匿名分享，请勾选 GitHub 署名后提交")
+        if "too new" in err_lower or "account is too new" in err_lower:
+            return CommunityError("GitHub 账号注册时间过短，暂不支持署名提交，可取消勾选署名改用匿名分享")
     if status == 429:
         if error == _ANONYMOUS_IP_LIMIT:
             return GatewayRateLimited("当前 IP 今日匿名分享次数已达上限，勾选 GitHub 署名可继续提交")
@@ -154,6 +173,8 @@ def _gateway_error(response: security.SafeFetchResult, *, attributed: bool) -> C
         (401, "invalid or expired submission token"),
     ):
         return CommunityError("本次匿名分享凭证已失效，请重新提交")
+    if status == 409 and ("already exist" in err_lower or "submission branch" in err_lower):
+        return CommunityError("该论文已有正在处理中的提交分支，请稍后再试或前往仓库查看现有 PR")
     return CommunityError(f"Community gateway returned HTTP {status}")
 
 
@@ -164,7 +185,7 @@ async def _gateway_request(
         response = await security.safe_fetch(
             f"{gateway}/api/submit/{route}", method="GET" if data is None else "POST", json_body=data,
             client=client, headers={"Accept": "application/json", **headers}, max_redirects=0,
-            strict_public=True, max_bytes=512 * 1024,
+            https_only=True, max_bytes=512 * 1024,
         )
     except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, ValueError):
         raise CommunityError("Community gateway request failed") from None
@@ -276,7 +297,7 @@ async def _put_file(
         try:
             response = await security.safe_fetch(
                 upload.url, client=client, method="PUT", headers=headers, upload=chunks,
-                max_redirects=0, strict_public=True, timeout=180, max_bytes=64 * 1024,
+                max_redirects=0, https_only=True, timeout=180, max_bytes=64 * 1024,
             )
         except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, ValueError):
             raise CommunityError("Community upload failed") from None
@@ -294,7 +315,7 @@ async def share_paper(
     headers = {"Authorization": f"Bearer {credential.token.get_secret_value()}"} if credential else {}
     # Pool connections across gateway and R2 calls while keeping each request cookie-free.
     async with httpx.AsyncClient(
-        follow_redirects=False, timeout=httpx.Timeout(180), trust_env=False,
+        follow_redirects=False, timeout=httpx.Timeout(180), trust_env=True,
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
         cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),
     ) as client:

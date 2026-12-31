@@ -21,7 +21,8 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 import httpx
-from bs4 import BeautifulSoup, Comment, ProcessingInstruction, Tag
+from bs4 import BeautifulSoup, Tag
+from lxml import etree
 
 from backend.config import (
     ARXIV_MIN_INTERVAL_SEC,
@@ -59,12 +60,18 @@ from .dom_extractor import (
 )
 from .integrity import (
     TEX_PDF_SAME_VERSION,
+    _read_pdf_scan,
     tex_matches_origin_pdf,
     verify_cross_source_integrity,
 )
 from .pdf_visuals import _visual_block_kind, align_blocks_with_pdf_visuals
 from .pymupdf_lock import PYMUPDF_LOCK, open_pdf
-from .resolver import ResolvedInput, _compute_file_sha256, infer_year_from_arxiv_id, parse_arxiv_url
+from .resolver import (
+    ResolvedInput,
+    _compute_file_sha256,
+    infer_year_from_arxiv_id,
+    parse_arxiv_url,
+)
 from .tex_engine import TexContext, extract_tex_context
 
 logger = logging.getLogger(__name__)
@@ -311,110 +318,100 @@ def _guess_image_ext(url: str, content_type: str) -> str:
     return ".png"
 
 
-_SVG_FORBIDDEN_LOCAL_TAGS: frozenset[str] = frozenset(
-    {
-        "script",
-        "foreignobject",
-        "iframe",
-        "object",
-        "embed",
-        "applet",
-        "set",
-        "animate",
-        "animatemotion",
-        "animatetransform",
-        "handler",
-        "listener",
-        "style",
-        "use",
-        "meta",
-        "base",
-        "link",
-        "form",
-        "input",
-        "button",
-        "textarea",
-        "select",
-    }
-)
-
-_SVG_URL_LOCAL_ATTRS: frozenset[str] = frozenset(
-    {"href", "src", "action", "formaction", "data", "poster", "from", "to", "values"}
-)
-
-_SVG_SAFE_DATA_PREFIXES: tuple[str, ...] = (
-    "data:image/png;",
-    "data:image/jpeg;",
-    "data:image/jpg;",
-    "data:image/webp;",
-    "data:image/gif;",
-)
-
-_SVG_DANGEROUS_STYLE_RE = re.compile(
-    r"(?:expression\s*\(|javascript\s*:|vbscript\s*:|@import|-moz-binding|behavior\s*:|url\s*\()",
+_SVG_NS = "http://www.w3.org/2000/svg"
+_SVG_ALLOWED_TAGS: frozenset[str] = frozenset("""
+    svg g defs symbol use image path rect circle ellipse line polyline polygon text tspan
+    textpath switch marker mask clippath pattern lineargradient radialgradient stop filter
+    feblend fecolormatrix fecomponenttransfer fecomposite feconvolvematrix fediffuselighting
+    fedisplacementmap fedistantlight fedropshadow feflood fefunca fefuncb fefuncg fefuncr
+    fegaussianblur femerge femergenode femorphology feoffset fepointlight fespecularlighting
+    fespotlight fetile feturbulence title desc metadata
+""".split())
+_SVG_BLOCKED_ATTRS: frozenset[str] = frozenset({
+    "action", "formaction", "srcdoc", "ping", "manifest", "background", "poster", "data",
+    "codebase", "archive", "profile", "http-equiv", "contenteditable", "autofocus",
+    "attributionsrc", "sizes", "xml:base", "base", "longdesc", "lowsrc", "dynsrc",
+    "src", "srcset",
+})
+_SVG_CSS_ATTRS: frozenset[str] = frozenset({
+    "style", "fill", "stroke", "filter", "mask", "clip-path", "marker", "marker-start",
+    "marker-mid", "marker-end", "cursor", "color-profile",
+})
+_SVG_LOCAL_FRAGMENT = re.compile(r"#[A-Za-z0-9_.:-]+")
+_SVG_URL_CSS = re.compile(r"url\s*\(\s*(['\"]?)([^)'\"]*)\1\s*\)", re.IGNORECASE)
+_SVG_UNSAFE_CSS = re.compile(
+    r"@(?!media\b|supports\b)[\w-]+|(?:image|image-set|src|expression|paint)\s*\("
+    r"|behavior\s*:|-moz-binding|[\\\x00]",
     re.IGNORECASE,
 )
+_SVG_ALLOWED_ATTR_NS: frozenset[str | None] = frozenset(
+    {None, "http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace"}
+)
 
 
-def _is_safe_svg_url_value(raw_val: str) -> bool:
-    cleaned = re.sub(r"[\x00-\x20\x7f]+", "", raw_val).lower()
-    if not cleaned:
-        return True
-    if cleaned.startswith(("javascript:", "vbscript:", "file:", "http://", "https://", "//")):
-        return False
-    if cleaned.startswith("data:"):
-        return cleaned.startswith(_SVG_SAFE_DATA_PREFIXES)
-    return True
+_SVG_CSS_STRING_OR_COMMENT_RE = re.compile(
+    r"""(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?P<comment>/\*.*?\*/)""",
+    re.DOTALL,
+)
+
+
+def _is_safe_svg_css(text: str) -> bool:
+    css = _SVG_CSS_STRING_OR_COMMENT_RE.sub(lambda m: m.group("str") or "", text)
+    return (
+        not _SVG_UNSAFE_CSS.search(css)
+        and not re.search(r"url\s*\(", _SVG_URL_CSS.sub("", css), re.IGNORECASE)
+        and all(_SVG_LOCAL_FRAGMENT.fullmatch(match[2].strip()) for match in _SVG_URL_CSS.finditer(css))
+    )
 
 
 def _sanitize_svg_bytes(svg_bytes: bytes) -> bytes:
-    """Strictly sanitize downloaded SVG assets against XSS (case- & namespace-insensitive)."""
-    text = svg_bytes.decode("utf-8", errors="replace")
-    # Strip any XML stylesheet PIs or DOCTYPE/ENTITY declarations (including internal subsets)
-    text = re.sub(r"<\?xml-stylesheet\b.*?\?>", "", text, flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(
-        r"<!DOCTYPE\b[^\[>]*(?:\[[^\]]*\])?\s*>",
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
+    """Strictly sanitize downloaded SVG assets using hardened lxml XML parsing and allowlists."""
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        huge_tree=False,
+        remove_pis=True,
+        remove_comments=True,
     )
-    soup = BeautifulSoup(text, "xml")
+    try:
+        root = etree.fromstring(svg_bytes, parser=parser)
+    except (etree.XMLSyntaxError, ValueError) as exc:
+        raise ValueError("Invalid SVG XML payload") from exc
 
-    for node in list(soup.find_all(string=lambda s: isinstance(s, (Comment, ProcessingInstruction)))):
-        if isinstance(node, ProcessingInstruction) and str(node).strip().lower().startswith("xml"):
-            continue
-        node.extract()
+    if not isinstance(root.tag, str) or root.tag not in {"svg", f"{{{_SVG_NS}}}svg"}:
+        raise ValueError("Expected a standalone SVG root element")
 
-    for tag in list(soup.find_all(True)):
-        if not isinstance(tag, Tag) or getattr(tag, "decomposed", False):
-            continue
-        local_name = tag.name.split(":")[-1].lower()
-        if local_name in _SVG_FORBIDDEN_LOCAL_TAGS:
-            tag.decompose()
-            continue
+    dtd = root.getroottree().docinfo.internalDTD
+    if dtd is not None and dtd.entities():
+        raise ValueError("SVG internal DTD entities are not allowed")
 
-    for tag in list(soup.find_all(True)):
-        if not isinstance(tag, Tag) or getattr(tag, "decomposed", False) or tag.attrs is None:
+    for element in list(root.iter()):
+        if not isinstance(element.tag, str):
+            parent = element.getparent()
+            if parent is not None:
+                parent.remove(element)
             continue
-        for attr in list(tag.attrs.keys()):
-            attr_lower = attr.lower()
-            local_attr = attr_lower.split(":")[-1]
-            raw_val = tag.attrs.get(attr)
-            val_str = " ".join(raw_val) if isinstance(raw_val, list) else str(raw_val or "")
-
-            if local_attr.startswith("on") or local_attr in {"srcdoc", "formaction"}:
-                del tag.attrs[attr]
-                continue
+        qname = etree.QName(element)
+        local_name = qname.localname.lower()
+        if local_name not in _SVG_ALLOWED_TAGS or qname.namespace not in {None, _SVG_NS}:
+            parent = element.getparent()
+            if parent is not None:
+                parent.remove(element)
+            continue
+        for attr, value in list(element.attrib.items()):
+            attr_qname = etree.QName(attr)
+            local_attr = attr_qname.localname.lower()
             if (
-                local_attr in _SVG_URL_LOCAL_ATTRS or attr_lower == "xlink:href"
-            ) and not _is_safe_svg_url_value(val_str):
-                del tag.attrs[attr]
-                continue
-            if local_attr == "style" and _SVG_DANGEROUS_STYLE_RE.search(val_str):
-                del tag.attrs[attr]
-                continue
+                local_attr.startswith("on")
+                or local_attr in _SVG_BLOCKED_ATTRS
+                or attr_qname.namespace not in _SVG_ALLOWED_ATTR_NS
+                or (local_attr == "href" and not _SVG_LOCAL_FRAGMENT.fullmatch(value.strip()))
+                or (local_attr in _SVG_CSS_ATTRS and not _is_safe_svg_css(value))
+            ):
+                del element.attrib[attr]
 
-    return str(soup).encode("utf-8")
+    return etree.tostring(root, encoding="utf-8")
 
 
 async def _fetch_and_inline_css(
@@ -1387,9 +1384,13 @@ async def _acquire_paper_sources(
                     if canonical_tex_revision and html_pdf is not None:
                         # Check the text before Tier 1 can write any assets. Media integrity is
                         # checked again after the pending HTML assets have been resolved.
+                        try:
+                            pdf_scan = await asyncio.to_thread(_read_pdf_scan, html_pdf)
+                        except (OSError, RuntimeError, ValueError):
+                            logger.debug("Initial PDF scan unavailable for %s", paper_id)
                         pdf_issues = await asyncio.to_thread(
                             verify_cross_source_integrity, paper_id, blocks,
-                            origin_pdf_path=html_pdf, data_dir=data_dir,
+                            origin_pdf_path=html_pdf, data_dir=data_dir, pdf_scan_cache=pdf_scan,
                         )
                         if tex_matches_origin_pdf([same_version_issue, *quality_report.issues, *pdf_issues]):
                             visual_tex_archive = tex_archive
@@ -1401,6 +1402,7 @@ async def _acquire_paper_sources(
                         tex_archive_path=visual_tex_archive,
                         data_dir=data_dir,
                         pdf_scan_out=pdf_scan,
+                        pdf_scan_cache=pdf_scan,
                     )
                     if visual_report.upgraded_count > 0:
                         quality_report.assets_saved += visual_report.upgraded_count

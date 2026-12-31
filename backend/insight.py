@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 
-from .llm_protocol import RESEARCH_NOTES_STYLE_GUIDANCE
+from bs4 import BeautifulSoup
+
+from .llm_protocol import RESEARCH_NOTES_STYLE_GUIDANCE, iter_json_payloads
+from .llm_protocol import _read_json_container as _read_json_object  # noqa: F401
 from .schemas import (
     InsightAblationItem,
     InsightAnchor,
@@ -43,66 +45,35 @@ insights[].title 和 reality_check[].point 用短句点明发现，末尾不加�
   "action": {"takeaway": "", "must_read": [{"label": "", "why": "", "ref": null}]}
 }"""
 
-_JSON_OBJECT_START = re.compile(r'\{\s*(?=["}])')
-# \b, \f and \r rarely precede a word in prose. Use command names for \n and \t
-# so ordinary newlines and tabs such as "\nHowever" and "\tIndented" survive.
-_LATEX_COLLISIONS = re.compile(
-    r"\\(?:[bfr][A-Za-z]|(?:text[A-Za-z]*|tfrac|tbinom|tan|tanh|top|triangle[A-Za-z]*|tau|theta|"
-    r"times|tilde|to|tag|tiny|therefore|thick(?:approx|sim|space)|thinspace|tt|twohead(?:left|right)arrow|"
-    r"nabla|natural|ne|nearrow|neg(?:medspace|thickspace|thinspace)?|neq|newline|newcommand|nexists|"
-    r"nobreak(?:space)?|noindent|nolimits|nonumber|norm(?:alsize)?|not|notag|notin|notni|ni|nu|"
-    r"n(?:[lL](?:eft|eftright)|[rR]ight)arrow|n(?:leq|geq)(?:q|slant)?|n(?:less|gtr|cong|sim)|"
-    r"n(?:short)?(?:mid|parallel)|n(?:sub|sup)seteq(?:q)?|n(?:prec|succ)(?:eq)?|"
-    r"ntriangle[A-Za-z]*|n[vV][dD]ash|nwarrow)(?![A-Za-z]))"
-)
-_JSON_UNICODE = re.compile(r"\\u[0-9a-fA-F]{4}")
-
-
-def _read_json_object(raw: str, start: int) -> tuple[str, int] | None:
-    """Balance the outer object while repairing only escapes inside its strings."""
-    out: list[str] = []
-    depth, index = 0, start
-    in_string = False
-    while index < len(raw):
-        char = raw[index]
-        if in_string:
-            if char == "\\" and index + 1 < len(raw):
-                following = raw[index + 1]
-                if (
-                    _LATEX_COLLISIONS.match(raw, index)
-                    or (following not in '"\\/bfnrt' and not _JSON_UNICODE.match(raw, index))
-                ):
-                    out.append("\\")
-                out.append(raw[index:index + 2])
-                index += 2
-                continue
-            if char == '"':
-                in_string = False
-            elif ord(char) < 32:
-                char = json.dumps(char)[1:-1]
-        elif char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return "".join(out) + "}", index + 1
-        out.append(char)
-        index += 1
-    return None
+def passthrough_text(block: PaperBlock) -> str:
+    """Preserve table rows and use original LaTeX for display math in source evidence."""
+    plain = (block.en_plain or block.en_text).strip()
+    caption = block.dom_attrs.get("caption_text") or block.dom_attrs.get("data-caption-preview") or ""
+    if block.en_html:
+        soup = BeautifulSoup(block.en_html, "lxml")
+        has_latex = False
+        for math in soup.find_all("math"):
+            annotation = math.find("annotation", attrs={"encoding": "application/x-tex"})
+            if annotation and (latex := annotation.get_text(strip=True)):
+                delimiter = "$$" if math.get("display") == "block" else "$"
+                math.replace_with(f"{delimiter}{latex}{delimiter}")
+                has_latex = True
+        rows = [
+            " | ".join(cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"], recursive=False))
+            for row in soup.find_all("tr")
+        ]
+        if rendered_rows := "\n".join(row for row in rows if row.strip(" |")):
+            plain = rendered_rows
+        elif has_latex or not plain:
+            plain = soup.get_text(" ", strip=True)
+    return "\n".join(dict.fromkeys(text for text in (caption.strip(), plain) if text))
 
 
 def parse_insight_json(raw: str) -> PaperInsight | None:
-    offset = 0
-    while match := _JSON_OBJECT_START.search(raw, offset):
-        extracted = _read_json_object(raw, match.start())
-        if extracted is None:
-            break  # Do not mistake a child of a truncated object for the answer.
-        candidate, offset = extracted
+    for value in iter_json_payloads(raw):
         try:
-            return PaperInsight.model_validate(json.loads(candidate))
-        except (ValueError, RecursionError):
+            return PaperInsight.model_validate(value)
+        except ValueError:
             continue
     return None
 

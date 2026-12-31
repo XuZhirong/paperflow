@@ -1,5 +1,6 @@
 """Regression tests for PDF geometry and page-wise VLM transcription."""
 
+import io
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -8,6 +9,7 @@ import numpy as np
 import pymupdf
 import pytest
 from bs4 import BeautifulSoup
+from PIL import Image
 
 from backend.sources import pdf_vlm_parser as parser
 
@@ -52,9 +54,9 @@ def test_crop_snaps_to_display_space_ink_and_labels(tmp_path: Path, rotation: in
     item = {"type": kind, "bbox_1000": bbox, "plain_text": "Experiment values"}
     element, = parser._elements({"elements": [item]}, parser._PageImage(b"", bounds), 1)
     assert element.crop == pymupdf.Rect(150, 110, 252, 210)
-    png, _ = parser._render_crop(path, 1, element.crop, kind)
-    pix = pymupdf.Pixmap(png)
-    rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(-1, pix.n)
+    img_bytes, _ = parser._render_crop(path, 1, element.crop, kind)
+    with Image.open(io.BytesIO(img_bytes)) as img:
+        rgb = np.asarray(img.convert("RGB"), dtype=np.uint8).reshape(-1, 3)
     red, green, blue = rgb[:, :3].T
     assert ((red > 220) & (green < 40) & (blue < 40)).any()
     assert ((blue > 220) & (red < 40) & (green < 40)).any()
@@ -91,7 +93,7 @@ def test_equation_label_and_context_use_the_same_display_coordinates(tmp_path: P
 
 
 @pytest.mark.parametrize("scanned", [False, True])
-def test_rotated_full_page_image_does_not_send_ocr_as_a_text_anchor(tmp_path: Path, scanned: bool) -> None:
+def test_rotated_full_page_background_preserves_crisp_text_anchor(tmp_path: Path, scanned: bool) -> None:
     path = tmp_path / "rotated.pdf"
     with pymupdf.open() as doc:
         page = _display_page(doc, 90)
@@ -105,7 +107,7 @@ def test_rotated_full_page_image_does_not_send_ocr_as_a_text_anchor(tmp_path: Pa
 
     prepared = parser._prepare_page(path, 1, anchors=True)
     assert prepared.bounds == pymupdf.Rect(0, 0, 500, 320)
-    assert bool(prepared.text_anchor) is not scanned
+    assert _BODY[:63].strip() in prepared.text_anchor
 
 
 @pytest.mark.parametrize(
@@ -330,3 +332,75 @@ def test_currency_stays_text_and_numeric_math_is_preserved(text: str, currency: 
     dom = BeautifulSoup(parser._inline_html(text), "lxml")
     assert currency in dom.get_text()
     assert [math["data-latex"] for math in dom.select(".pf-math")] == latex
+
+
+def test_table_math_pipes_and_multiline_display_are_preserved() -> None:
+    rows = parser._table_rows(
+        r"| Norm | Conditional | Literal |" "\n"
+        r"|-|:---|--:|" "\n"
+        r"| $\|x\|_2$ | $P(y|x)$ | A \| B |"
+    )
+    assert rows == [["Norm", "Conditional", "Literal"], [r"$\|x\|_2$", "$P(y|x)$", "A | B"]]
+    markup = BeautifulSoup(parser._inline_html("A budget of $10M ($x=5$).\n$$a=1\n+b$$"), "lxml")
+    assert "$10M" in markup.get_text()
+    assert [node["data-latex"] for node in markup.select(".pf-math")] == ["x=5", "a=1\n+b"]
+    assert markup.select_one('[data-display="block"]')
+
+
+def test_bibliography_splits_author_year_entries_and_keeps_wrapped_years() -> None:
+    entry = parser._Element("bibliography", 1, (
+        "[1] Ada Reader. An earlier study.\n2024.\n"
+        "[2] Ben Reader. A later study.\n"
+        "Chen, A., & Bell, B. (2025). An unnumbered article.\n"
+        "Ng, D. 2026. An unnumbered follow-up."
+    ))
+    dom = BeautifulSoup(parser._bibliography_html([entry])[0], "lxml")
+    items = dom.select(".ltx_bibitem")
+    assert len(items) == 4
+    assert items[0].get_text().endswith("2024.")
+    assert [item.get_text().split()[0] for item in items] == ["[1]", "[2]", "Chen,", "Ng,"]
+
+
+def test_preamble_timeline_and_split_callout_prose() -> None:
+    timeline = [parser._Element("list_item", 1, f"{n}. Instrument released in {2020+n}") for n in range(1, 4)]
+    box = parser._Element("paragraph", 2, "We ran an experi-", box_id="a")
+    continuation = parser._Element("paragraph", 3, "ment within the same box.", box_id="b", continues_from_prev=True)
+    merged = parser._merge_pages([timeline, [box], [continuation]])
+    assert parser._strip_printed_contents(merged) == [*timeline, box]
+    assert box.text == "We ran an experiment within the same box."
+
+
+def test_rotated_table_clip_falls_back_to_native_text_and_keeps_line_bounds(tmp_path: Path) -> None:
+    path = tmp_path / "table.pdf"
+    with pymupdf.open() as doc:
+        page = _display_page(doc, 270)
+        box = pymupdf.Rect(55, 90, 390, 160)
+        page.draw_rect(box * page.derotation_matrix, color=(0, 0, 0))
+        _display_text(page, (65, 109), "Configuration Accuracy Throughput", fontsize=10)
+        _display_text(page, (65, 130), "Baseline 89.5 150", fontsize=10)
+        _display_text(page, (65, 185), "A following body paragraph.", fontsize=10)
+        blocks, _ = parser._display_text_blocks(page)
+        assert all(block.rect.contains(rect) for block in blocks for rect in block.line_rects)
+        assert any(rect.y0 < 109 < rect.y1 for block in blocks for rect in block.line_rects)
+        doc.save(path)
+
+    image = parser._PageImage(b"", pymupdf.Rect(0, 0, 500, 320))
+    elements = parser._elements({"elements": [{"type": "Table", "bbox_1000": [110, 281, 780, 500]}]}, image, 1)
+    parser._stage_page_crops(path, elements, tmp_path)
+    assert "Baseline 89.5 150" in elements[0].text
+    assert "following" not in elements[0].text and elements[0].raster[0].is_file()
+
+
+def test_split_page_keeps_column_reading_order_and_overlap() -> None:
+    def elem(text: str, column: str = "") -> parser._Element:
+        return parser._Element("paragraph", 1, text, column=column)
+
+    shared = "Shared paragraph in the overlap."
+    top = [elem("Full width header."), elem("Top left.", "left"), elem(shared, "left"), elem("Top right.", "right")]
+    bottom = [
+        elem(shared, "left"), elem("Bottom left.", "left"), elem("Bottom right.", "right"), elem("Full width footer."),
+    ]
+    result = parser._merge_page_halves(top, bottom, pymupdf.Rect(0, 200, 500, 300))
+    assert [item.text for item in result] == [
+        "Full width header.", "Top left.", shared, "Bottom left.", "Top right.", "Bottom right.", "Full width footer.",
+    ]

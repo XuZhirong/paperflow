@@ -233,6 +233,23 @@ def _is_tun_fake_ip(ip_str: str) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IP_NET
 
 
+def _host_allows_tun_fake_ip(hostname: str, *, strict_public: bool = False) -> bool:
+    """Allow RFC 2544 TUN Fake-IPs only for public FQDNs (never IP literals or local suffixes)."""
+    if strict_public:
+        return False
+    host = hostname.strip().rstrip(".").lower()
+    if not host or host in {"localhost", "ip6-localhost", "ip6-loopback"} or host.endswith(_LOCAL_HOST_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    tld = host.rsplit(".", 1)[-1] if "." in host else ""
+    return len(tld) >= 2 and tld.isalpha()
+
+
 def is_ip_public(ip_str: str) -> bool:
     """Return True strictly for globally routable public IPs; block private/loopback/mapped IPs."""
     try:
@@ -283,10 +300,12 @@ async def validate_url_target(
     resolver: ResolverFn | None = None,
     allow_private: bool = False,
     strict_public: bool = False,
+    https_only: bool = False,
 ) -> list[str]:
     """Validate URL scheme, hostname, and every DNS-resolved IP against SSRF blocklists."""
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
+    allowed_schemes = {"https"} if https_only else {"http", "https"}
+    if parsed.scheme not in allowed_schemes:
         raise SSRFBlockedError(f"Disallowed URL scheme: {parsed.scheme!r}")
     if parsed.username is not None or parsed.password is not None:
         raise SSRFBlockedError("Embedded URL credentials are not allowed")
@@ -308,18 +327,15 @@ async def validate_url_target(
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
-        is_ip_literal = False
         resolve_fn = resolver or _default_resolve_host
         resolved_ips = await resolve_fn(hostname, port)
     else:
-        is_ip_literal = True
         resolved_ips = [hostname]
 
     if not resolved_ips:
         raise SSRFBlockedError(f"No IP addresses resolved for {hostname!r}")
 
-    tld = hostname.rsplit(".", 1)[-1] if "." in hostname else ""
-    allow_tun_fake_ip = not strict_public and not is_ip_literal and len(tld) >= 2 and tld.isalpha()
+    allow_tun_fake_ip = _host_allows_tun_fake_ip(hostname, strict_public=strict_public)
 
     for ip_str in resolved_ips:
         if is_ip_public(ip_str):
@@ -339,12 +355,31 @@ def _is_lan_ip(ip: str) -> bool:
     return address.is_loopback or any(address in network for network in _LAN_NETWORKS)
 
 
+def _is_peer_ip_allowed(
+    address: str,
+    *,
+    lan_peers: tuple[str, ...] = (),
+    allow_tun_fake_ip: bool = False,
+) -> bool:
+    if not address:
+        return False
+    return (
+        is_ip_public(address)
+        or address in lan_peers
+        or (allow_tun_fake_ip and _is_tun_fake_ip(address))
+    )
+
+
 def _check_direct_connection(
-    url: httpx.URL, *, lan_peers: tuple[str, ...] = (),
+    url: httpx.URL,
+    *,
+    lan_peers: tuple[str, ...] = (),
+    allow_tun_fake_ip: bool | None = None,
 ) -> Callable[..., Awaitable[None]]:
     """Verify a direct TCP peer before TLS/HTTP without changing the hostname or SNI."""
     host = url.raw_host.decode("ascii").rstrip(".").lower()
     port = url.port or (443 if url.scheme == "https" else 80)
+    tun_allowed = _host_allows_tun_fake_ip(host) if allow_tun_fake_ip is None else allow_tun_fake_ip
     direct = False
 
     async def trace(name: str, info: dict[str, Any]) -> None:
@@ -356,7 +391,7 @@ def _check_direct_connection(
             peer = stream.get_extra_info("server_addr")
             # CDN DNS answers can rotate between validation and the actual connection.
             address = peer[0].split("%", 1)[0] if peer else ""
-            if not is_ip_public(address) and address not in lan_peers:
+            if not _is_peer_ip_allowed(address, lan_peers=lan_peers, allow_tun_fake_ip=tun_allowed):
                 await stream.aclose()
                 raise SSRFBlockedError(f"Could not verify a public connection peer for {host!r}")
 
@@ -378,6 +413,7 @@ async def safe_fetch(
     upload: AsyncIterable[bytes] | None = None,
     allow_private: bool = False,
     strict_public: bool = False,
+    https_only: bool = False,
 ) -> SafeFetchResult:
     """Fetch a remote HTTP(S) resource with hop-by-hop DNS SSRF validation and byte/timeout caps."""
     if method != "GET":
@@ -399,9 +435,17 @@ async def safe_fetch(
         forward_credentials = True
         for hop in range(max_redirects + 1):
             peers = await validate_url_target(
-                current_url, resolver=resolver, allow_private=allow_private, strict_public=strict_public,
+                current_url,
+                resolver=resolver,
+                allow_private=allow_private,
+                strict_public=strict_public,
+                https_only=https_only,
             )
             target = httpx.URL(current_url)
+            allow_tun_fake_ip = _host_allows_tun_fake_ip(
+                target.raw_host.decode("ascii"),
+                strict_public=strict_public,
+            )
             request = active_client.build_request(
                 method,
                 target,
@@ -410,7 +454,13 @@ async def safe_fetch(
                 content=upload,
                 headers=req_headers,
                 timeout=timeout,
-                extensions={"trace": _check_direct_connection(target, lan_peers=tuple(peers) if allow_private else ())},
+                extensions={
+                    "trace": _check_direct_connection(
+                        target,
+                        lan_peers=tuple(peers) if allow_private else (),
+                        allow_tun_fake_ip=allow_tun_fake_ip,
+                    )
+                },
             )
             if forward_credentials:
                 response = await active_client.send(request, stream=True, follow_redirects=False)
@@ -933,14 +983,55 @@ class PlaceholderRestoreError(ValueError):
     """Raised when translated text has missing, duplicated, or unknown `<ph>` placeholders."""
 
 
+_EMPTY_PH_PAIR_RE = re.compile(r"""(<ph\s+id=(?:"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+'))\s*>\s*</ph\s*>""")
+
+
+def normalize_translation_placeholders(text: str) -> str:
+    return _EMPTY_PH_PAIR_RE.sub(r"\1/>", text)
+
+
 _ESCAPED_PH_RE = re.compile(
     r"&lt;ph\s+id=(?:&quot;|&#x27;)([A-Za-z0-9_-]+)(?:&quot;|&#x27;)\s*/?&gt;"
 )
 _WRAPPED_PH_RE = re.compile(
     rf"(?<![\\`])(?P<fence>`+)[ \t]*(?P<placeholder>{_ESCAPED_PH_RE.pattern})[ \t]*(?P=fence)(?!`)"
 )
-_INLINE_CODE_RE = re.compile(r"(?<![\\`])`([^`]+)`(?!`)")
 _HTML_ID_ATTR_RE = re.compile(r"\s(?:xml:)?id\s*=", re.IGNORECASE)
+_INLINE_LITERAL_RE = re.compile(
+    r"""(?P<code>(?<![\\`])`[^`\r\n]+`(?!`))"""
+    r"""|(?:\\\(.+?\\\)|\\\[.+?\\\]|\$\$.+?\$\$|(?<![\\$])\$(?![$\s])[^$\r\n]+?(?<!\s)\$(?!\d))"""
+    r"""|(?:(?:https?://|www\.)[^\s<>"']+)"""
+    r"""|(?:<!--.*?-->|</?(?!ph\s+id=)[A-Za-z](?:[^<>"']|"[^"]*"|'[^']*')*>)""",
+    re.DOTALL | re.IGNORECASE,
+)
+_BOLD_ITALIC_RE = re.compile(r"(?<![\\*])\*\*\*(?![\s*])([^*\r\n]+?)(?<!\s)\*\*\*(?!\*)")
+_BOLD_RE = re.compile(r"(?<![\\*])\*\*(?![\s*])(.+?)(?<![\s*])\*\*(?!\*)")
+_ITALIC_RE = re.compile(r"(?<![\\*A-Za-z0-9])\*(?![\s*])([^*\r\n]+?)(?<!\s)\*(?![*A-Za-z0-9])")
+
+
+def _render_inline_translation(text: str) -> str:
+    literals: list[str] = []
+
+    def _stash_literal(match: re.Match[str]) -> str:
+        literal = html.escape(match[0], quote=True)
+        if match.lastgroup == "code" and literal[1:-1].strip() and not _ESCAPED_PH_RE.search(literal):
+            literal = f"<code>{literal[1:-1]}</code>"
+        token = f"\x00LIT{len(literals)}\x00"
+        literals.append(literal)
+        return token
+
+    stashed = _INLINE_LITERAL_RE.sub(_stash_literal, text)
+    escaped = html.escape(stashed, quote=True)
+    escaped = _BOLD_ITALIC_RE.sub(r"<strong><em>\1</em></strong>", escaped)
+    rendered = _ITALIC_RE.sub(r"<em>\1</em>", _BOLD_RE.sub(r"<strong>\1</strong>", escaped))
+    for idx, literal in enumerate(literals):
+        rendered = rendered.replace(f"\x00LIT{idx}\x00", literal)
+    return rendered
+
+
+def translation_emphasis_counts(text: str) -> tuple[int, int]:
+    rendered = _render_inline_translation(text)
+    return rendered.count("<strong>"), rendered.count("<em>")
 
 
 def _translated_placeholder_html(raw_html: str) -> str:
@@ -995,14 +1086,8 @@ def render_translated_html(
 ) -> str:
     """Escape translation text, render inline code, and restore source HTML placeholders."""
     lookup: dict[str, str] = {item.id: item.raw_html for item in placeholders}
-    escaped = html.escape(zh_text, quote=True)
+    escaped = _render_inline_translation(normalize_translation_placeholders(zh_text))
     seen: list[str] = []
-
-    def _inline_code(match: re.Match[str]) -> str:
-        content = match[1]
-        if not content.strip() or "\n" in content or "\r" in content or _ESCAPED_PH_RE.search(content):
-            return match[0]
-        return f"<code>{content}</code>"
 
     def _replace(match: re.Match[str]) -> str:
         ph_id = match.group(1)
@@ -1015,7 +1100,7 @@ def render_translated_html(
 
     # Source HTML comes from placeholders, so its text and attributes bypass code rendering.
     escaped = _WRAPPED_PH_RE.sub(r"\g<placeholder>", escaped)
-    rendered = _ESCAPED_PH_RE.sub(_replace, _INLINE_CODE_RE.sub(_inline_code, escaped))
+    rendered = _ESCAPED_PH_RE.sub(_replace, escaped)
 
     if strict:
         expected_ids = [item.id for item in placeholders]

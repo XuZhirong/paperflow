@@ -18,7 +18,6 @@ from fastapi import FastAPI
 
 from backend import sources
 from backend.config import (
-    QA_COMPRESSION_MIN_ZH_RATIO,
     get_paper_assets_dir,
     get_paper_dir,
 )
@@ -46,9 +45,14 @@ from backend.schemas import (
     TocItem,
 )
 from backend.security import render_translated_html
+from backend.sources.dom_extractor import extract_blocks_and_quality
 from backend.sources.front_matter import FrontMatterReview
 from backend.sources.integrity import TEX_PDF_SAME_VERSION
-from backend.sources.pdf_visuals import BROKEN_TABLE_AUDITED, VISUAL_AUDITED, VisualAlignmentReport
+from backend.sources.pdf_visuals import (
+    BROKEN_TABLE_AUDITED,
+    VISUAL_AUDITED,
+    VisualAlignmentReport,
+)
 from backend.translator import pipeline as pipeline_mod
 from backend.translator.llm_client import LLMAuthError, LLMConfigError
 from backend.translator.pipeline import TranslationPipeline
@@ -225,7 +229,11 @@ async def test_refresh_structure_repairs_legacy_blocks_and_preserves_notes(
             assert inspect.await_count == int(visual_source == "vlm_crop")
             assert saved[6].dom_attrs["visual_source"] == visual_source
             asset = get_paper_assets_dir(paper.id, data_dir=tmp_path) / saved[6].dom_attrs["visual_asset"]
-            assert asset.read_bytes().startswith(b"\x89PNG")
+            raw = asset.read_bytes()
+            if visual_source == "pdf_crop":
+                assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+            else:
+                assert raw.startswith(b"\x89PNG")
             assert await db.update_block_draft(
                 paper.id, table.block_id, draft_zh="旧的翻译任务", draft_zh_html="<p>旧的翻译任务</p>",
             ) is None
@@ -282,10 +290,10 @@ async def test_default_structure_refresh_audits_only_new_broken_tables(
         saved = await db.list_blocks(paper.id)
         assert len(saved) == 2 and saved[1] == original[1]
         assert saved[0].en_html == original[0].en_html
-        assert saved[0].dom_attrs.get(BROKEN_TABLE_AUDITED) == ("true" if provider == "available" else None)
-        assert saved[0].dom_attrs.get(VISUAL_AUDITED) == ("true" if provider == "available" else None)
-    assert [call.args[-1] for call in align.call_args_list] == [{"grid"}] * (1 if provider == "available" else 2)
-    assert complete.await_count == {"available": 1, "auth_error": 2, "config_error": 2, "unavailable": 0}[provider]
+        assert saved[0].dom_attrs.get(BROKEN_TABLE_AUDITED) is None
+        assert saved[0].dom_attrs.get(VISUAL_AUDITED) is None
+    assert [call.args[-1] for call in align.call_args_list] == [{"grid"}] * 2
+    assert complete.await_count == {"available": 2, "auth_error": 2, "config_error": 2, "unavailable": 0}[provider]
     for call in complete.await_args_list:
         evidence = json.loads(call.kwargs["user_prompt"])
         assert evidence["page"] == 2 and evidence["missing_shells"] == evidence["broken_table_shells"] == ["grid"]
@@ -745,55 +753,31 @@ def test_translated_placeholders_strip_html_ids_and_keep_local_svg_references() 
     assert not ids.intersection(tag["id"] for tag in second.find_all(id=True))
 
 
-_LONG_SOURCE = (
-    "The model scores every available candidate before selecting the strongest match. "
-    "We compare these matches with a manually labeled validation set. "
-    "The team repeats the experiment under several different sampling conditions. "
-    "Independent reviewers then verify each result against the original report."
-)
-_SHORT_SOURCE = "We train. We validate. We deploy. We monitor."
-_COLLAPSED = "模型会为所有候选项评分并选择匹配度最高的一项，再结合人工标注的验证集和独立审查核对最后的结果。"
-
-
-@pytest.mark.parametrize(("source", "translation", "threshold"), [
-    (_LONG_SOURCE, _COLLAPSED, 1.15),
-    (_SHORT_SOURCE, "训练并做验证。", 1.0),
+@pytest.mark.parametrize("translation", [
+    "我们训练、验证、部署并监控。",
+    "我们训练。我们验证。我们部署。我们监控。",
 ])
-def test_sentence_collapse_is_severe_in_short_and_long_blocks(
-    source: str, translation: str, threshold: float,
-) -> None:
-    block = _block("paper", "b1", 0, source)
-    qa = validate_block_translation(block, translation)
-    assert QA_COMPRESSION_MIN_ZH_RATIO < qa.zh_ratio < threshold
-    assert qa.sentence_collapse and qa.severe_compression and not qa.passed
-    assert qa.flags == ["possible_compression"]
+def test_translation_accepts_consolidated_chinese_clauses(translation: str) -> None:
+    block = _block("paper", "b1", 0, "We train. We validate. We deploy. We monitor.")
+    assert validate_block_translation(block, translation).passed
 
 
-@pytest.mark.parametrize(("source", "translation", "threshold"), [
-    (_SHORT_SOURCE, "训练，验证，部署，监控。", 1.0),
-    (_SHORT_SOURCE, "训练、验证；部署、监控。", 1.0),
-    (
-        _LONG_SOURCE,
-        "模型先为所有可用候选项评分，再选出最佳匹配，然后用人工标注的验证集进行比对，在多种采样条件下重复实验，最后由独立审查人员对照原始报告逐项核验。",
-        1.15,
-    ),
-])
-def test_joined_chinese_clauses_can_pass_at_full_length(source: str, translation: str, threshold: float) -> None:
-    qa = validate_block_translation(_block("paper", "b1", 0, source), translation)
-    assert qa.zh_ratio >= threshold
-    assert qa.passed and not qa.sentence_collapse and not qa.severe_compression
-
-
-async def test_retry_exhaustion_does_not_persist_collapsed_translation(db: Database) -> None:
+async def test_retry_exhaustion_does_not_persist_translation_missing_emphasis(db: Database) -> None:
     paper = await _paper(db)
-    block = _block(paper.id, "paragraph", 0, _LONG_SOURCE)
+    parsed, _, _ = extract_blocks_and_quality(
+        paper.id, "<p>Researchers verify <strong>each result</strong> against the report.</p>",
+        source_kind="arxiv_html",
+    )
+    block = parsed[0]
+    assert "**each result**" in block.en_text
     await db.replace_paper_blocks(paper.id, [block])
-    complete = AsyncMock(return_value=(f'<block id="{block.block_id}">{_COLLAPSED}</block>', "test"))
+    complete = AsyncMock(return_value=(f'<block id="{block.block_id}">研究人员对照报告核验每项结果。</block>', "test"))
     pipeline = TranslationPipeline(db, SimpleNamespace(complete=complete), recovery_delays=())
     stats = await pipeline.run_translate_html(paper.id)
     stored = await db.get_block(paper.id, block.block_id)
     assert stats["failed"] == 1 and stats["retried"] >= 1 and complete.await_count >= 2
-    assert stored.status == "failed" and stored.draft_zh is None and stored.draft_zh_html is None
+    assert stored.status == "failed" and "missing_emphasis" in stored.qa_flags
+    assert stored.draft_zh is None and stored.draft_zh_html is None
 
 
 @pytest.mark.parametrize("command", [r"\textbf{重点}", r"\cite[see]{source}", r"\ref{eq:result}"])

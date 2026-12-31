@@ -13,6 +13,7 @@ import numpy as np
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from backend.config import get_paper_assets_dir, get_paper_dir
 from backend.db import Database, render_plain_with_placeholders
@@ -758,8 +759,10 @@ def test_pdf_visual_alignment_multi_figure_watermark_footnote_and_guards(
         assert "height=" not in blk.en_html
         width_px = int(blk.dom_attrs["visual_width_px"])
         assert 240 <= width_px <= 920
-        png_file = assets_dir / blk.dom_attrs["visual_asset"]
-        assert png_file.is_file() and png_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        img_file = assets_dir / blk.dom_attrs["visual_asset"]
+        raw = img_file.read_bytes()
+        assert img_file.is_file() and img_file.suffix == ".webp"
+        assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
 
     # Verify Table 1 crop actually captured the footnote (y1 >= 190pt) and stopped before heading (y=250)
     tbl_detail = next(d for d in report.details if d["block_id"] == "b_0005")
@@ -926,7 +929,8 @@ def test_refresh_visuals_endpoint_preserves_translations_annotations_and_reading
             asset_name = vb["dom_attrs"]["visual_asset"]
             asset_resp = client.get(f"/api/papers/{paper_id}/assets/{asset_name}")
             assert asset_resp.status_code == 200
-            assert asset_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+            assert asset_resp.headers["content-type"].startswith("image/webp")
+            assert asset_resp.content[:4] == b"RIFF" and asset_resp.content[8:12] == b"WEBP"
 
 
 # ---------------------------------------------------------------------------
@@ -2185,8 +2189,58 @@ def test_pdf_visuals_chinese_captions_unnumbered_captions_and_thin_wide_vector(
     assert aligned[5].dom_attrs["visual_label"] == "Figure 9"
     assert aligned[5].dom_attrs["pdf_page"] == "3"
 
-    # Confirm thin/wide vector figure actually produced a valid thin PNG instead of being rejected
+    # Confirm thin/wide vector figure actually produced a valid thin WebP instead of being rejected
     thin_asset = get_paper_assets_dir(paper_id, data_dir=tmp_path) / aligned[5].dom_attrs["visual_asset"]
-    assert thin_asset.is_file()
-    pix = pymupdf.Pixmap(str(thin_asset))
-    assert pix.width >= 900 and pix.height < 120  # legitimately thin/wide!
+    assert thin_asset.is_file() and thin_asset.suffix == ".webp"
+    with Image.open(thin_asset) as img:
+        assert img.width >= 900 and img.height < 120  # legitimately thin/wide!
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_rotated_visual_alignment_reuses_scan_and_detects_pages_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotation: int,
+) -> None:
+    from threading import Barrier
+
+    from backend.sources import pdf_visuals
+    from backend.sources.integrity import _read_pdf_scan
+
+    path = tmp_path / "rotated.pdf"
+    caption = "The distribution of measurement error across independent devices."
+    with pymupdf.open() as doc:
+        for n in (1, 2):
+            size = (400, 600) if rotation in {90, 270} else (600, 400)
+            page = doc.new_page(width=size[0], height=size[1])
+            page.set_rotation(rotation)
+            page.draw_rect(pymupdf.Rect(95, 70, 465, 217) * page.derotation_matrix, fill=(0.22, 0.40, 0.78))
+            page.insert_text(pymupdf.Point(95, 238) * page.derotation_matrix,
+                             f"Figure {n}: {caption}", fontsize=10, rotate=rotation)
+        doc.save(path)
+    blocks, _, _ = extract_blocks_and_quality(
+        "pap_rotated", "".join(f"<figure><figcaption>Figure {n}: {caption}</figcaption></figure>" for n in (1, 2)),
+        source_kind="arxiv_html",
+    )
+    scan = _read_pdf_scan(path)
+    rendezvous = Barrier(2)
+
+    def detect(page, _model):
+        assert page.rect == pymupdf.Rect(0, 0, 600, 400)
+        rendezvous.wait(timeout=3)
+        return [pdf_visuals._YoloBox("figure", 0.95, pymupdf.Rect(95, 70, 465, 217))]
+
+    def repeated_scan(_page):
+        pytest.fail("Visual alignment scanned a page it had already read")
+
+    monkeypatch.setattr(pdf_visuals, "_resolve_doclayout_model_path", lambda: tmp_path / "mock.onnx")
+    monkeypatch.setattr(pdf_visuals, "_run_yolo_on_page", detect)
+    monkeypatch.setattr(pdf_visuals, "_extract_page_text_blocks", repeated_scan)
+    out, report = align_blocks_with_pdf_visuals(
+        "pap_rotated", blocks, pdf_path=path, data_dir=tmp_path, pdf_scan_cache=scan,
+    )
+    assert report.pdf_crop_count == 2
+    for visual in (block for block in out if block.dom_attrs.get("visual_source") == "pdf_crop"):
+        raster = get_paper_assets_dir("pap_rotated", tmp_path) / visual.dom_attrs["visual_asset"]
+        with Image.open(raster) as image:
+            width, height = image.size
+            r, g, b = image.convert("RGB").getpixel((width // 2, height // 2))
+            assert width > height and b > g > r

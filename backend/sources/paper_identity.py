@@ -65,11 +65,41 @@ _ICON_TOTAL_TIMEOUT = 12.0
 _MIN_SERVICE_ICON_SIZE = 32
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".ico", ".svg", ".svgz", ".gif", ".avif", ".bmp"}
 _SVG_CLASS_SHAPES = {"path", "polygon", "circle", "rect", "ellipse", "polyline", "g"}
-_SVG_PAINT_ATTRS = {"fill", "stroke", "style"}
+_SVG_EMPTY_PAINTS = frozenset({"", "none", "transparent"})
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SHARED_ICON_DOMAINS = {
-    "appspot.com", "blogspot.com", "github.io", "gitlab.io", "netlify.app",
-    "pages.dev", "vercel.app", "web.app", "wordpress.com",
+    "appspot.com",
+    "azurewebsites.net",
+    "blogspot.com",
+    "firebaseapp.com",
+    "fly.dev",
+    "github.io",
+    "gitlab.io",
+    "glitch.me",
+    "herokuapp.com",
+    "hf.space",
+    "medium.com",
+    "myshopify.com",
+    "netlify.app",
+    "notion.site",
+    "now.sh",
+    "onrender.com",
+    "pages.dev",
+    "pythonanywhere.com",
+    "railway.app",
+    "readthedocs.io",
+    "readthedocs.org",
+    "render.com",
+    "sites.google.com",
+    "streamlit.app",
+    "substack.com",
+    "tumblr.com",
+    "vercel.app",
+    "web.app",
+    "webflow.io",
+    "wixsite.com",
+    "wordpress.com",
+    "workers.dev",
 }
 _COUNTRY_DOMAIN_CATEGORIES = {"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"}
 _ORG_EVIDENCE_TOKEN = re.compile(r"[^\W\d_]+|\d+")
@@ -301,10 +331,29 @@ def _png_end(data: bytes) -> int | None:
     return None
 
 
+def _is_nonempty_svg_paint(value: str) -> bool:
+    cleaned = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"\s*!important\s*$", "", cleaned, flags=re.IGNORECASE).strip().lower()
+    return cleaned not in _SVG_EMPTY_PAINTS
+
+
+def _element_has_svg_paint(element: etree._Element) -> bool:
+    for attr in ("fill", "stroke"):
+        if (val := element.attrib.get(attr)) is not None and _is_nonempty_svg_paint(val):
+            return True
+    if style := element.attrib.get("style"):
+        cleaned_style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+        for decl in cleaned_style.split(";"):
+            prop, sep, val = decl.partition(":")
+            if sep and prop.strip().lower() in {"fill", "stroke"} and _is_nonempty_svg_paint(val):
+                return True
+    return False
+
+
 def _has_standalone_svg_paint(root: etree._Element) -> bool:
     class_shapes = 0
     for element in root.iter(etree.Element):
-        if _SVG_PAINT_ATTRS.intersection(element.attrib):
+        if _element_has_svg_paint(element):
             return True
         if "class" in element.attrib and etree.QName(element).localname in _SVG_CLASS_SHAPES:
             class_shapes += 1
@@ -344,7 +393,7 @@ def _icon_image(data: bytes) -> tuple[str, bytes] | None:
             return "ico", data
         return None
     try:
-        parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
         root = etree.fromstring(data, parser=parser)
         dtd = root.getroottree().docinfo.internalDTD
         if root.tag in {"svg", "{http://www.w3.org/2000/svg}svg"} and (dtd is None or not dtd.entities()):
@@ -463,7 +512,9 @@ async def fetch_org_icon(
     if not domain.startswith("www."):
         hosts.append(f"www.{domain}")
     parent = _parent_icon_domain(domain)
-    parent_hosts = [parent, f"www.{parent}"] if parent else []
+    parent_hosts = [parent] if parent else []
+    if parent and not parent.startswith("www."):
+        parent_hosts.append(f"www.{parent}")
     attempted: set[str] = set()
     publishers = _linked_publishers(links)
 

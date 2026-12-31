@@ -1049,10 +1049,20 @@ async def serve_paper_asset(paper_id: str, asset_path: str, request: Request) ->
             "Cache-Control": "public, max-age=86400",
             "X-Content-Type-Options": "nosniff",
         }
-        media_type: str | None = None
         suffix_lower = candidate.suffix.lower()
+        media_type: str | None = {
+            ".webp": "image/webp",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".avif": "image/avif",
+            ".ico": "image/x-icon",
+            ".svg": "image/svg+xml",
+            ".svgz": "image/svg+xml",
+            ".css": "text/css; charset=utf-8",
+        }.get(suffix_lower)
         if suffix_lower in {".svg", ".svgz"}:
-            media_type = "image/svg+xml"
             headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
         elif suffix_lower in {".html", ".htm", ".xhtml", ".xml"}:
             headers["Content-Security-Policy"] = "default-src 'none'; sandbox"

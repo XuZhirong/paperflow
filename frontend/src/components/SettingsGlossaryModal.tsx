@@ -24,7 +24,9 @@ import type {
   GlossaryCategory,
   GlossaryTerm,
   ModelInfo,
+  ModelTestRequest,
   Settings,
+  SettingsUpdate,
 } from "../types/api";
 import { ModelCombobox } from "./ModelCombobox";
 import { NumberStepper } from "./NumberStepper";
@@ -43,10 +45,40 @@ function simpleKeyHash(secret: string): string {
   return (h >>> 0).toString(16);
 }
 
-function buildModelCacheKey(baseUrl: string, apiKey: string): string {
-  const normalizedUrl = baseUrl.trim().replace(/\/+$/, "");
-  const trimmedKey = apiKey.trim();
-  return `${normalizedUrl}::${trimmedKey ? `auth:${simpleKeyHash(trimmedKey)}` : "noauth"}`;
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "");
+}
+
+type ModelCacheCredential =
+  | { mode: "saved"; preview?: string | null }
+  | { mode: "custom"; input: string }
+  | { mode: "none" };
+
+function buildModelCacheKey(baseUrl: string, cred: ModelCacheCredential): string {
+  const normalizedUrl = normalizeBaseUrl(baseUrl);
+  if (cred.mode === "saved") {
+    return `${normalizedUrl}::saved:${cred.preview ?? ""}`;
+  }
+  if (cred.mode === "custom") {
+    return `${normalizedUrl}::custom:${simpleKeyHash(cred.input.trim())}`;
+  }
+  return `${normalizedUrl}::noauth`;
+}
+
+function resolveModelCacheCredential(
+  draftBaseUrl: string,
+  savedSettings: Settings,
+  apiKeyInput: string,
+  clearApiKey: boolean,
+): ModelCacheCredential {
+  const trimmedInput = apiKeyInput.trim();
+  if (trimmedInput) return { mode: "custom", input: trimmedInput };
+  if (clearApiKey) return { mode: "none" };
+  const savedUrl = normalizeBaseUrl(savedSettings.base_url);
+  if (savedSettings.api_key_configured && savedUrl && normalizeBaseUrl(draftBaseUrl) === savedUrl) {
+    return { mode: "saved", preview: savedSettings.api_key_preview };
+  }
+  return { mode: "none" };
 }
 
 const STAGE_MODEL_ROWS: ReadonlyArray<{
@@ -91,14 +123,17 @@ function LocalSettingsGlossaryModal({
 }: SettingsGlossaryModalProps) {
   const [tab, setTab] = useState<"settings" | "glossary">(initialTab);
   const [draft, setDraft] = useState<Settings>(settings);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(initialSection === "community");
   const communitySummaryRef = useRef<HTMLElement | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [models, setModels] = useState<ModelInfo[]>(
-    () => MODEL_LIST_CACHE.get(buildModelCacheKey(settings.base_url, settings.api_key)) ?? [],
-  );
+  const [models, setModels] = useState<ModelInfo[]>(() => {
+    const cred = resolveModelCacheCredential(settings.base_url, settings, "", false);
+    return MODEL_LIST_CACHE.get(buildModelCacheKey(settings.base_url, cred)) ?? [];
+  });
   const [testingConn, setTestingConn] = useState(false);
   const advancedSectionRef = useRef<HTMLDivElement | null>(null);
   const advancedCollapseInnerRef = useRef<HTMLDivElement | null>(null);
@@ -126,9 +161,13 @@ function LocalSettingsGlossaryModal({
       setTestingConn(false);
       setTab(initialTab);
       setDraft(settings);
+      setApiKeyInput("");
+      setClearApiKey(false);
+      setShowKey(false);
       setAdvancedOpen(false);
       setCommunityOpen(initialSection === "community");
-      const cached = MODEL_LIST_CACHE.get(buildModelCacheKey(settings.base_url, settings.api_key));
+      const cred = resolveModelCacheCredential(settings.base_url, settings, "", false);
+      const cached = MODEL_LIST_CACHE.get(buildModelCacheKey(settings.base_url, cred));
       setModels(cached ?? []);
     }
     prevOpenRef.current = open;
@@ -144,9 +183,10 @@ function LocalSettingsGlossaryModal({
 
   useEffect(() => {
     if (!open || !present) return;
-    const cached = MODEL_LIST_CACHE.get(buildModelCacheKey(draft.base_url, draft.api_key));
+    const cred = resolveModelCacheCredential(draft.base_url, settings, apiKeyInput, clearApiKey);
+    const cached = MODEL_LIST_CACHE.get(buildModelCacheKey(draft.base_url, cred));
     setModels(cached ?? []);
-  }, [open, draft.base_url, draft.api_key]);
+  }, [open, present, draft.base_url, settings, apiKeyInput, clearApiKey]);
 
   // Prevent keyboard Tab focus from entering collapsed Advanced inputs while preserving smooth animation
   useEffect(() => {
@@ -228,27 +268,51 @@ function LocalSettingsGlossaryModal({
 
   if (!open) return null;
 
+  const savedBaseUrl = normalizeBaseUrl(settings.base_url);
+  const draftBaseUrl = normalizeBaseUrl(draft.base_url);
+  const sameBaseUrlAsSaved = Boolean(savedBaseUrl) && draftBaseUrl === savedBaseUrl;
+  const switchedBaseUrlWithoutKey =
+    settings.api_key_configured && !clearApiKey && !apiKeyInput.trim() && Boolean(draftBaseUrl) && !sameBaseUrlAsSaved;
+
   const handleTestAndFetchModels = async () => {
     const reqId = ++testReqIdRef.current;
-    const normalizedUrl = draft.base_url.trim();
-    const cacheKey = buildModelCacheKey(normalizedUrl, draft.api_key);
+    const normalizedUrl = normalizeBaseUrl(draft.base_url);
+    if (!normalizedUrl) {
+      onToast("error", "请先填写接口地址");
+      return;
+    }
+    const trimmedInput = apiKeyInput.trim();
+    const payload: ModelTestRequest = { base_url: normalizedUrl };
+    if (trimmedInput) {
+      payload.api_key = trimmedInput;
+    } else if (clearApiKey) {
+      payload.api_key = "";
+    } else if (settings.api_key_configured && sameBaseUrlAsSaved) {
+      // Omit api_key so backend safely falls back to the stored key for the saved base_url.
+    } else {
+      payload.api_key = "";
+    }
+
+    const cred = resolveModelCacheCredential(normalizedUrl, settings, apiKeyInput, clearApiKey);
+    const cacheKey = buildModelCacheKey(normalizedUrl, cred);
     setTestingConn(true);
     try {
       // Dry-run connection test with draft credentials — NEVER mutates saved settings!
-      const list = await api.testModels({
-        base_url: normalizedUrl,
-        api_key: draft.api_key,
-      });
+      const list = await api.testModels(payload);
       if (testReqIdRef.current !== reqId) return;
       MODEL_LIST_CACHE.set(cacheKey, list);
       setModels(list);
       onToast("success", `连接成功，已获取 ${list.length} 个可用模型`);
     } catch (err) {
       if (testReqIdRef.current !== reqId) return;
-      onToast(
-        "error",
-        `连接失败：${err instanceof Error ? err.message : "请检查接口地址与 API Key"}`,
-      );
+      if (switchedBaseUrlWithoutKey) {
+        onToast("error", "已切换接口地址，请填写新服务商的 API Key 后再测试（本地免密接口除外）");
+      } else {
+        onToast(
+          "error",
+          `连接失败：${err instanceof Error ? err.message : "请检查接口地址与 API Key"}`,
+        );
+      }
     } finally {
       if (testReqIdRef.current === reqId) {
         setTestingConn(false);
@@ -260,12 +324,26 @@ function LocalSettingsGlossaryModal({
     e.preventDefault();
     setSaving(true);
     try {
-      const { theme: _omitTheme, ...rest } = draft;
-      const patch = {
+      const {
+        theme: _omitTheme,
+        api_key_configured: _omitConfigured,
+        api_key_preview: _omitPreview,
+        ...rest
+      } = draft;
+      const trimmedInput = apiKeyInput.trim();
+      const patch: SettingsUpdate = {
         ...rest,
         base_url: draft.base_url.trim(),
       };
+      if (trimmedInput) {
+        patch.api_key = trimmedInput;
+      } else if (clearApiKey || switchedBaseUrlWithoutKey) {
+        patch.api_key = "";
+      }
       const updated = await api.updateSettings(patch);
+      setApiKeyInput("");
+      setClearApiKey(false);
+      setShowKey(false);
       onSettingsSaved(updated);
       onToast("success", "设置已保存");
       onClose();
@@ -370,23 +448,59 @@ function LocalSettingsGlossaryModal({
                     />
                   </div>
                   <div>
-                    <label
-                      style={{
-                        display: "block",
-                        fontSize: 12,
-                        color: "var(--pf-text-secondary)",
-                        marginBottom: 5,
-                      }}
-                    >
-                      API Key
-                    </label>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 5 }}>
+                      <label
+                        htmlFor="pf-settings-api-key"
+                        style={{
+                          display: "block",
+                          fontSize: 12,
+                          color: "var(--pf-text-secondary)",
+                        }}
+                      >
+                        API Key
+                      </label>
+                      {settings.api_key_configured && !apiKeyInput && (
+                        clearApiKey ? (
+                          <button
+                            type="button"
+                            className="pf-micro-action"
+                            onClick={() => setClearApiKey(false)}
+                          >
+                            撤销清除
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="pf-micro-action"
+                            onClick={() => {
+                              setClearApiKey(true);
+                              setApiKeyInput("");
+                              setShowKey(false);
+                            }}
+                          >
+                            清除 Key
+                          </button>
+                        )
+                      )}
+                    </div>
                     <div className="pf-input-action-wrap">
                       <input
+                        id="pf-settings-api-key"
                         className="pf-input"
                         type={showKey ? "text" : "password"}
-                        value={draft.api_key}
-                        onChange={(e) => setDraft({ ...draft, api_key: e.target.value })}
-                        placeholder="留空则使用本地免密接口"
+                        autoComplete="off"
+                        value={apiKeyInput}
+                        onChange={(e) => {
+                          setApiKeyInput(e.target.value);
+                          if (e.target.value && clearApiKey) setClearApiKey(false);
+                        }}
+                        placeholder={
+                          settings.api_key_configured && !clearApiKey
+                            ? `已配置（${settings.api_key_preview ?? "••••"}），留空保持不变`
+                            : clearApiKey
+                              ? "保存后将清除已存 Key"
+                              : "留空则使用本地免密接口"
+                        }
                       />
                       <button
                         type="button"
@@ -398,6 +512,11 @@ function LocalSettingsGlossaryModal({
                         {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
                       </button>
                     </div>
+                    {switchedBaseUrlWithoutKey && (
+                      <div style={{ marginTop: 4, fontSize: 11, color: "var(--pf-warn-ink)" }}>
+                        已更改接口地址，切换服务商时请填写对应的新 Key（本地免密接口除外）。
+                      </div>
+                    )}
                   </div>
                 </div>
 

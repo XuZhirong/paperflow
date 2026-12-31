@@ -481,7 +481,7 @@ def _build_layout_llm_prompt(
         roles_preview = ", ".join(f"{k}={v}" for k, v in list(pdf_profile.block_roles.items())[:20])
         header_lines.append(f"# 确定性角色初判: {roles_preview}")
     if paper.abstract_en:
-        header_lines.append(f"# Abstract\n{paper.abstract_en[:700]}")
+        header_lines.append(f"# Abstract\n{paper.abstract_en}")
     header = "\n".join(header_lines) + "\n\n# 候选正文块索引（[block_id | kind | section] 摘录）\n"
 
     budget = max_chars - len(header)
@@ -501,13 +501,23 @@ def _build_layout_llm_prompt(
             # Include early uncaptioned media candidates so LLM can dynamically identify masthead emblems
             eligible.append(blk)
 
-    def _fmt(blk: PaperBlock) -> str:
+    block_context_chars = 600
+    raw_rows: list[tuple[PaperBlock, str, str]] = []
+    for blk in eligible:
         raw_txt = (blk.en_plain or blk.en_text or "").strip()
         if not raw_txt and not blk.translatable:
             raw_txt = f"<{blk.dom_tag or 'media'} class=\"{blk.dom_attrs.get('class', '')}\">"
-        raw_txt = " ".join(raw_txt.split())[:140]
-        sec = (blk.section_title or "")[:40]
-        return f"[{blk.block_id} | {blk.kind} | {sec}] {raw_txt}"
+        raw_txt = " ".join(raw_txt.split())
+        sec = (blk.section_title or "")[:120]
+        raw_rows.append((blk, f"[{blk.block_id} | {blk.kind} | {sec}] ", raw_txt))
+
+    overhead = sum(len(label) + 1 for _, label, _ in raw_rows)
+    overhead += sum(
+        len(_LAYOUT_BREAK) + 1 for (prior, _, _), (blk, _, _) in zip(raw_rows, raw_rows[1:])
+        if blk.order_index != prior.order_index + 1
+    )
+    desired = sum(min(len(text), block_context_chars) for _, _, text in raw_rows)
+    ratio = min(1.0, max(0, budget - overhead) / desired) if desired else 1.0
 
     def _rows_with_breaks(rows: list[tuple[PaperBlock, str]]) -> list[tuple[str, str]]:
         result = []
@@ -519,7 +529,10 @@ def _build_layout_llm_prompt(
             previous = blk.order_index
         return result
 
-    rows = [(block, _fmt(block)) for block in eligible]
+    rows = [
+        (blk, label + text[:max(min(len(text), 80), int(min(len(text), block_context_chars) * ratio))])
+        for blk, label, text in raw_rows
+    ]
     rendered = _rows_with_breaks(rows)
     if len(rows) > 12 and sum(len(line) + 1 for _, line in rendered) > budget:
         # Keep the masthead and tail visible while sampling the middle in order.
@@ -545,22 +558,11 @@ def _build_layout_llm_prompt(
 
 
 def _extract_json_dict(raw_text: str) -> dict[str, Any]:
-    text = (raw_text or "").strip()
-    fence = _JSON_FENCE_RE.match(text)
-    if fence:
-        text = fence.group(1).strip()
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start >= 0 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+    from ..llm_protocol import try_parse_json_payload
+
+    parsed = try_parse_json_payload(raw_text or "")
+    if isinstance(parsed, dict):
+        return parsed
     raise ValueError("LLM layout optimization response did not contain a valid JSON object")
 
 
@@ -592,12 +594,17 @@ async def optimize_layout_with_llm(
         paper, blocks, pdf_profile, callout_budget=callout_budget, included_block_ids=shown_ids,
     )
     try:
-        raw_out, model_used = await llm.complete(
-            stage="companion",
-            system_prompt=_LAYOUT_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            max_tokens=LAYOUT_LLM_MAX_TOKENS,
+        from ..translator.llm_client import require_complete
+
+        raw_out, model_used = require_complete(
+            await llm.complete(
+                stage="companion",
+                system_prompt=_LAYOUT_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                temperature=0.1,
+                max_tokens=LAYOUT_LLM_MAX_TOKENS,
+                prefer_stream=True,
+            )
         )
         parsed = _extract_json_dict(raw_out)
     except Exception as exc:

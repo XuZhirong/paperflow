@@ -100,6 +100,8 @@
 
 ## 本地跑起来
 
+支持 **macOS / Linux / WSL2**（原生 Windows 建议通过 WSL2 运行）。
+
 把下面这段话直接发给 **Claude Code / Codex / Cursor** 等 AI 助手，让它替你装好并启动：
 
 ```text
@@ -114,7 +116,7 @@
 <summary><strong>习惯自己敲命令？3 行直接启动</strong></summary>
 
 ```bash
-git clone --branch v0.1.0 --depth 1 https://github.com/chiron-xu/paperflow.git
+git clone --branch v0.1.1 --depth 1 https://github.com/chiron-xu/paperflow.git
 cd paperflow
 ./start.sh --open
 ```

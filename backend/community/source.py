@@ -27,7 +27,7 @@ class CatalogResponse(BaseModel):
 async def fetch_file(url: str, *, max_bytes: int, private: bool, timeout: float = 30.0) -> bytes:
     try:
         response = await security.safe_fetch(
-            url, max_bytes=max_bytes, timeout=timeout, strict_public=True, allow_private=private,
+            url, max_bytes=max_bytes, timeout=timeout, allow_private=private, https_only=not private,
         )
     except security.SSRFBlockedError:
         raise CommunityError("Community source address is blocked by the network policy") from None

@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from itertools import groupby
 from math import isclose, isfinite
 from pathlib import Path
 from typing import Any
@@ -1650,9 +1651,9 @@ def _is_atomic_inline(tag: Tag) -> tuple[bool, str]:
         href = str(tag.get("href", "")).strip()
         if not text and not tag.find(["img", "svg", "math", "sup"]):
             return False, ""
-        # If an <a> wraps a very long multi-sentence prose block (>160 chars) with no href,
-        # let its prose be translated instead of locking it behind a single placeholder.
-        if len(text) > 160 and not href.startswith("#") and "ltx_ref" not in _tag_classes(tag):
+        # The source HTML keeps the link. Expose descriptive labels as prose in translation.
+        literal = re.fullmatch(r"(?:(?:https?://|www\.)\S+|[^\s@]+@[^\s@]+|[\w.-]+\.[a-z]{2,}(?:/\S*)?)", text, re.I)
+        if text and not href.startswith("#") and not literal and _has_translatable_prose(text):
             return False, ""
         return True, "link"
     if name in {"code", "kbd", "samp", "tt"}:
@@ -1668,22 +1669,22 @@ def _is_atomic_inline(tag: Tag) -> tuple[bool, str]:
 
 
 def _tokenize_inline_content(
-    element: Tag, *, math_visible: bool = False, omit: set[int] | None = None,
+    element: Tag, *, math_visible: bool = False, omit: set[int] | None = None, emphasis: bool = False,
 ) -> tuple[str, str, list[PlaceholderItem]]:
     """Walk an element top-down, replacing outermost atomic inline nodes with `<ph id="N"/>`.
 
     Returns `(en_text_with_ph, en_plain_readable, placeholders)`.
     """
     placeholders: list[PlaceholderItem] = []
-    text_parts: list[str] = []
+    runs: list[tuple[str, str]] = []
     next_ph_id = 0
 
-    def _walk(node: Any, omitted: bool = False) -> None:
+    def _walk(node: Any, omitted: bool = False, marker: str = "") -> None:
         nonlocal next_ph_id
         if isinstance(node, NavigableString):
             val = str(node)
             if val and not omitted:
-                text_parts.append(val)
+                runs.append((val, marker))
             return
 
         if not isinstance(node, Tag):
@@ -1693,9 +1694,13 @@ def _tokenize_inline_content(
         omitted = omitted or (omit is not None and id(node) in omit)
         if name in _MATH_ANNOTATIONS:
             return
+        if name == "ph":
+            if not omitted:
+                runs.append((_plain_without_annotations(node, "", strip=False), ""))
+            return
         if name == "br":
             if not omitted:
-                text_parts.append(" ")
+                runs.append((" ", marker))
             return
 
         is_atomic, ph_kind = _is_atomic_inline(node)
@@ -1738,17 +1743,46 @@ def _tokenize_inline_content(
                     latex=latex,
                 )
             )
-            text_parts.append(f'<ph id="{ph_id}"/>')
+            runs.append((f'<ph id="{ph_id}"/>', marker))
             return
 
+        if emphasis:
+            if _is_bold_tag(node):
+                marker = "***" if marker in {"*", "***"} else "**"
+            elif name in {"em", "i"} or "ltx_font_italic" in _tag_classes(node):
+                marker = "***" if marker in {"**", "***"} else "*"
         for child in node.children:
-            _walk(child, omitted)
+            _walk(child, omitted, marker)
 
     for child in element.children:
         _walk(child)
 
-    en_text = _clean_ws("".join(text_parts))
-    return en_text, render_plain_with_placeholders(en_text, placeholders), placeholders
+    plain_text = _clean_ws("".join(text for text, _ in runs))
+    if not emphasis:
+        return plain_text, render_plain_with_placeholders(plain_text, placeholders), placeholders
+
+    segments = [
+        (marker, "".join(part for part, _ in group))
+        for marker, group in groupby(runs, key=lambda run: run[1])
+    ]
+    marked: list[str] = []
+    for index, (marker, text) in enumerate(segments):
+        value = text.strip()
+        if not marker or "*" in value or not _has_translatable_prose(value):
+            marked.append(text)
+            continue
+        before = text[:len(text) - len(text.lstrip())]
+        after = text[len(text.rstrip()):]
+        left = marked[-1][-1:] if marked and not before else ""
+        right = segments[index + 1][1][:1] if index + 1 < len(segments) and not after else ""
+        # Where the delimiters would be ambiguous, keep the source text verbatim.
+        if left in {"*", "\\"} or right == "*" or (
+            marker == "*" and any(ch.isascii() and ch.isalnum() for ch in (left, right))
+        ):
+            marked.append(text)
+        else:
+            marked.append(f"{before}{marker}{value}{marker}{after}")
+    return _clean_ws("".join(marked)), render_plain_with_placeholders(plain_text, placeholders), placeholders
 
 
 def _is_natural_letter(ch: str) -> bool:
@@ -2130,7 +2164,9 @@ class _DomBlockBuilder:
         if kind == "caption":
             _normalize_caption_tags(tag)
         footnotes = _extract_inline_footnotes(self.soup, tag, block_id)
-        en_text, en_plain, placeholders = _tokenize_inline_content(tag, math_visible=kind in {"title", "heading"})
+        en_text, en_plain, placeholders = _tokenize_inline_content(
+            tag, math_visible=kind in {"title", "heading"}, emphasis=kind not in {"title", "heading"},
+        )
 
         if not en_text or (kind == "abstract" and _is_abstract_label(en_text)):
             self._emit_footnotes(footnotes)
@@ -2178,7 +2214,7 @@ class _DomBlockBuilder:
 
     def _emit_footnotes(self, footnotes: list[_ExtractedFootnote]) -> None:
         for fn in footnotes:
-            fn_en_text, fn_en_plain, fn_placeholders = _tokenize_inline_content(fn.content_tag)
+            fn_en_text, fn_en_plain, fn_placeholders = _tokenize_inline_content(fn.content_tag, emphasis=True)
             translatable = _has_translatable_prose(fn_en_text)
             fn_block_id = self._next_block_id()
             self.blocks.append(
@@ -2308,6 +2344,9 @@ class _DomBlockBuilder:
                     wrapper_tag="figcaption",
                     dom_tag_override="figcaption",
                 )
+                if _is_block_level_nontranslatable(child):
+                    self.walk(child)
+                    continue
                 child_has_block = any(
                     isinstance(gc, Tag) and not _is_inline_child_node(gc)
                     for gc in child.children
@@ -2678,36 +2717,44 @@ class _DomBlockBuilder:
 
     def _handle_paragraph_like(self, tag: Tag, kind: BlockKind) -> None:
         """Emit a paragraph, splitting out any embedded display equations/tables/figures."""
-        def is_embedded_block(child: Tag) -> bool:
-            return _is_block_level_nontranslatable(child) or child.select_one(".ltx_tabular:not(table)") is not None
-
-        embedded_blocks = [child for child in tag.children if isinstance(child, Tag) and is_embedded_block(child)]
+        embedded_blocks = tag.find_all(_is_block_level_nontranslatable)
         if not embedded_blocks:
             self.emit_translatable(tag, kind)
             return
 
-        # Partition mixed children into prose runs and full-width non-translatable blocks
-        buffer: list[Any] = []
+        block_ids = {id(child) for child in embedded_blocks}
+        containers = {id(parent) for child in embedded_blocks for parent in child.parents}
 
-        def _flush_buffer() -> None:
-            if not buffer:
-                return
-            wrapper = self.soup.new_tag(tag.name.lower())
-            if tag.get("data-ltx-error-cleaned"):
-                wrapper["data-ltx-error-cleaned"] = "true"
-            for item in buffer:
-                wrapper.append(_clone_dom_node(item))
-            buffer.clear()
-            if _plain_without_annotations(wrapper) or wrapper.find("math"):
-                self.emit_translatable(wrapper, kind)
+        def split(wrapper: Tag) -> Iterable[tuple[Tag, bool]]:
+            run: Tag | None = None
+            attrs = copy.deepcopy(wrapper.attrs)
 
-        for child in list(tag.children):
-            if isinstance(child, Tag) and is_embedded_block(child):
-                _flush_buffer()
-                self.walk(child)
+            for child in wrapper.children:
+                if id(child) in block_ids:
+                    parts = ((child, True),)
+                elif id(child) in containers:
+                    parts = split(child)
+                else:
+                    parts = ((_clone_dom_node(child), False),)
+                for part, is_block in parts:
+                    if is_block:
+                        if run is not None:
+                            yield run, False
+                            run = None
+                        yield part, True
+                    else:
+                        if run is None:
+                            run = self.soup.new_tag(wrapper.name, attrs=attrs.copy())
+                            attrs.pop("id", None)
+                        run.append(part)
+            if run is not None:
+                yield run, False
+
+        for part, is_block in split(tag):
+            if is_block:
+                self.walk(part)
             else:
-                buffer.append(child)
-        _flush_buffer()
+                self.emit_translatable(part, kind)
 
     def walk(self, node: Tag) -> None:
         if not isinstance(node, Tag):
@@ -2872,7 +2919,7 @@ class _DomBlockBuilder:
         # 11. Blockquotes
         if name == "blockquote" or "ltx_quote" in classes:
             has_block_children = any(
-                isinstance(c, Tag) and (c.name.lower() in {"p", "div", "ul", "ol", "table", "figure"} or "ltx_p" in _tag_classes(c))
+                isinstance(c, Tag) and not _is_inline_child_node(c)
                 for c in node.children
             )
             if has_block_children:

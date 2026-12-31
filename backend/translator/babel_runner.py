@@ -16,11 +16,12 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from ..community.assets import optimize_pdf, write_in_thread
 from ..config import BABELDOC_PYTHON, BRIEF_MAX_CHARS, PROJECT_ROOT, validate_safe_id
 from ..credentials import redact_secret_text
 from ..schemas import GlossaryTerm, Settings, TranslationBrief
 from .llm_client import LLMAuthError, LLMClient, LLMConfigError
-from .provenance import record_translation_model
+from .provenance import current_usage_stats, record_translation_model
 
 logger = logging.getLogger(__name__)
 
@@ -169,8 +170,8 @@ class BabelDocRunner:
         stats_out: dict[str, int] | None = None,
         background_auto: bool = False,
         parallel_with_html: bool = False,
-    ) -> tuple[Path, Path]:
-        """Translate a PDF into `(mono_pdf_path, dual_pdf_path)` atomically via BabelDOC 0.8.2."""
+    ) -> tuple[Path | None, Path]:
+        """Translate a PDF into `(mono_pdf_path_or_none, dual_pdf_path)` atomically via BabelDOC 0.8.2."""
         safe_id = validate_safe_id(paper_id, label="paper_id")
         if not self.babeldoc_python.is_file():
             raise FileNotFoundError(
@@ -304,6 +305,7 @@ class BabelDocRunner:
             worker_error: str | None = None
             worker_auth_status: int | None = None
             models_used: set[str] = set()
+            worker_usage: dict[str, int] = {}
             worker_stats: dict[str, int] = {
                 "translated_count": 0,
                 "fallback_count": 0,
@@ -353,6 +355,18 @@ class BabelDocRunner:
                         names = msg.get("models_used")
                         if isinstance(names, list):
                             models_used.update(name for name in names if isinstance(name, str))
+                        raw_usage = msg.get("usage")
+                        if isinstance(raw_usage, dict):
+                            for key in (
+                                "prompt_tokens", "cached_tokens", "completion_tokens",
+                                "total_tokens", "llm_calls", "calls_with_usage", "llm_elapsed_ms",
+                            ):
+                                if key not in raw_usage:
+                                    continue
+                                with contextlib.suppress(TypeError, ValueError):
+                                    val = int(raw_usage[key])
+                                    if val > 0 or key == "calls_with_usage":
+                                        worker_usage[key] = max(0, val)
                     elif mtype == "error":
                         worker_error = redact_secret_text(
                             str(msg.get("error") or "Unknown BabelDOC worker error"), settings.api_key,
@@ -516,23 +530,50 @@ class BabelDocRunner:
                     + (f"\n--- stderr tail ---\n{tail_text}" if tail_text else "")
                 )
 
-            # Locate generated PDFs (fallback scan if finish payload omitted either path)
+            # Locate generated PDFs (fallback scan if finish payload omitted either path).
+            # `mono.pdf` is optional when BabelDOC runs with `no_mono=True`.
             if mono_src is None or not mono_src.is_file():
                 mono_src = _locate_pdf_fallback(out_dir, ".mono")
             if dual_src is None or not dual_src.is_file():
                 dual_src = _locate_pdf_fallback(out_dir, ".dual")
 
-            if mono_src is None or not mono_src.is_file():
-                raise RuntimeError(f"BabelDOC finished but mono PDF was not produced in {out_dir}")
             if dual_src is None or not dual_src.is_file():
                 raise RuntimeError(f"BabelDOC finished but dual PDF was not produced in {out_dir}")
 
-            mono_dest = dest_dir / "mono.pdf"
+            # Optimize the staged dual.pdf before atomic publish without ever touching origin.pdf.
+            dual_to_publish = dual_src
+            optimized_dual = tmp_root / "dual.optimized.pdf"
+            try:
+                await write_in_thread(lambda: optimize_pdf(dual_src, optimized_dual))
+                if (
+                    optimized_dual.is_file()
+                    and 0 < optimized_dual.stat().st_size < dual_src.stat().st_size
+                ):
+                    dual_to_publish = optimized_dual
+            except Exception as exc:
+                logger.debug("Skipping dual.pdf optimization for %s: %s", safe_id, exc)
+                optimized_dual.unlink(missing_ok=True)
+
+            mono_dest: Path | None = None
+            if mono_src is not None and mono_src.is_file():
+                mono_dest = dest_dir / "mono.pdf"
+                os.replace(mono_src, mono_dest)
+            else:
+                stale_mono = dest_dir / "mono.pdf"
+                if stale_mono.exists() and not stale_mono.is_symlink() and stale_mono.is_file():
+                    with contextlib.suppress(OSError):
+                        stale_mono.unlink()
             dual_dest = dest_dir / "dual.pdf"
-            os.replace(mono_src, mono_dest)
-            os.replace(dual_src, dual_dest)
+            os.replace(dual_to_publish, dual_dest)
             for model_used in models_used:
                 record_translation_model(model_used)
+            if worker_usage and (usage_stats := current_usage_stats()) is not None:
+                usage_stats.add(
+                    "dual_pdf",
+                    worker_usage,
+                    float(worker_usage.get("llm_elapsed_ms", 0)),
+                    calls=max(0, int(worker_usage.get("llm_calls", 0))),
+                )
 
             self.last_run_stats = dict(worker_stats)
             if stats_out is not None:

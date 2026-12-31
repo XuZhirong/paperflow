@@ -98,8 +98,9 @@ require_cmd() {
 
 step "[1/4] Python 3.12 环境"
 if [ "$FORCE_SYNC" -eq 1 ] || [ ! -x ".venv/bin/python" ] || ! .venv/bin/python -c \
-  "import sys, fastapi, uvicorn, aiosqlite, httpx, bs4, lxml, pymupdf, pydantic, PIL, python_multipart; assert sys.version_info[:2] == (3, 12)" >/dev/null 2>&1; then
+  "import sys, fastapi, uvicorn, aiosqlite, httpx, bs4, lxml, numpy, pymupdf, pydantic, PIL, python_multipart; assert sys.version_info[:2] == (3, 12)" >/dev/null 2>&1; then
   require_cmd uv "Install uv (https://docs.astral.sh/uv/getting-started/installation/) and rerun ./start.sh."
+  uv venv --python 3.12 --clear "$PROJECT_ROOT/.venv"
   uv sync --locked --python 3.12
 else
   printf '  Ready (.venv).\n'
@@ -109,7 +110,7 @@ step "[2/4] BabelDOC 0.8.2 引擎"
 if [ ! -x ".babeldoc/bin/python" ] || ! .babeldoc/bin/python -c \
   "from importlib.metadata import version; import sys; assert sys.version_info[:2] == (3, 12) and version('babeldoc') == '0.8.2'" >/dev/null 2>&1; then
   require_cmd uv "Install uv (https://docs.astral.sh/uv/getting-started/installation/) and rerun ./start.sh."
-  uv venv --python 3.12 "$PROJECT_ROOT/.babeldoc"
+  uv venv --python 3.12 --clear "$PROJECT_ROOT/.babeldoc"
   uv pip install --python "$PROJECT_ROOT/.babeldoc/bin/python" "babeldoc==0.8.2"
 else
   printf '  Ready (.babeldoc).\n'
@@ -146,6 +147,29 @@ chmod 700 "$DATA_DIR" "$DATA_DIR/logs" "$DATA_DIR/papers"
 if [ "$CHECK_ONLY" -eq 1 ]; then
   printf '  Environment check passed.\n'
   exit 0
+fi
+
+if ! .venv/bin/python - "$HOST" "$PORT" <<'PY'
+import socket
+import sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+    probe.settimeout(0.3)
+    if probe.connect_ex((host, port)) == 0:
+        sys.exit(1)
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as binder:
+    binder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        binder.bind((host, port))
+    except OSError:
+        sys.exit(1)
+PY
+then
+  NEXT_PORT=$((PORT < 65535 ? PORT + 1 : 8766))
+  printf '[PaperFlow] 端口 %s 已被占用 / Port %s is already in use.\n' "$PORT" "$PORT" >&2
+  printf '[PaperFlow] 请关闭占用该端口的进程，或换端口启动 / Stop the existing process or run: ./start.sh --port %s\n' "$NEXT_PORT" >&2
+  exit 1
 fi
 
 URL="http://${HOST}:${PORT}"

@@ -11,12 +11,48 @@ import { ChromeButton } from "./MotionSurfaces";
 import { SegmentedControl } from "./SegmentedControl";
 
 const PROVIDERS = [
-  { value: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1" },
-  { value: "openai", label: "OpenAI", url: "https://api.openai.com/v1" },
-  { value: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
-  { value: "ark", label: "火山引擎方舟", url: "https://ark.cn-beijing.volces.com/api/v3" },
-  { value: "custom", label: "自定义接口", url: "" },
+  {
+    value: "deepseek",
+    label: "DeepSeek",
+    url: "https://api.deepseek.com/v1",
+    capability: "text" as const,
+    capabilityBadge: "纯文本模型",
+    hint: "适合 arXiv HTML 论文精读与问答；若需直接解析纯 PDF（版面与公式识别），建议选用支持视觉（VLM）的模型。",
+  },
+  {
+    value: "openai",
+    label: "OpenAI",
+    url: "https://api.openai.com/v1",
+    capability: "vlm" as const,
+    capabilityBadge: "支持视觉 (VLM)",
+    hint: "选用 GPT-4o / GPT-4.1 等多模态模型时，同时支持 arXiv HTML 与原生 PDF 视觉解析。",
+  },
+  {
+    value: "openrouter",
+    label: "OpenRouter",
+    url: "https://openrouter.ai/api/v1",
+    capability: "vlm" as const,
+    capabilityBadge: "支持视觉 (VLM)",
+    hint: "可选用 Claude / Gemini / GPT / Qwen-VL 等多模态模型，同时支持 arXiv HTML 与原生 PDF 视觉解析。",
+  },
+  {
+    value: "ark",
+    label: "火山引擎方舟",
+    url: "https://ark.cn-beijing.volces.com/api/v3",
+    capability: "vlm" as const,
+    capabilityBadge: "支持视觉 (VLM)",
+    hint: "可选用 Doubao Vision / Seed 等多模态模型，同时支持 arXiv HTML 与原生 PDF 视觉解析。",
+  },
+  {
+    value: "custom",
+    label: "自定义接口",
+    url: "",
+    capability: "custom" as const,
+    capabilityBadge: "按所选模型",
+    hint: "支持任意 OpenAI 兼容接口与本地 Ollama。arXiv HTML 论文支持纯文本模型；原生 PDF 解析需选用支持图像输入的视觉模型（VLM）。",
+  },
 ] as const;
+const PROVIDER_OPTIONS = PROVIDERS.map(({ value, label }) => ({ value, label }));
 type Provider = typeof PROVIDERS[number]["value"];
 
 export function OnboardingModal({ onClose, onSettingsSaved, onImported }: {
@@ -61,11 +97,13 @@ export function OnboardingModal({ onClose, onSettingsSaved, onImported }: {
     setStep(2);
   }
 
+  const currentProvider = PROVIDERS.find((choice) => choice.value === provider) ?? PROVIDERS[0];
+
   async function testConnection() {
     setBusy("test");
     setError("");
     try {
-      const list = await api.testModels({ base_url: base.trim(), api_key: key });
+      const list = await api.testModels({ base_url: base.trim(), api_key: key.trim() });
       setModels(list);
       setTested(true);
       setModel((current) => current || list[0]?.id || "");
@@ -80,7 +118,12 @@ export function OnboardingModal({ onClose, onSettingsSaved, onImported }: {
     setBusy("save");
     setError("");
     try {
-      onSettingsSaved(await api.updateSettings({ base_url: base.trim(), api_key: key, default_model: model.trim() }));
+      const trimmedKey = key.trim();
+      onSettingsSaved(await api.updateSettings({
+        base_url: base.trim(),
+        api_key: trimmedKey,
+        default_model: model.trim(),
+      }));
       proceed();
     } catch (err) {
       setError(err instanceof Error ? err.message : "无法保存设置");
@@ -132,13 +175,17 @@ export function OnboardingModal({ onClose, onSettingsSaved, onImported }: {
       <m.div key={step} className="pf-community-fields" variants={viewVariants(reduce, 5)} initial="initial" animate="animate" exit="exit">
         {step === 1 ? <>
           <div className="pf-onboarding-providers" inert={Boolean(busy)}>
-            <SegmentedControl id="onboarding-provider" label="模型服务商" value={provider} options={PROVIDERS}
+            <SegmentedControl id="onboarding-provider" label="模型服务商" value={provider} options={PROVIDER_OPTIONS}
               onChange={(value) => {
                 setProvider(value);
                 setBase(PROVIDERS.find((choice) => choice.value === value)?.url ?? "");
                 setKey("");
                 resetModels();
               }} />
+          </div>
+          <div className="pf-onboarding-capability" data-capability={currentProvider.capability}>
+            <span className="pf-onboarding-cap-badge">{currentProvider.capabilityBadge}</span>
+            <span>{currentProvider.hint}</span>
           </div>
           <label className="pf-community-field">Base URL
             <input type="url" className="pf-input" value={base} disabled={Boolean(busy)}

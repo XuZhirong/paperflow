@@ -12,21 +12,28 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import ipaddress
 import json
 import logging
+import math
 import os
+import random
 import signal
 import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from ..credentials import redact_secret_text
+from .provenance import UsageStats, normalize_llm_usage
 from .provider import (
     FALLBACK_SERVER_ERRORS,
     FALLBACK_TRANSIENT_RETRIES,
@@ -36,6 +43,101 @@ from .provider import (
 # Real stdout handle for JSON-line IPC (redirected in `main()` so imports stay side-effect free)
 _PROTO_OUT: Any = None
 logger = logging.getLogger("paperflow.babel_worker")
+
+_BACKOFF_BASE_SEC: float = 1.0
+_BACKOFF_CAP_SEC: float = 30.0
+_RETRY_AFTER_CAP_SEC: float = 60.0
+
+
+def should_trust_env(base_url: str) -> bool:
+    """Return False only for loopback endpoints so proxies never hijack local LLM servers."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not hostname:
+        return False
+    if hostname in {"localhost", "ip6-localhost", "ip6-loopback"} or hostname.endswith(".localhost"):
+        return False
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not (addr.is_loopback or addr.is_unspecified)
+
+
+def _get_header_ci(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+        val = headers.get(name.lower())
+        if val is not None:
+            return str(val)
+    if isinstance(headers, dict):
+        target = name.lower()
+        for key, value in headers.items():
+            if str(key).lower() == target and value is not None:
+                return str(value)
+    return None
+
+
+def _parse_retry_after(
+    exc: BaseException | None,
+    *,
+    now: datetime | None = None,
+    max_delay: float = _RETRY_AFTER_CAP_SEC,
+) -> float | None:
+    """Parse numeric or HTTP-date `Retry-After` from an exception's response/headers (capped at 60s)."""
+    if exc is None:
+        return None
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    raw = _get_header_ci(headers, "Retry-After")
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return min(max_delay, seconds)
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    reference = now if now is not None else datetime.now(timezone.utc)
+    delta = (dt - reference).total_seconds()
+    if not math.isfinite(delta):
+        return None
+    return max(0.0, min(max_delay, delta))
+
+
+def _compute_retry_delay(
+    attempt: int,
+    exc: BaseException | None = None,
+    *,
+    now: datetime | None = None,
+) -> float:
+    """Compute Retry-After-aware exponential backoff with small jitter."""
+    retry_after = _parse_retry_after(exc, now=now)
+    if retry_after is not None:
+        return retry_after
+    base = min(_BACKOFF_CAP_SEC, _BACKOFF_BASE_SEC * (2 ** max(0, attempt)))
+    return base + random.uniform(0.0, min(1.0, base * 0.25))
 
 _BABEL_STAGE_LABELS: dict[str, str] = {
     "parse pdf and create intermediate representation": "解析 PDF 结构",
@@ -268,7 +370,7 @@ def build_translation_config_kwargs(
         "output_dir": output_dir,
         "working_dir": working_dir,
         "no_dual": False,
-        "no_mono": False,
+        "no_mono": True,
         "use_side_by_side_dual": True,
         "dual_translate_first": False,
         "qps": qps,
@@ -315,6 +417,8 @@ def build_safe_openai_translator_class(
             super().__init__(*args, **kwargs)
             self._tls = threading.local()
             self._stats_lock = threading.Lock()
+            self._usage = UsageStats()
+            self._no_stream_usage: set[str] = set()
             self.translated_count: int = 0
             self.models_used: set[str] = set()
             self.fallback_count: int = 0
@@ -333,6 +437,34 @@ def build_safe_openai_translator_class(
                     "truncated_count": self.truncated_count,
                     "total_segments": self.translated_count + self.fallback_count + self.truncated_count,
                 }
+
+        def get_usage(self) -> dict[str, int]:
+            with self._stats_lock:
+                return dict(self._usage.by_stage.get("dual_pdf", {}))
+
+        def _complete_with_usage(self, model: str, **kwargs: Any) -> Any:
+            with self._stats_lock:
+                include_usage = model not in self._no_stream_usage
+            started = time.perf_counter()
+            usage: dict[str, int] = {}
+            try:
+                try:
+                    response = _stream_completion(
+                        self.client, model=model, **kwargs,
+                        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+                    )
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None)
+                    if not include_usage or status not in {400, 422}:
+                        raise
+                    response = _stream_completion(self.client, model=model, **kwargs)
+                    with self._stats_lock:
+                        self._no_stream_usage.add(model)
+                usage = normalize_llm_usage(getattr(response, "usage", None))
+                return response
+            finally:
+                with self._stats_lock:
+                    self._usage.add("dual_pdf", usage, (time.perf_counter() - started) * 1000)
 
         def _record_success(self) -> None:
             with self._stats_lock:
@@ -358,7 +490,7 @@ def build_safe_openai_translator_class(
                 for attempt in range(FALLBACK_TRANSIENT_RETRIES + 1):
                     self.raise_if_auth_failed()
                     try:
-                        response = _stream_completion(self.client, model=model, **kwargs)
+                        response = self._complete_with_usage(model, **kwargs)
                         self._tls.effective_model = model
                         return response
                     except Exception as exc:
@@ -380,7 +512,7 @@ def build_safe_openai_translator_class(
                             ),
                         )
                         if transient and attempt < FALLBACK_TRANSIENT_RETRIES:
-                            time.sleep(0.25)
+                            time.sleep(_compute_retry_delay(attempt, exc))
                             continue
                         if model == primary and len(models) > 1 and (transient or status in (400, 404, 422)):
                             logger.warning("BabelDOC primary request failed; switching to the configured fallback model")
@@ -596,12 +728,12 @@ async def _run_worker(cfg: dict[str, Any]) -> None:
         ignore_cache=ignore_cache,
     )
 
-    # Replace underlying httpx client to disable proxy env (`trust_env=False`), use quality-first
-    # per-phase timeouts for deep thinking models, and strip Authorization when api_key is empty
+    # Replace underlying httpx client to honor system proxy for remote APIs (while bypassing
+    # proxies on loopback servers), use quality-first timeouts, and strip Authorization when empty
     old_client = getattr(translator, "client", None)
     event_hooks = {"request": [_strip_auth_header]} if not api_key else None
     custom_http = httpx.Client(
-        trust_env=False,
+        trust_env=should_trust_env(base_url),
         limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
         timeout=httpx.Timeout(connect=20.0, read=180.0, write=30.0, pool=30.0),
         event_hooks=event_hooks,
@@ -702,6 +834,7 @@ async def _emit_translation_events(
                         "mono": mono_path,
                         "dual": dual_path,
                         "stats": translator.get_translation_stats(),
+                        "usage": translator.get_usage(),
                         "models_used": sorted(translator.models_used),
                     }
                 )

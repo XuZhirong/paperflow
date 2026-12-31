@@ -85,7 +85,15 @@ from .schemas import (
     SuggestQuestionsRequest,
     SuggestQuestionsResponse,
 )
-from .translator.llm_client import gather_cancellable, llm_priority
+from .translator.llm_client import (
+    LLMAuthError,
+    LLMConfigError,
+    LLMError,
+    gather_cancellable,
+    llm_priority,
+    require_complete,
+)
+from .translator.provenance import track_stage
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +103,7 @@ INLINE_HISTORY_MAX_TOKENS: int = 12_000
 INLINE_OUTPUT_MAX_TOKENS: int | None = None
 SUGGEST_OUTPUT_MAX_TOKENS: int | None = None
 FOCUS_CHUNK_MAX_CHARS: int = 180_000
-FOCUS_PREVIEW_MAX_CHARS: int = 160
+FOCUS_PREVIEW_MAX_CHARS: int = 1_000
 FOCUS_CHUNK_CONCURRENCY: int = 4
 FOCUS_OUTPUT_MAX_TOKENS: int | None = None
 DIAGRAM_MAX_CONTEXT_TOKENS: int = 200_000
@@ -160,11 +168,12 @@ _VISUAL_CSS_ATTRS = frozenset({
 _VISUAL_LOCAL_REF_RE = re.compile(r"#[A-Za-z0-9_.:-]+")
 _VISUAL_CSS_URL_RE = re.compile(r"\burl\s*\(([^)]*)\)", re.IGNORECASE)
 _VISUAL_UNSAFE_CSS_RE = re.compile(
-    r"\\|@(?:import|font-face)\b|(?:image-set|src|expression)\s*\(|https?://|['\"]\s*//",
+    r"@(?:import|font-face)\b|(?:image-set|src|expression)\s*\(|https?://|['\"]\s*//",
     re.IGNORECASE,
 )
 _VISUAL_UNSAFE_SCRIPT_RE = re.compile(
-    r"(?<![.\w$])(?:fetch|eval|Function|open|import)\s*\("
+    r"(?<![.\w$])(?:fetch|eval|Function|import)\s*\("
+    r"|(?<![.\w$])open\s*\((?![^()]*\)\s*\{)"
     r"|\b(?:XMLHttpRequest|WebSocket|EventSource|sendBeacon)\s*\("
     r"|\bnew\s+(?:Function|RTCPeerConnection)\b|\bRTCPeerConnection\s*\("
     r"|\b(?:window|self|globalThis)\s*(?:\??\.\s*(?:open|location|fetch|eval|Function)\b"
@@ -173,7 +182,7 @@ _VISUAL_UNSAFE_SCRIPT_RE = re.compile(
     r"|\blocation\s*(?:\??\.\s*(?:href|assign|replace)\b|\[\s*['\"](?:href|assign|replace)['\"]\s*\])"
     r"|\blocation\s*=(?!=)|\b(?:top|parent)\s*\??\.\s*(?:location|document)\b"
     r"|\bwindow\s*\??\.\s*(?:top|opener)\b"
-    r"|\bwindow\s*\??\.\s*parent\b(?!\s*\??\.\s*postMessage\s*\()"
+    r"|\bwindow\s*\??\.\s*parent\b(?!\s*(?:&&|\??\.\s*postMessage\s*\())"
     r"|\blocalStorage\s*[.\[]|\b(?:sessionStorage|indexedDB)\b"
 )
 _VISUAL_SCRIPT_URL_RE = re.compile(
@@ -183,65 +192,95 @@ _VISUAL_SCRIPT_URL_RE = re.compile(
 )
 
 
+
+_VISUAL_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-f]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|(.))", re.IGNORECASE)
+_VISUAL_CSS_STRING_OR_COMMENT_RE = re.compile(
+    r"""(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?P<comment>/\*.*?\*/)""",
+    re.DOTALL,
+)
+
+
+def _strip_visual_css_comments(css: str) -> str:
+    return _VISUAL_CSS_STRING_OR_COMMENT_RE.sub(lambda m: m.group("str") or "", css)
+
+
+def _unescape_visual_css(match: re.Match[str]) -> str:
+    if hex_value := match[1]:
+        value = int(hex_value, 16)
+        if 0 < value <= 0x10FFFF and not (0xD800 <= value <= 0xDFFF):
+            return chr(value)
+        return "\ufffd"
+    return match[3] or ""
+
+
 def _validate_interactive_visual_html(html: str, *, require_graphic: bool = False) -> str | None:
     """Check the offline fragment contract. Consumers must still sandbox generated scripts."""
+    def reject(reason: str) -> None:
+        logger.debug("Interactive visual rejected: %s", reason)
+
     fragment = html.strip()
     if not fragment or len(fragment) > _VISUAL_MAX_CHARS or "\0" in fragment:
-        return None
+        return reject("invalid size or NUL")
     try:
         soup = BeautifulSoup(fragment, "html.parser")
     except ParserRejectedMarkup:
-        return None
+        return reject("invalid HTML")
     # The parser can discard a trailing unclosed script or style without raising.
     for raw_tag in ("script", "style"):
         starts = re.findall(rf"<{raw_tag}(?=[\s/>])", fragment, re.IGNORECASE)
         ends = re.findall(rf"</{raw_tag}\s*>", fragment, re.IGNORECASE)
         if len(starts) != len(ends) or len(starts) != len(soup.find_all(raw_tag)):
-            return None
+            return reject("unbalanced script/style")
     tags = soup.find_all(True)
     if not any(tag.name not in {"style", "script"} for tag in tags):
-        return None
+        return reject("empty fragment")
     if require_graphic:
         selector = "canvas, svg :is(path, line, polyline, polygon, rect, circle, ellipse, use)"
         if not (soup.select_one(selector) or (soup.find("svg") and soup.find("script"))):
-            return None
+            return reject("missing canvas or SVG geometry")
 
     def _safe_css(css: str) -> bool:
-        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
-        return not _VISUAL_UNSAFE_CSS_RE.search(css) and all(
-            _VISUAL_LOCAL_REF_RE.fullmatch(url.strip().strip("'\""))
-            for url in _VISUAL_CSS_URL_RE.findall(css)
-        )
+        stripped = _strip_visual_css_comments(css)
+        unescaped = _VISUAL_CSS_ESCAPE_RE.sub(_unescape_visual_css, stripped)
+        for candidate in (stripped, unescaped):
+            if _VISUAL_UNSAFE_CSS_RE.search(candidate):
+                return False
+            if not all(
+                _VISUAL_LOCAL_REF_RE.fullmatch(url.strip().strip("'\""))
+                for url in _VISUAL_CSS_URL_RE.findall(candidate)
+            ):
+                return False
+        return True
 
     for tag in tags:
         if tag.name not in _VISUAL_TAGS:
-            return None
+            return reject("disallowed element")
         # SVG foreign content does not use HTML's script/style raw-text rules.
         if tag.name in {"script", "style"} and tag.find_parent("svg") is not None:
-            return None
+            return reject("script/style inside SVG")
         if tag.name == "script":
             if set(tag.attrs) - {"type"} or (tag.get("type") or "").strip().lower() not in {
                 "", "text/javascript", "application/javascript"
             }:
-                return None
+                return reject("unsupported script attributes")
             if not tag.string or (
                 _VISUAL_UNSAFE_SCRIPT_RE.search(tag.string) or _VISUAL_SCRIPT_URL_RE.search(tag.string)
             ):
-                return None
+                return reject("script failed offline validation")
         elif (tag.name == "style" and not _safe_css(tag.string or "")) or (
             tag.name == "input"
             and (tag.get("type") or "").strip().lower() not in {"range", "checkbox", "radio"}
         ):
-            return None
+            return reject("invalid CSS or input type")
 
         for attr, raw in tag.attrs.items():
             value = " ".join(raw) if isinstance(raw, list) else str(raw)
             if attr.startswith("on") or attr in _VISUAL_BLOCKED_ATTRS:
-                return None
+                return reject("disallowed attribute")
             if attr in {"href", "xlink:href"} and not _VISUAL_LOCAL_REF_RE.fullmatch(value.strip()):
-                return None
+                return reject("non-local link")
             if (attr in _VISUAL_CSS_ATTRS or _VISUAL_CSS_URL_RE.search(value)) and not _safe_css(value):
-                return None
+                return reject("unsafe CSS attribute")
     return fragment
 _EMPTY_LIBRARY_MSG: str = "论文库里还没有论文，先添加几篇论文即可跨库提问。"
 
@@ -1501,12 +1540,12 @@ class AINativeService:
             )
         user_prompt = "\n\n".join(prompt_parts)
 
-        raw_out, model_used = await self.llm.complete(
+        raw_out, model_used = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             max_tokens=INLINE_OUTPUT_MAX_TOKENS,
-        )
+        ))
         answer_md, key_takeaway, followups, symbols = self._parse_inline_explain_output(raw_out)
         return InlineExplainResponse(
             answer_md=answer_md,
@@ -1550,12 +1589,12 @@ class AINativeService:
 
         user_prompt = f"## 当前阅读上下文\n\n{context_str}\n\n请生成 3 个针对当前位置的深度追问芯片。"
 
-        raw_out, model_used = await self.llm.complete(
+        raw_out, model_used = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             max_tokens=SUGGEST_OUTPUT_MAX_TOKENS,
-        )
+        ))
         questions = self._parse_questions_output(raw_out)
         return SuggestQuestionsResponse(
             questions=questions[:3],
@@ -1570,26 +1609,13 @@ class AINativeService:
         return get_paper_dir(paper_id, data_dir=self.data_dir) / "focus_map.json"
 
     @staticmethod
-    def _preview_active_zh(preview: dict[str, Any]) -> str | None:
-        if preview.get("active_zh_version") == "polished" and preview.get("polished_zh"):
-            return str(preview["polished_zh"])
-        draft = preview.get("draft_zh")
-        return str(draft) if draft else None
-
-    @classmethod
-    def _build_focus_catalog_entry_from_preview(cls, preview: dict[str, Any]) -> str:
-        zh = cls._preview_active_zh(preview)
-        raw_preview = _PH_TAG_RE.sub(" ", zh) if zh else str(preview.get("en_plain") or "")
-        text = re.sub(r"\s+", " ", raw_preview).strip()
+    def _build_focus_catalog_entry_from_preview(preview: dict[str, Any]) -> str:
+        # Use one language throughout, including when draft writes are still in progress.
+        text = " ".join(str(preview.get("en_plain") or "").split())
         if len(text) > FOCUS_PREVIEW_MAX_CHARS:
-            text = text[: FOCUS_PREVIEW_MAX_CHARS - 1].rstrip() + "…"
-        sec = str(
-            preview.get("section_title_zh")
-            or preview.get("section_title_en")
-            or preview.get("kind")
-            or ""
-        ).strip()[:60]
-        return f"[{preview['block_id']} | {sec}] {text}"
+            text = text[:FOCUS_PREVIEW_MAX_CHARS - 1].rstrip() + "…"
+        section = str(preview.get("section_title_en") or preview.get("kind") or "").strip()[:120]
+        return f"[{preview['block_id']} | {section}] {text}"
 
     @classmethod
     def _chunk_focus_previews(
@@ -1734,7 +1760,7 @@ class AINativeService:
     async def generate_focus_map(self, paper_id: str, *, force: bool = False) -> FocusMapResponse:
         lock = self._focus_locks.setdefault(paper_id, asyncio.Lock())
         async with lock:
-            with llm_priority(2, if_unset=True):
+            with llm_priority(2, if_unset=True), track_stage("focus"):
                 return await self._generate_focus_map_impl(paper_id, force=force)
 
     async def _generate_focus_map_impl(
@@ -1777,11 +1803,13 @@ class AINativeService:
 
         valid_block_ids = {pv["block_id"] for pv in previews}
         order_lookup = {pv["block_id"]: pv["order_index"] for pv in previews}
-        chunks = self._chunk_focus_previews(body_candidates, max_chunk_chars=FOCUS_CHUNK_MAX_CHARS)
-
+        source_paper = paper.model_copy(update={"title_zh": None, "abstract_zh": None})
         paper_summary_header = truncate_to_token_budget(
-            _format_paper_header(paper) + "\n\n" + _format_brief_and_overview(paper),
-            900,
+            _format_paper_header(source_paper) + "\n\n" + _format_brief_and_overview(paper),
+            4_000,
+        )
+        chunks = self._chunk_focus_previews(
+            body_candidates, max_chunk_chars=FOCUS_CHUNK_MAX_CHARS - len(paper_summary_header) - 1_000,
         )
 
         system_prompt = (
@@ -1819,12 +1847,12 @@ class AINativeService:
                 f"{catalog_text}"
             )
             async with sem:
-                raw_out, model_used = await self.llm.complete(
+                raw_out, model_used = require_complete(await self.llm.complete(
                     stage="companion",
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     max_tokens=FOCUS_OUTPUT_MAX_TOKENS,
-                )
+                ))
             if model_used:
                 models_used.append(model_used)
             chunk_valid_ids = {pv["block_id"] for pv in chunk_previews}
@@ -2156,7 +2184,7 @@ class AINativeService:
     async def generate_diagram(self, paper_id: str, *, force: bool = False) -> DiagramResponse:
         lock = self._diagram_locks.setdefault(paper_id, asyncio.Lock())
         async with lock:
-            with llm_priority(2, if_unset=True):
+            with llm_priority(2, if_unset=True), track_stage("diagram"):
                 return await self._generate_diagram_impl(paper_id, force=force)
 
     async def _generate_diagram_impl(
@@ -2205,21 +2233,48 @@ class AINativeService:
         valid_block_ids = {pv["block_id"] for pv in previews}
 
         user_prompt = f"## 论文章节、方法与实验证据\n\n{context_str}{guidance}"
-        for system_prompt in (_DIAGRAM_VISUAL_PROMPT, _DIAGRAM_MERMAID_FALLBACK_PROMPT):
-            raw_out, model_used = await self.llm.complete(
+        async def complete(prompt: str, context: str) -> tuple[str, str]:
+            return await self.llm.complete(
                 stage="companion",
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
+                system_prompt=prompt,
+                user_prompt=context,
                 max_tokens=DIAGRAM_OUTPUT_MAX_TOKENS,
                 prefer_stream=True,
             )
-            title, summary, mermaid, nodes, visual_html = self._parse_diagram_output(
-                raw_out, valid_block_ids
-            )
-            if mermaid or visual_html:
-                break
-        else:
-            # Do not fabricate or cache a missing or unsafe visualization.
+
+        def parse(completion: tuple[str, str]) -> tuple[str, str, str, list[DiagramNodeInfo], str]:
+            if getattr(completion, "finish_reason", None) == "length":
+                return "", "", "", [], ""
+            return self._parse_diagram_output(completion[0], valid_block_ids)
+
+        result = await complete(_DIAGRAM_VISUAL_PROMPT, user_prompt)
+        title, summary, mermaid, nodes, visual_html = parse(result)
+        model_used = result[1]
+        payload = _try_parse_json_payload(result[0])
+        needs_repair = isinstance(payload, dict) and bool(payload.get("visual_html"))
+        if not visual_html and not mermaid and (needs_repair or getattr(result, "finish_reason", None) == "length"):
+            logger.info("Interactive diagram requires repair for paper %s", paper_id)
+            try:
+                repaired = await complete(
+                    _DIAGRAM_VISUAL_PROMPT,
+                    user_prompt + "\n\n修复上一次输出。返回完整合法的 JSON 和可离线渲染的 SVG 或 Canvas，"
+                    "移除外部链接、网络请求和脚本中的不安全操作，保留论文证据和节点。\n\n" + result[0],
+                )
+                repaired_diagram = parse(repaired)
+                if repaired_diagram[4] or repaired_diagram[2]:
+                    title, summary, mermaid, nodes, visual_html = repaired_diagram
+                    model_used = repaired[1]
+            except (LLMAuthError, LLMConfigError):
+                raise
+            except LLMError as exc:
+                logger.warning("Interactive diagram repair failed for %s: %s", paper_id, exc)
+
+
+        if not (mermaid or visual_html):
+            fallback = await complete(_DIAGRAM_MERMAID_FALLBACK_PROMPT, user_prompt)
+            title, summary, mermaid, nodes, visual_html = parse(fallback)
+            model_used = fallback[1]
+        if not (mermaid or visual_html):
             return DiagramResponse(
                 paper_id=paper_id, summary=_NO_DIAGRAM_CONTENT_MSG, model_used=model_used or ""
             )
@@ -2571,13 +2626,12 @@ class AINativeService:
 
             used_full_text = False
 
-            # Full-Context-First: when library/selection is <= 8 papers and full paper text fits in
-            # slice_budget, inject the entire paper instead of tiny FTS fragments!
-            if (total_papers <= 8 or len(selected_ids) <= 8) and sub_remaining > 250:
+            # Use the whole source when it fits in this paper’s share of the budget.
+            if sub_remaining > 250:
                 all_blocks = await self.db.list_blocks(pid)
                 if all_blocks:
                     full_text, fits_full, included_blocks = await asyncio.to_thread(
-                        assemble_full_paper_text, all_blocks, max_tokens=sub_remaining - 40,
+                        assemble_full_paper_text, all_blocks, max_tokens=sub_remaining - 40, bilingual=False,
                     )
                     if fits_full and full_text:
                         sub_parts.append("=== 论文完整正文 ===\n" + full_text)
@@ -2595,6 +2649,14 @@ class AINativeService:
                                 blk.section_title or None,
                                 real_excerpt,
                             )
+
+                if not used_full_text and not any(block.translatable for block in all_blocks):
+                    excerpt = truncate_to_token_budget(await _read_origin_pdf_excerpt(paper), sub_remaining - 40)
+                    if excerpt:
+                        sub_parts.append("=== 原版 PDF 正文摘录（无块级 ID）===\n" + excerpt)
+                        overview_excerpt = _clean_short_line(excerpt, max_chars=180)
+                        overview_section = "原版 PDF 正文"
+                        used_full_text = True
 
             # Overflow fallback: inject top matched FTS hit blocks + lead blocks strictly within slice_budget
             if not used_full_text and candidate_hit_bids and sub_remaining > 180:
@@ -2671,12 +2733,12 @@ class AINativeService:
         prompt_parts.append(f"## 用户跨库问题\n\n{question_clipped}")
         user_prompt = "\n\n".join(prompt_parts)
 
-        raw_out, model_used = await self.llm.complete(
+        raw_out, model_used = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             max_tokens=OMNI_ASK_OUTPUT_MAX_TOKENS,
-        )
+        ))
         answer_md, raw_cites, followups = self._parse_ask_library_output(raw_out)
 
         # Strictly enforce post-pruning allowed_evidence; NEVER fabricate fallback citations when LLM cites none

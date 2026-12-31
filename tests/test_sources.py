@@ -33,7 +33,11 @@ from backend.sources import (
     resolve_input,
 )
 from backend.sources.integrity import TEX_PDF_SAME_VERSION
-from backend.sources.resolver import extract_pdf_metadata, is_high_confidence_paper_match, resolved_to_dict
+from backend.sources.resolver import (
+    extract_pdf_metadata,
+    is_high_confidence_paper_match,
+    resolved_to_dict,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers & Offline Fixtures
@@ -1311,7 +1315,7 @@ def test_generic_html_direct_container_text_mixed_figcaption_table_caption_and_u
     trans_texts = [b.en_text for b in translatable]
 
     # 1. Direct container text before & after <p> preserved in DOM order; comments excluded
-    assert any("Direct lead-in prose inside a div container with emphasis." in t for t in trans_texts)
+    assert any("Direct lead-in prose inside a div container with *emphasis*." in t for t in trans_texts)
     assert any("Trailing container note after paragraphs." in t for t in trans_texts)
     assert not any("comment must never become text" in b.en_text or "comment must never become text" in b.en_plain for b in blocks)
 
@@ -1331,7 +1335,7 @@ def test_generic_html_direct_container_text_mixed_figcaption_table_caption_and_u
     # 3. Mixed <figcaption> preserves prefix, <p> body, and trailing note in DOM order
     caption_blocks = [b for b in translatable if b.kind == "caption"]
     cap_texts = [b.en_text for b in caption_blocks]
-    idx_c1 = next(i for i, t in enumerate(cap_texts) if "Figure 1: Pipeline overview" in t)
+    idx_c1 = next(i for i, t in enumerate(cap_texts) if "Figure 1: **Pipeline overview**" in t)
     idx_c2 = next(i for i, t in enumerate(cap_texts) if "Detailed flow across encoder" in t)
     idx_c3 = next(i for i, t in enumerate(cap_texts) if "Additional caption suffix" in t)
     assert idx_c1 < idx_c2 < idx_c3
@@ -1581,3 +1585,183 @@ def test_fallback_h1_never_truncates_preceding_headings_abstract_or_body() -> No
     assert any("experimental setup" in t for t in texts2)
     assert any("memory footprint" in t for t in texts2)
     assert not any(b.kind == "title" and "Related Articles" in b.en_plain for b in blocks2)
+
+
+def test_sanitize_svg_bytes_lxml_allowlist_and_xxe_hardening() -> None:
+    from backend.sources.fetcher import _sanitize_svg_bytes
+
+    dirty_svg = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<?xml-stylesheet type="text/xsl" href="https://evil.example/x.xsl"?>'
+        b'<!DOCTYPE svg SYSTEM "https://evil.example/svg.dtd">'
+        b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+        b' viewBox="0 0 100 100" onload="alert(1)">'
+        b'<!-- secret comment -->'
+        b'<script>alert("xss")</script>'
+        b'<foreignObject><div><img src="https://evil.example/leak.png"/></div></foreignObject>'
+        b'<style>@import url(https://evil.example/s.css);</style>'
+        b'<a href="javascript:alert(2)"><text>bad</text></a>'
+        b'<defs><linearGradient id="g1"><stop offset="0%" stop-color="#000"/></linearGradient>'
+        b'<rect id="box" width="10" height="10" fill="url(#g1)"/></defs>'
+        b'<use id="local-use" href="#box" onclick="evil()"/>'
+        b'<use id="ext-use" href="https://evil.example/sprites.svg#x" xlink:href="javascript:alert(3)"/>'
+        b'<image id="ext-img" href="https://evil.example/p.png" xlink:href="data:image/svg+xml;base64,PHN2Zz4="/>'
+        b'<path id="safe-path" d="M0 0 L10 10" stroke="url(#g1)" style="fill: url(https://evil.example/t)"/>'
+        b'</svg>'
+    )
+    cleaned = _sanitize_svg_bytes(dirty_svg)
+    text = cleaned.decode("utf-8")
+    for forbidden in (
+        "DOCTYPE",
+        "xml-stylesheet",
+        "secret comment",
+        "<script",
+        "foreignObject",
+        "<style",
+        "onload",
+        "onclick",
+        "javascript:",
+        "data:image",
+        "evil.example",
+    ):
+        assert forbidden.lower() not in text.lower(), f"Forbidden token survived: {forbidden}"
+
+    assert 'href="#box"' in text
+    assert 'fill="url(#g1)"' in text
+    assert 'stroke="url(#g1)"' in text
+    assert 'viewBox="0 0 100 100"' in text
+
+    # Internal DTD entity definitions (XXE / billion laughs) MUST be rejected
+    xxe_svg = b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg><text>&xxe;</text></svg>'
+    with pytest.raises(ValueError):
+        _sanitize_svg_bytes(xxe_svg)
+
+    # Non-SVG root or malformed XML MUST be rejected
+    with pytest.raises(ValueError):
+        _sanitize_svg_bytes(b"<html><body><svg/></body></html>")
+    with pytest.raises(ValueError):
+        _sanitize_svg_bytes(b"<svg><unclosed></svg>")
+
+
+def test_dom_preserves_emphasis_links_and_media_across_nested_display_math() -> None:
+    html = """
+    <article><h1><strong>A paper title</strong></h1>
+      <div class="ltx_abstract"><p>We use <em>an independent sample</em>.</p></div>
+      <h2><span class="ltx_font_bold">Results</span></h2>
+      <ul><li>Measure <span class="ltx_font_bold">peak throughput</span>.</li></ul>
+      <p>Read <a href="https://paper.example/method"><span class="ltx_font_italic">the setup guide</span></a>
+      before running <code><b>run()</b></code>. The result is <b>significant</b> and <i>reproducible</i>.</p>
+      <p><span><img src="left.png"/><span><math display="block"><mi>x</mi></math></span><img src="right.png"/></span></p>
+      <figure><img src="plot.png"/><figcaption>Plot of <strong>measured latency</strong>.</figcaption></figure>
+    </article>
+    """
+    blocks, _, report = extract_blocks_and_quality("pap_emphasis", html, source_kind="arxiv_html")
+    assert report.passed
+    assert next(b for b in blocks if b.kind == "title").en_text == "A paper title"
+    assert next(b for b in blocks if b.kind == "heading").en_text == "Results"
+    assert "*an independent sample*" in next(b.en_text for b in blocks if b.kind == "abstract")
+    assert "**peak throughput**" in next(b.en_text for b in blocks if b.kind == "list_item")
+    assert "**measured latency**" in next(b.en_text for b in blocks if b.kind == "caption")
+    prose = next(b for b in blocks if "setup guide" in b.en_plain)
+    assert "*the setup guide*" in prose.en_text and '<a href="https://paper.example/method">' in prose.en_html
+    assert "**significant**" in prose.en_text and "*reproducible*" in prose.en_text
+    assert "**" not in prose.en_plain and [p.kind for p in prose.placeholders] == ["code"]
+    body = [b for b in blocks if any(token in b.en_html for token in ("left.png", "<math", "right.png"))]
+    assert len(body) == 3 and all(not b.translatable for b in body)
+    assert "left.png" in body[0].en_html and "<math" in body[1].en_html and "right.png" in body[2].en_html
+
+
+def test_modular_tex_root_and_archive_cache_track_file_revision(tmp_path: Path, monkeypatch) -> None:
+    from backend.sources import tex_engine
+
+    archive = tmp_path / "source.tar.gz"
+    figure = br"\begin{figure}\includegraphics{plot.pdf}\caption{Results}\end{figure}"
+    content = {
+        "release/paper-v3.tex": br"\input{header}\input{body}\end{document}",
+        "release/header.tex": br"\documentclass{article}\title{Primary Paper}\begin{document}",
+        "release/body.tex": br"\section{Methods}\footnote{Source note.}" + figure,
+        "release/plot.pdf": b"%PDF-1.7",
+        "supplement.tex": (
+            br"\documentclass{article}\title{Supplement}\begin{document}\section{Additional details}"
+            + b" Extra numerical details." * 600
+            + br"\end{document}"
+        ),
+    }
+    _make_tar_gz(archive, content)
+    real_gzip = tex_engine.gzip.GzipFile
+    reads = 0
+
+    def gzip_open(*args, **kwargs):
+        nonlocal reads
+        if kwargs.get("mode") == "rb":
+            reads += 1
+        return real_gzip(*args, **kwargs)
+
+    monkeypatch.setattr(tex_engine.gzip, "GzipFile", gzip_open)
+    ctx = extract_tex_context(archive)
+    assert "Primary Paper" in ctx.full_text and "Additional details" not in ctx.full_text
+    assert tex_engine.extract_tex_structure(archive) == ({"figure": 1, "table": 0}, 1)
+    assert tex_engine.extract_tex_footnotes(archive)[0].body == "Source note."
+    assert len(tex_engine.extract_standalone_tex_figures(archive)) == 1
+    ctx.section_titles.clear()
+    assert extract_tex_context(archive).section_titles == ["Methods"]
+    assert reads == 1
+
+    _make_tar_gz(archive, {**content, "release/body.tex": br"\section{Updated Results}" + figure})
+    assert extract_tex_context(archive).section_titles == ["Updated Results"]
+    assert reads == 2
+
+
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_tex_prescan_preserves_tables_until_budget_is_exceeded(tmp_path: Path, over_budget: bool) -> None:
+    path = tmp_path / "paper.tex"
+    table = "\\begin{tabular}{llll}\n" + ("Ablation & 0.82 & 1.21 & 4.50 \\\\\n" * 90) + "\\end{tabular}"
+    gap = "x" * (PRESCAN_MAX_CHARS - 500) if over_budget else "A short description."
+    path.write_text(f"\\documentclass{{article}}\\begin{{document}}{gap}\n{table}\\end{{document}}")
+    ctx = extract_tex_context(path)
+    assert table in ctx.full_text
+    assert ("Ablation & 0.82" in ctx.prescan_excerpt) is not over_budget
+    assert ("[Tabular data omitted]" in ctx.prescan_excerpt) is over_budget
+    assert len(ctx.prescan_excerpt) <= PRESCAN_MAX_CHARS
+
+
+@pytest.mark.parametrize("metadata", ["LaTeX Template", "Untitled", "release_candidate", "An Unrelated Exported Title"])
+def test_pdf_title_prefers_page_layout_over_stale_metadata(tmp_path: Path, metadata: str) -> None:
+    path = tmp_path / "release_candidate.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((70, 110), "Reliable Measurements Across Devices", fontsize=22)
+        page.insert_text((75, 146), "Ada Researcher, Ben Author", fontsize=11)
+        page.insert_text((72, 190), "Abstract", fontsize=14)
+        doc.set_metadata({"title": metadata})
+        doc.save(path)
+    assert extract_pdf_metadata(path)["title"] == "Reliable Measurements Across Devices"
+
+
+async def test_resolver_overlaps_independent_lookups_and_recovers_after_error(monkeypatch) -> None:
+    from backend.sources import resolver
+
+    started = set()
+    all_started = asyncio.Event()
+
+    async def response(name: str):
+        started.add(name)
+        if len(started) == 4:
+            all_started.set()
+        await all_started.wait()
+        if name == "arxiv":
+            raise RuntimeError("arXiv title lookup unavailable")
+        if name == "s2_title":
+            return {"arxiv_id": "2501.00001"}
+        return None
+
+    for name, function in (("arxiv", "search_arxiv_by_title"), ("s2_doi", "query_semantic_scholar_by_doi"),
+                           ("s2_title", "query_semantic_scholar_by_title"), ("crossref", "query_crossref_doi")):
+        monkeypatch.setattr(resolver, function, lambda *args, lookup=name, **kwargs: response(lookup))
+    title, authors = "Reliable Measurements Across Devices", ["Ada Researcher"]
+    expected = {"title": title, "authors": authors, "arxiv_id": "2501.00001"}
+    monkeypatch.setattr(resolver, "query_arxiv_by_id", AsyncMock(return_value=expected))
+    found = await asyncio.wait_for(resolver._match_non_arxiv_to_arxiv(
+        title=title, authors=authors, doi_hint="10.1234/paper", pdf_metadata={"byline_authors": authors},
+    ), 3)
+    assert found == expected

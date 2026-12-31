@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import sqlite3
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock
 import pymupdf
 import pytest
 from bs4 import BeautifulSoup
+from PIL import Image
 from pydantic import ValidationError
 
 from backend.config import get_paper_assets_dir
@@ -736,7 +738,7 @@ async def test_front_matter_cleanup_removes_decorative_link_blocks_and_flagged_m
     review = await verify_front_matter(
         SimpleNamespace(complete=complete), _paper(), blocks, pdf_path=pdf, data_dir=tmp_path, force=True,
     )
-    assert review.drop == {"table", "paragraph", "icon_only", "zero", "dagger", "star"}
+    assert review.drop == {"table", "paragraph", "icon_only", "code", "zero", "dagger", "star"}
     assert not review.untranslated
 
 
@@ -1069,10 +1071,11 @@ async def test_html_page_one_verification_grounds_links_and_is_idempotent(
         assert hero.dom_attrs["data-hero-visual"] == "true"
         image = BeautifulSoup(hero.en_html, "lxml").select_one("img.pf-pdf-crop-img")
         assert image and image["alt"] == "Paper overview illustration"
-        asset = get_paper_assets_dir(paper.id, data_dir=tmp_path) / "pdf_hero_p1.png"
-        png = asset.read_bytes()
-        pix = pymupdf.Pixmap(png)
-        assert 1000 < pix.width < 1200 and 350 < pix.height < 450
+        asset = get_paper_assets_dir(paper.id, data_dir=tmp_path) / "pdf_hero_p1.webp"
+        img_bytes = asset.read_bytes()
+        assert img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP"
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            assert 1000 < img.width < 1200 and 350 < img.height < 450
         assert [b.order_index for b in stored] == list(range(len(stored)))
         emitted.assert_awaited_once()
         assert emitted.await_args.args[0].event == "resync"
@@ -1082,7 +1085,7 @@ async def test_html_page_one_verification_grounds_links_and_is_idempotent(
         await pipeline.refresh_structure(paper.id, force=True)
         assert (await db.get_paper(paper.id)).front_matter == matter
         assert await db.list_blocks(paper.id) == stored
-        assert asset.read_bytes() == png
+        assert asset.read_bytes() == img_bytes
 
         complete.side_effect = RuntimeError("Offline vision provider")
         await pipeline.refresh_structure(paper.id, force=True)
@@ -1317,7 +1320,7 @@ async def test_visual_audit_skips_clean_prose_caps_pages_and_preserves_on_error(
     complete.assert_not_awaited()
     pdf = _make_pdf(tmp_path / "many.pdf", captions=[f"Table {n} | Independent trial scores" for n in range(1, 9)])
     assert await audit_html_visuals(llm, PAPER, blocks, pdf) == (blocks, {})
-    assert complete.await_count == 6
+    assert complete.await_count == 8
 
 
 async def test_visual_audit_stops_after_vision_probe_is_rejected(tmp_path: Path) -> None:
@@ -1399,7 +1402,7 @@ def test_hero_recovery_ignores_masthead_and_author_badges(tmp_path: Path) -> Non
     """)
     assert "pf-masthead-emblem" in blocks[0].dom_attrs["class"].split()
     recovered, assets = recover_hero(PAPER, blocks, pdf, [100, 315, 900, 520])
-    assert list(assets) == ["pdf_hero_p1.png"]
+    assert list(assets) == ["pdf_hero_p1.webp"]
     hero = next(block for block in recovered if block.dom_attrs.get("data-hero-visual") == "true")
     assert BeautifulSoup(hero.en_html, "lxml").select_one("img.pf-pdf-crop-img") is not None
 
@@ -1416,3 +1419,94 @@ def test_hero_invalid_boxes_and_existing_figure_prevent_insertion(tmp_path: Path
         <figure><img src="/api/papers/{PAPER}/assets/already.png"></figure><h2>Results</h2>
     """)
     assert recover_hero(PAPER, with_figure, path, [100, 250, 900, 530]) == (with_figure, {})
+
+
+def test_front_matter_accepts_public_scan_links_and_reconciles_wraps() -> None:
+    value = {"links": [
+        {"url": "https://project.example.org/very-\nlong", "kind": "project"},
+        {"url": " ada@paper.example.org ", "kind": "email"},
+        {"url": "http://127.0.0.1/private", "kind": "other"},
+        {"url": "javascript:alert(1)", "kind": "other"},
+    ]}
+    scanned = ground_front_matter(value, PageOneEvidence(), [], arxiv_id=None)
+    assert scanned and {link.url for link in scanned.links} == {
+        "https://project.example.org/very-long", "mailto:ada@paper.example.org",
+    }
+    annotated = ground_front_matter(value, PageOneEvidence(annotations=(
+        "http://project.example.org/verylong", "mailto:ada@paper.example.org",
+    )), [], arxiv_id=None)
+    assert annotated and {link.url for link in annotated.links} == {
+        "http://project.example.org/verylong", "mailto:ada@paper.example.org",
+    }
+
+    wrapped = ground_front_matter(
+        {"links": [{"url": "https://project.example.org/verylong", "kind": "project"}]},
+        PageOneEvidence(text="Project page: http://project.example.org/very-\nlong"), [], arxiv_id=None,
+    )
+    assert wrapped and "https://project.example.org/verylong" in {link.url for link in wrapped.links}
+
+
+def test_explicit_masthead_cleanup_covers_code_org_and_footnote_ref() -> None:
+    matter = ground_front_matter({
+        "affiliations": [{"id": "openai", "name": "OpenAI"}],
+        "links": [{"url": "mailto:ada@paper.example.org", "kind": "email"}],
+    }, PageOneEvidence(), [], arxiv_id=None)
+    blocks, _, _ = _html(
+        '<p>OpenAI<a href="#fn1"><sup>1</sup></a></p>'
+        '<p><code>ada@paper.example.org</code></p><h2>Introduction</h2>',
+    )
+    metadata_blocks = [block for block in blocks if "OpenAI" in block.en_plain or "@" in block.en_plain]
+    assert len(metadata_blocks) == 2
+    assert all(_metadata_covers(block, matter, allow_markers=True) for block in metadata_blocks)
+
+
+async def test_visual_audit_uses_next_slot_while_another_page_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.sources import visual_audit
+
+    monkeypatch.setattr(visual_audit, "_AUDIT_CONCURRENCY", 2)
+    pdf = _make_pdf(tmp_path / "many.pdf", captions=[f"Figure {n}: Trial scores" for n in range(1, 5)])
+    blocks, _, _ = _html(f"<h2>Results</h2><p>{BODY}</p>")
+    fourth_started = asyncio.Event()
+    active = peak = 0
+
+    async def complete(**kwargs):
+        nonlocal active, peak
+        page = json.loads(kwargs["user_prompt"])["page"]
+        active += 1
+        peak = max(active, peak)
+        try:
+            if page == 2:
+                await fourth_started.wait()
+            elif page == 4:
+                fourth_started.set()
+            return _result({"visuals": []})
+        finally:
+            active -= 1
+
+    audited = await asyncio.wait_for(audit_html_visuals(SimpleNamespace(complete=complete), PAPER, blocks, pdf), 5)
+    assert audited == (blocks, {}) and fourth_started.is_set() and peak == 2
+
+
+@pytest.mark.parametrize("count", [5, 13])
+def test_visual_audit_table_coverage_uses_rotated_clips_and_partial_overlap(tmp_path: Path, count: int) -> None:
+    from collections import Counter
+
+    from backend.sources.visual_audit import (
+        _has_complete_table_crop,
+        _render_audit_page,
+    )
+
+    words = [f"token{n:02d}" for n in range(count)]
+    path = tmp_path / "table.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=600)
+        page.set_rotation(90)
+        page.insert_text(pymupdf.Point(45, 120) * page.derotation_matrix, " ".join(words[:-1]), rotate=90)
+        page.insert_text(pymupdf.Point(45, 220) * page.derotation_matrix, " ".join(words), rotate=90)
+        doc.save(path)
+    assert _has_complete_table_crop(path, 1, [60, 250, 950, 325], Counter(words))
+    assert not _has_complete_table_crop(path, 1, [60, 250, 180, 325], Counter(words))
+    pixmap = pymupdf.Pixmap(_render_audit_page(path, 1))
+    assert pixmap.width == 1800

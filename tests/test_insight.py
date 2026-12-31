@@ -312,7 +312,7 @@ async def test_generate_insight_uses_media_and_resolves_every_anchor_surface(db:
         en_html='<a href="https://gitlab.com/team/project">Source code</a>', en_text="Source code",
     ))
     await db.replace_paper_blocks(paper.id, blocks)
-    legacy, _, _ = assemble_full_paper_text(blocks, max_tokens=8_000)
+    legacy, _, _ = assemble_full_paper_text(blocks, max_tokens=8_000, include_passthrough=False)
     expanded, fit, included = assemble_full_paper_text(blocks, max_tokens=8_000, include_passthrough=True)
     assert "Changed | 36" not in legacy and "x = y + 1" not in legacy
     assert fit and {"b_0004", "b_0005"} <= {b.block_id for b in included}
@@ -389,11 +389,13 @@ async def test_insight_retries_only_once_and_preserves_good_cache(db: Database) 
     blog, insight = await service.generate_insight(paper.id)
     assert blog == "Usable digest" and insight is not None and complete.await_count == 2
     first_prompt, repair_prompt = [call.kwargs["user_prompt"] for call in complete.await_args_list]
-    assert paper.abstract_en in first_prompt and paper.abstract_en not in repair_prompt
+    assert paper.abstract_en in first_prompt and paper.abstract_en in repair_prompt and "被截断" in repair_prompt
     assert await service.generate_insight(paper.id) == (blog, insight)
     with pytest.raises(LLMError, match="结构化解读生成中断或格式异常，请稍后重试"):
         await service.generate_insight(paper.id, force=True)
     assert complete.await_count == 4
+    malformed_repair_prompt = complete.await_args_list[3].kwargs["user_prompt"]
+    assert paper.abstract_en not in malformed_repair_prompt and "只修复下面这份输出" in malformed_repair_prompt
     saved = await db.get_paper(paper.id)
     assert (saved.blog_md, saved.insight) == (blog, insight)
 

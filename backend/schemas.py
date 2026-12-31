@@ -123,6 +123,8 @@ SSEEventType = Literal[
     "focus_ready",
     "diagram_ready",
     "blog_ready",
+    "insight_ready",
+    "dual_pdf_ready",
     "paper_ready",
     "paper_failed",
     "resync",
@@ -228,6 +230,7 @@ class QualityReport(BaseModel):
     assets_saved: int = 0
     assets_failed: int = 0
     issues: list[QualityIssue] = Field(default_factory=list)
+    usage_summary: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +246,7 @@ class BriefTerm(BaseModel):
 
 
 class TranslationBrief(BaseModel):
-    """Compact whole-paper context (summary_zh <= 600 chars) injected into Stages 3 & 4."""
+    """Whole-paper context used for translation and polish."""
 
     domain: str = "General"
     one_line_summary_zh: str = ""
@@ -253,6 +256,7 @@ class TranslationBrief(BaseModel):
     tex_macros: dict[str, str] = Field(default_factory=dict)
     suggested_tags: list[str] = Field(default_factory=list)
     suggested_questions: list[str] = Field(default_factory=list)
+    organization_reviewed: bool = False
 
 
 class PaperOverview(BaseModel):
@@ -753,6 +757,46 @@ class GlossaryTerm(BaseModel):
 _CommunityURL = Annotated[str, AfterValidator(validate_community_url)]
 
 
+def mask_api_key(key: str) -> str | None:
+    """Return a non-reversible masked preview of a configured API key, or None if empty."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return None
+    if len(cleaned) >= 10:
+        return f"{cleaned[:3]}••••{cleaned[-4:]}"
+    return "••••"
+
+
+class PublicSettings(BaseModel):
+    """HTTP-safe projection of `Settings` that never exposes plaintext `api_key`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    base_url: str = DEFAULT_LLM_BASE_URL
+    api_key_configured: bool = False
+    api_key_preview: str | None = None
+    default_model: str = DEFAULT_MODEL
+    prescan_model: str = ""
+    translate_model: str = ""
+    polish_model: str = ""
+    companion_model: str = ""
+    fallback_model: str = ""
+    community_source_url: _CommunityURL = Field(
+        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_SOURCE_URL", config.OFFICIAL_COMMUNITY_SOURCE_URL),
+        validate_default=True,
+    )
+    community_gateway_url: _CommunityURL = Field(
+        default_factory=lambda: os.environ.get("PAPERFLOW_COMMUNITY_GATEWAY_URL", config.OFFICIAL_COMMUNITY_GATEWAY_URL),
+        validate_default=True,
+    )
+    paper_concurrency: int = Field(default=DEFAULT_PAPER_CONCURRENCY, ge=1, le=8)
+    llm_concurrency: int = Field(default=DEFAULT_LLM_CONCURRENCY, ge=1, le=24)
+    theme: ThemeMode = "system"
+    enabled_glossary_categories: list[GlossaryCategory] = Field(
+        default_factory=lambda: ["LLM", "Agent", "Infra", "RecSys", "Custom"]
+    )
+
+
 class Settings(BaseModel):
     """Runtime settings and per-stage LLM model choices persisted in SQLite."""
 
@@ -791,6 +835,15 @@ class Settings(BaseModel):
         }
         chosen = stage_map[stage].strip()
         return chosen if chosen else self.default_model.strip()
+
+    def to_public(self) -> PublicSettings:
+        """Convert to HTTP-safe `PublicSettings` without exposing plaintext `api_key`."""
+        preview = mask_api_key(self.api_key)
+        return PublicSettings(
+            **self.model_dump(exclude={"api_key"}),
+            api_key_configured=preview is not None,
+            api_key_preview=preview,
+        )
 
 
 def _validate_model_base_url(value: str) -> str:
@@ -1045,7 +1098,7 @@ class HealthResponse(BaseModel):
 class BootstrapResponse(BaseModel):
     client_token: str
     version: str
-    settings: Settings
+    settings: PublicSettings
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1204,7 @@ class AskLibraryResponse(BaseModel):
 
 class ModelTestRequest(BaseModel):
     base_url: _ModelBaseURL = Field(min_length=1, max_length=2048)
-    api_key: str = Field(default="", max_length=2048)
+    api_key: str | None = Field(default=None, max_length=2048)
 
 
 # ---------------------------------------------------------------------------

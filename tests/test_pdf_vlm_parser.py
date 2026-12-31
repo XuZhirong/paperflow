@@ -21,6 +21,7 @@ import pymupdf
 import pytest
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
+from PIL import Image
 
 from backend import sources
 from backend.config import get_paper_assets_dir, get_paper_dir
@@ -240,7 +241,7 @@ async def test_scheduler_screens_once_before_vlm_and_babeldoc(
 
 
 @pytest.mark.parametrize(("scan", "ocr"), [(False, False), (True, False), (True, True)])
-async def test_page_text_anchor_is_only_used_for_reliable_digital_pages(
+async def test_page_text_anchor_keeps_reliable_text_with_or_without_a_background(
     tmp_path: Path, scan: bool, ocr: bool,
 ) -> None:
     path = _pdf(tmp_path / "origin.pdf", scan=scan, ocr=ocr)
@@ -252,18 +253,18 @@ async def test_page_text_anchor_is_only_used_for_reliable_digital_pages(
     )
     assert not parsed.failure_reason
     call = complete.await_args.kwargs
-    assert ("numeric verification only" in _prompt(call)) is not scan
-    assert (BEFORE[:60] in _prompt(call)) is not scan
+    assert ("numeric verification only" in _prompt(call)) is (not scan or ocr)
+    assert (BEFORE[:60] in _prompt(call)) is (not scan or ocr)
     pix = _jpeg(call)
-    assert 1500 <= max(pix.width, pix.height) <= 1600
+    assert max(pix.width, pix.height) == 2048
     progress.assert_awaited_once_with(1, 1)
     assert [b.en_plain for b in parsed.blocks] == [BEFORE, AFTER]
 
 
 def test_text_anchor_quality_rejects_corrupt_control_and_private_use_characters() -> None:
     for text in ("short", "a" * 98 + "\ufffd" * 2, "a" * 97 + "\ue000" * 3, "a" * 89 + "\x01" * 11):
-        assert pdf_vlm_parser._text_anchor(text, full_page_image=False) == ""
-    assert pdf_vlm_parser._text_anchor("a" * 99 + "\ufffd", full_page_image=False)
+        assert pdf_vlm_parser._text_anchor(text) == ""
+    assert pdf_vlm_parser._text_anchor("a" * 99 + "\ufffd")
 
 
 def test_pdf_vlm_skips_printed_contents_and_linkifies_bibliography(tmp_path: Path) -> None:
@@ -469,7 +470,7 @@ async def test_first_page_emblem_is_optional_and_does_not_count_as_a_figure(
     assert parsed.toc[0].first_block_id == next(b.block_id for b in parsed.blocks if b.kind == "abstract")
     assert verify_cross_source_integrity(PAPER, parsed.blocks, origin_pdf_path=path, data_dir=tmp_path) == []
     icon_url = find_paper_emblem(PAPER, parsed.blocks, data_dir=tmp_path)
-    asset = get_paper_assets_dir(PAPER, data_dir=tmp_path) / "pdf_vlm_emblem.png"
+    asset = get_paper_assets_dir(PAPER, data_dir=tmp_path) / "pdf_vlm_emblem.webp"
     if emblem_case != "valid":
         assert parsed.blocks[0].kind == "title"
         assert icon_url is None and not asset.exists()
@@ -479,8 +480,9 @@ async def test_first_page_emblem_is_optional_and_does_not_count_as_a_figure(
     assert title.kind == "title" and emblem.order_index < title.order_index
     assert emblem.kind == "passthrough" and not emblem.translatable and emblem.dom_tag == "div"
     assert emblem.dom_attrs == {"class": "pf-masthead-emblem", "visual_source": "vlm_crop"}
-    assert icon_url and re.fullmatch(rf"/api/papers/{PAPER}/assets/pdf_vlm_emblem\.png\?v=[0-9a-f]{{8}}", icon_url)
-    assert asset.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") and icon_url in emblem.en_html
+    assert icon_url and re.fullmatch(rf"/api/papers/{PAPER}/assets/pdf_vlm_emblem\.webp\?v=[0-9a-f]{{8}}", icon_url)
+    emblem_bytes = asset.read_bytes()
+    assert emblem_bytes[:4] == b"RIFF" and emblem_bytes[8:12] == b"WEBP" and icon_url in emblem.en_html
 
     # If the actual figure is missing, the emblem must not hide the deficit in the audit.
     without_figure = [b for b in parsed.blocks if b.dom_tag != "figure" and b.kind != "caption"]
@@ -513,7 +515,7 @@ async def test_table_parser_escapes_cells_and_rejects_bare_html(tmp_path: Path) 
     table = parsed.blocks[-1]
     soup = BeautifulSoup(table.en_html, "lxml")
     assert soup.select_one("div.pf-scroll-x > table.ltx_tabular tbody")
-    assert soup.select_one(".pf-math")["data-latex"] == "a|b"
+    assert soup.select_one(".pf-math")["data-latex"] == r"a\|b"
     assert soup.find("img") is None and soup.find("a") is None
     assert "&lt;img" in table.en_html and "x &lt; 4" in table.en_html
     assert table.en_plain.splitlines()[0] == "Method | Score"
@@ -589,17 +591,17 @@ async def test_pixmap_lock_keeps_onnx_and_http_outside_and_preserves_offset_crop
     assert sorted(requests) == ["1", "2", "3"] and requests[0] == "1"
     assert inference.call_count == 3
     assert accesses["samples_mv"] >= 7 and accesses["width"] >= 7 and accesses["height"] >= 7
-    assert accesses["jpeg"] == 3 and accesses["png"] == 1
+    assert accesses["jpeg"] == 3 and accesses["png"] == 0
     figure = next(b for b in parsed.blocks if b.dom_attrs.get("visual_source") == "vlm_crop")
     assert figure.dom_attrs["visual_source"] == "vlm_crop" and figure.en_plain == CAPTION
     asset = get_paper_assets_dir(PAPER, data_dir=tmp_path) / figure.dom_attrs["visual_asset"]
-    assert asset.name == "pdf_vlm_p1_v1.png"
-    with PYMUPDF_LOCK:
-        png = pymupdf.Pixmap(asset)
-        assert 745 <= png.width <= 800 and 200 < png.height < 270
-        assert png.pixel(50, 50)[0] > png.pixel(50, 50)[1]
-        assert png.pixel(png.width - 50, 50)[1] > png.pixel(png.width - 50, 50)[0]
-        del png
+    assert asset.name == "pdf_vlm_p1_v1.webp"
+    with Image.open(asset) as img:
+        assert 745 <= img.width <= 800 and 200 < img.height < 270
+        left_px = img.getpixel((50, 50))
+        right_px = img.getpixel((img.width - 50, 50))
+        assert left_px[0] > left_px[1]
+        assert right_px[1] > right_px[0]
     assert pdf_vlm_parser._bbox_rect([100, 200, 900, 800], pymupdf.Rect(30, 70, 430, 570)) == (
         pymupdf.Rect(70, 170, 390, 470)
     )
@@ -677,7 +679,7 @@ async def test_transient_error_survives_text_only_fallback_and_pinned_model_neve
     assert [call.args for call in backoff.call_args_list] == [(i,) for i in range(retries)]
     if status == 429:
         assert [call.kwargs["retry_after"] for call in backoff.call_args_list] == [2, 2]
-    assert requests == (["pinned-vision"] * 3 if pinned else ["vision"] * (1 + retries) + ["text"])
+    assert requests == (["pinned-vision"] * 3 if pinned else ["vision"] * (1 + retries) + ["text", "text"])
 
 
 @pytest.mark.parametrize("malformed", ['{"elements":[', '{"elements":[]}'])
@@ -738,7 +740,7 @@ async def test_blank_visual_crop_retries_the_page_before_publishing(tmp_path: Pa
         PAPER, path, llm_client=SimpleNamespace(complete=complete), settings=Settings(), data_dir=tmp_path,
     )
     assert not parsed.failure_reason and complete.await_count == 2
-    assert len(list(get_paper_assets_dir(PAPER, data_dir=tmp_path).glob("*.png"))) == 1
+    assert len(list(get_paper_assets_dir(PAPER, data_dir=tmp_path).glob("*.webp"))) == 1
 
 
 @pytest.mark.parametrize("configured", [2, 12])
@@ -759,7 +761,7 @@ async def test_concurrency_is_bounded_after_the_probe(tmp_path: Path, configured
             progress.assert_any_await(1, 8)
             active += 1
             peak = max(peak, active)
-            if active == min(configured, 6):
+            if active == min(configured, 7):
                 release.set()
             try:
                 await release.wait()
@@ -772,7 +774,7 @@ async def test_concurrency_is_bounded_after_the_probe(tmp_path: Path, configured
         settings=Settings(llm_concurrency=configured), data_dir=tmp_path, on_progress=progress,
     ), 10)
     assert not result.failure_reason and seen[0] == 1 and sorted(seen) == list(range(1, 9))
-    assert peak == min(configured, 6)
+    assert peak == min(configured, 7)
     assert [call.args for call in progress.await_args_list] == [(done, 8) for done in range(1, 9)]
 
 
@@ -885,7 +887,7 @@ async def test_page_limit_and_cancel_first_page_probe(tmp_path: Path) -> None:
     complete = AsyncMock()
     llm = SimpleNamespace(complete=complete)
     result = await parse_pdf_with_vlm(PAPER, huge, llm_client=llm, settings=Settings())
-    assert result.failure_reason and "81 pages" in result.failure_reason
+    assert result.failure_reason and "201 pages (supported: 1-200)" in result.failure_reason
     complete.assert_not_called()
 
     entered = asyncio.Event()
@@ -1117,17 +1119,54 @@ def test_rebuilt_targets_keep_nested_cross_references_inside_media_without_dupli
     assert wrapper_id is None or f'id="{wrapper_id}"' in rebuilt.en_html
 
 
-async def test_html_inline_math_failure_is_not_repaired_as_independent_equation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("audit_pages", [False, True])
+async def test_joint_repair_preserves_prose_and_equation_rows(
+    tmp_path: Path, audit_pages: bool,
+) -> None:
     path = _pdf(tmp_path / "origin.pdf")
-    blocks, _, report = extract_blocks_and_quality(
-        PAPER, f'<article><p>{BEFORE} With <math/> inline.</p><p>{AFTER}</p></article>', source_kind="arxiv_html",
+    rows = "".join(
+        f'<tr class="ltx_eqn_row"><td><math id="term-{n}"/></td><td class="ltx_eqn_eqno">({n + 7})</td></tr>'
+        for n in range(9)
     )
-    complete = AsyncMock()
-    assert not report.passed
-    assert await repair_html_bad_blocks_with_vlm(
-        PAPER, blocks, report, pdf_path=path, llm_client=SimpleNamespace(complete=complete), data_dir=tmp_path,
-    ) == (blocks, report)
-    complete.assert_not_awaited()
+    markup = (
+        f'<article><p>{BEFORE} With <math id="inline"/> inline.</p>'
+        f'<table class="ltx_equationgroup" id="group">{rows}</table>'
+        f'<figure id="fig"><figcaption>{CAPTION}</figcaption></figure><p>{AFTER}</p></article>'
+    )
+    blocks, _, report = extract_blocks_and_quality(PAPER, markup, source_kind="arxiv_html")
+    shell = next(block for block in blocks if block.dom_attrs.get("id") == "fig")
+    report.issues.append(QualityIssue(code="pdf_visual_gap", severity="fail", message="Figure missing"))
+    assert report.empty_math_count == 10
+
+    async def complete(**kwargs: Any) -> tuple[str, str]:
+        request = kwargs["messages"][0]["content"]
+        if isinstance(request, str):
+            assert audit_pages
+            return json.dumps({"visuals": [{
+                "kind": "figure", "missing_block_id": shell.block_id, "caption": CAPTION,
+                "bbox_1000": [140, 300, 745, 444],
+            }]}), "vision"
+        prompt = request[0]["text"]
+        if "broken formula(s)" in prompt:
+            formulas = ["x+y"] if 'id="inline"' in prompt else [f"y_{n}=z" for n in range(9)]
+            return json.dumps({"formulas": [{"latex": formula} for formula in formulas]}), "vision"
+        assert not audit_pages and CAPTION in prompt
+        return json.dumps({"bbox_1000": [140, 300, 745, 444]}), "vision"
+
+    repaired, audited = await repair_html_bad_blocks_with_vlm(
+        PAPER, blocks, report, pdf_path=path, llm_client=SimpleNamespace(complete=complete),
+        data_dir=tmp_path, audit_pages=audit_pages,
+    )
+    assert audited.passed and audited.empty_math_count == 0 and audited.assets_saved == 1
+    inline = next(block for block in repaired if block.kind == "paragraph")
+    assert BEFORE in inline.en_text and "inline." in inline.en_text
+    assert [item.latex for item in inline.placeholders] == ["x+y"]
+    group = BeautifulSoup(next(b.en_html for b in repaired if b.dom_attrs.get("id") == "group"), "lxml")
+    assert [node["data-latex"] for node in group.select(".pf-math")] == [f"y_{n}=z" for n in range(9)]
+    assert [row.get_text(strip=True) for row in group.select(".ltx_eqn_eqno")] == [f"({n + 7})" for n in range(9)]
+    assert group.select_one("#term-8") is not None
+    recovered = next(b for b in repaired if b.dom_attrs.get("id") == "fig")
+    assert recovered.dom_attrs.get(pdf_visuals.VISUAL_AUDITED) == ("true" if audit_pages else None)
 
 
 @pytest.fixture
@@ -1190,7 +1229,7 @@ async def test_first_page_incompatibility_uses_babeldoc_but_auth_fails_without_f
             return
         await scheduler._run_ingest_or_resume(paper, job, asyncio.Event())
     babel.assert_awaited_once()
-    assert calls == ["primary", "fallback"]
+    assert calls == ["primary", "primary", "fallback", "fallback"]
     updated = await scheduler.db.get_paper(paper.id)
     assert updated and updated.available_modes == ["pdf_origin"]
     assert updated.quality_report and any(i.code == "pdf_vlm_failed" for i in updated.quality_report.issues)
@@ -1251,7 +1290,7 @@ async def test_babeldoc_fallback_clears_failed_html_and_fts_before_running(
     await scheduler._run_ingest_or_resume(paper, job, asyncio.Event())
     babel.assert_awaited_once()
     html_translation.assert_not_awaited()
-    assert complete.await_count == (1 if case == "parse_failed" else 0)
+    assert complete.await_count == (2 if case == "parse_failed" else 0)
 
 
 @pytest.mark.parametrize(("job_type", "resume"), [
@@ -1307,8 +1346,8 @@ async def test_scheduler_resume_or_no_block_retranslate_publishes_vlm_html(
     assert resolve.await_count == (0 if resume else 1)
     for name in ("run_prescan", "run_translate_html", "run_polish_html"):
         getattr(scheduler.pipeline, name).assert_awaited_once()
-    prewarm.assert_called_once_with(paper.id, include_focus=True)
-    assert auto_pdf.call_count == int(job_type == "retranslate_html")
+    prewarm.assert_called_once_with(paper.id)
+    assert auto_pdf.called and all(call.args[:2] == (paper.id, job.id) for call in auto_pdf.call_args_list)
 
 
 @pytest.mark.parametrize(("job_type", "tex_sections"), [
@@ -1374,7 +1413,7 @@ async def test_pdf_tex_vlm_passes_author_macros_to_prescan_only_after_integrity_
         assert kwargs["tex_macros"][r"\metric"] == r"\kappa"
         cache = get_paper_dir(paper.id, data_dir=tmp_path) / "tex_macros.json"
         assert json.loads(cache.read_text(encoding="utf-8")) == kwargs["tex_macros"]
-        assert auto_pdf.call_count == int(job_type == "retranslate_html")
+        assert auto_pdf.called and all(call.args[:2] == (paper.id, job.id) for call in auto_pdf.call_args_list)
 
 
 @pytest.mark.parametrize("scenario", ["diverged", "matched", "unverified", "config_error"])
@@ -1433,9 +1472,9 @@ async def test_pdf_vlm_uses_source_revision_and_discards_only_rejected_crops(
         return
 
     updated, html, _ = await scheduler._postprocess_sources(paper, [], job.id, asyncio.Event())
-    assert prior_crop.read_bytes() == b"previous valid asset"
     if scenario == "matched":
         assert not html
+        assert prior_crop.read_bytes() == b"previous valid asset"
         assert updated.quality_report and any(i.code == "tex_section_gap" for i in updated.quality_report.issues)
         assert list(assets.iterdir()) == [prior_crop]
         align.assert_not_called()
@@ -1444,7 +1483,8 @@ async def test_pdf_vlm_uses_source_revision_and_discards_only_rejected_crops(
         assert (updated.title, updated.authors, updated.abstract_en) == (
             known_title, ["Author from Proceedings"], "Curated abstract",
         )
-        assert any(p != prior_crop for p in assets.iterdir())
+        assert not prior_crop.exists()
+        assert [p.suffix for p in assets.iterdir()] == [".webp"]
         if scenario == "unverified":
             assert align.call_args.kwargs["tex_archive_path"] == tex
             assert align.call_args.kwargs["prefer_tex"]
@@ -1715,3 +1755,85 @@ async def test_force_refresh_and_retranslate_protect_vlm_visuals(
     assert scheduler.pipeline.run_prescan.await_args.kwargs["tex_macros"][r"\metric"] == r"\kappa"
     stored = await scheduler.db.list_blocks(paper.id)
     assert [(b.en_html, b.dom_attrs) for b in result.blocks] == [(b.en_html, b.dom_attrs) for b in stored]
+
+
+async def test_schema_retry_mentions_error_and_accepts_fenced_synonyms(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "origin.pdf")
+    calls = []
+
+    async def complete(**kwargs: Any) -> tuple[str, str]:
+        calls.append(_prompt(kwargs))
+        if len(calls) == 1:
+            return '{"elements":[{"type":"unknown-shape","text":"rejected"}]}', "vision"
+        return ('Here is the transcription:\n```json\n'
+                + json.dumps({"elements": [_element("title", "A controlled experiment"), _element("Body Text", BEFORE), _element("prose", AFTER)]})
+                + "\n```\nEnd of transcription.", "vision")
+
+    parsed = await parse_pdf_with_vlm(
+        PAPER, path, llm_client=SimpleNamespace(complete=complete), settings=Settings(), data_dir=tmp_path,
+    )
+    assert parsed.failure_reason is None
+    assert "Correct this error" in calls[1] and "unknown_shape" in calls[1]
+    assert any(block.kind == "paragraph" and block.en_plain == BEFORE for block in parsed.blocks)
+
+
+async def test_length_splits_rendered_page_and_deduplicates_overlap(tmp_path: Path) -> None:
+    from backend.translator.llm_client import LLMResult
+
+    path = _pdf(tmp_path / "origin.pdf")
+    shared = BEFORE
+    replies = []
+
+    async def complete(**kwargs: Any) -> tuple[str, str]:
+        prompt = _prompt(kwargs)
+        pix = _jpeg(kwargs)
+        replies.append(prompt)
+        if "top half" in prompt:
+            assert pix.height < pix.width
+            return _response(_element("title", "A dense page"), _element("paragraph", shared), model="vision")
+        if "bottom half" in prompt:
+            assert pix.height < pix.width and "Verified page-one URLs" not in prompt
+            return _response(_element("paragraph", shared), _element("paragraph", AFTER), model="vision")
+        assert max(pix.width, pix.height) >= 2047
+        return LLMResult('{"elements":[', "vision", finish_reason="length")
+
+    progress = AsyncMock()
+    parsed = await parse_pdf_with_vlm(
+        PAPER, path, llm_client=SimpleNamespace(complete=complete), settings=Settings(),
+        data_dir=tmp_path, on_progress=progress,
+    )
+    assert parsed.failure_reason is None
+    assert [block.en_plain for block in parsed.blocks] == ["A dense page", shared, AFTER]
+    assert len(replies) == 3
+    progress.assert_awaited_once_with(1, 1)
+
+
+async def test_verified_model_starts_other_pages_without_waiting_for_first(tmp_path: Path) -> None:
+    settings = Settings(default_model="vision", llm_concurrency=2)
+    llm = LLMClient(AsyncMock(return_value=settings))
+    seed = _pdf(tmp_path / "first.pdf")
+    llm.complete = AsyncMock(return_value=_response(*_body(), model="vision"))
+    assert (await parse_pdf_with_vlm(PAPER, seed, llm_client=llm, settings=settings, data_dir=tmp_path)).blocks
+
+    path = _pdf(tmp_path / "next.pdf", pages=2)
+    with pymupdf.open(path) as doc:
+        doc.set_toc([[1, "Methods", 2]])
+        doc.saveIncr()
+    second_started = asyncio.Event()
+
+    async def complete(**kwargs: Any) -> tuple[str, str]:
+        prompt = _prompt(kwargs)
+        assert kwargs["model_override"] == "vision"
+        assert "Methods" in prompt
+        if "PDF page 1/2." in prompt:
+            await second_started.wait()
+        else:
+            assert "Previous page ending" in prompt
+            second_started.set()
+        return _response(*_body(), model="vision")
+
+    llm.complete = AsyncMock(side_effect=complete)
+    parsed = await asyncio.wait_for(
+        parse_pdf_with_vlm(PAPER, path, llm_client=llm, settings=settings, data_dir=tmp_path), 10,
+    )
+    assert parsed.failure_reason is None and second_started.is_set()

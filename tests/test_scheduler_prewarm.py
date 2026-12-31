@@ -141,29 +141,28 @@ async def test_html_job_runs_and_applies_polish_despite_legacy_setting(scheduler
 
 
 @pytest.mark.parametrize("diagram_failures", [0, 1, 3])
-async def test_html_paper_ready_follows_overlapped_ai_prewarm(
-    scheduler: JobScheduler, diagram_failures: int, caplog: pytest.LogCaptureFixture
+async def test_html_paper_ready_does_not_wait_for_overlapped_ai_prewarm(
+    scheduler: JobScheduler, diagram_failures: int,
 ) -> None:
     paper = await _create_paper(scheduler)
     job = await scheduler.db.create_job(paper.id)
     release = asyncio.Event()
     finish_polish = asyncio.Event()
     started = [asyncio.Event() for _ in range(3)]
-    diagram_calls = 0
+    calls = 0
 
     def mock_artifact(index: int, result: Any) -> AsyncMock:
         async def generate(paper_id: str, *, force: bool) -> Any:
-            nonlocal diagram_calls
+            nonlocal calls
             assert paper_id == paper.id and force is False
-            assert _LLM_PRIORITY.get() == (1 if index == 1 else 2)
+            assert _LLM_PRIORITY.get() == 2
             started[index].set()
             await release.wait()
             if index == 1:
-                diagram_calls += 1
-                if diagram_calls <= diagram_failures:
+                calls += 1
+                if calls <= diagram_failures:
                     raise RuntimeError("diagram unavailable")
             return result
-
         return AsyncMock(side_effect=generate)
 
     async def polish(*args: Any, **kwargs: Any) -> None:
@@ -172,47 +171,36 @@ async def test_html_paper_ready_follows_overlapped_ai_prewarm(
     scheduler.pipeline.run_polish_html = polish
     scheduler.ai_native_service = SimpleNamespace(
         generate_focus_map=mock_artifact(0, SimpleNamespace(items=[object()])),
-        generate_diagram=mock_artifact(
-            1, DiagramResponse(paper_id=paper.id, visual_kind="interactive_html", visual_html="<div>Step</div>")
-        ),
+        generate_diagram=mock_artifact(1, DiagramResponse(
+            paper_id=paper.id, visual_kind="interactive_html", visual_html="<div>Step</div>",
+        )),
     )
     scheduler.companion = SimpleNamespace(generate_blog=mock_artifact(2, "## Method"))
 
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         task = asyncio.create_task(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()))
         try:
-            await asyncio.wait_for(asyncio.gather(started[0].wait(), started[2].wait()), timeout=3)
-            assert not started[1].is_set()
-            assert not finish_polish.is_set() and not task.done()
+            await asyncio.wait_for(asyncio.gather(started[0].wait(), started[2].wait()), 3)
+            assert not started[1].is_set() and not task.done()
+            prewarm = scheduler._prewarm_tasks[paper.id]
             finish_polish.set()
-            while True:
-                event = await asyncio.wait_for(queue.get(), timeout=3)
-                assert event.event != "paper_ready"
-                if event.event == "job_progress" and event.data["progress"] == 0.99:
-                    assert event.data["stage"] == "polishing"
-                    break
+            await asyncio.wait_for(task, 3)
+            early = _drain(queue)
+            assert early["paper_ready"]["pipeline_state"] == "completed"
+            assert "blog_ready" not in early and "focus_ready" not in early and not prewarm.done()
             release.set()
-            await asyncio.wait_for(task, timeout=3)
+            assert await asyncio.wait_for(prewarm, 3) == (diagram_failures < 3)
             events = _drain(queue)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        assert events["focus_ready"] == {"items_count": 1}
-        assert events["blog_ready"] == {"blog_len": len("## Method")}
-        assert list(events).index("focus_ready") < list(events).index("paper_ready")
-        assert list(events).index("blog_ready") < list(events).index("paper_ready")
-        assert events["paper_ready"]["pipeline_state"] == "completed"
-        if diagram_failures == 3:
-            assert "diagram_ready" not in events
-            assert "diagram unavailable" in caplog.text
-            assert paper.id in scheduler._heal_tasks
-        else:
-            assert events["diagram_ready"] == {"has_diagram": True}
-            assert list(events).index("blog_ready") < list(events).index("diagram_ready") < list(events).index("paper_ready")
-            assert paper.id not in scheduler._heal_tasks
-        assert diagram_calls == min(diagram_failures + 1, 3)
-        assert "paper_failed" not in events
-        assert paper.id not in scheduler._prewarm_tasks
+    assert events["blog_ready"] == {"blog_len": len("## Method")}
+    assert events["focus_ready"] == {"items_count": 1}
+    assert calls == min(diagram_failures + 1, 3)
+    if diagram_failures < 3:
+        assert list(events).index("blog_ready") < list(events).index("diagram_ready")
+    else:
+        assert "diagram_ready" not in events and paper.id in scheduler._heal_tasks
 
 
 @pytest.mark.parametrize("mode", ["none", "ablation_chart", "mechanism_diagram"])
@@ -246,7 +234,7 @@ async def test_prewarm_uses_persisted_insight_to_route_diagram(scheduler: JobSch
         events = _drain(queue)
     assert "blog_ready" in events
     if mode == "mechanism_diagram":
-        assert list(events) == ["blog_ready", "diagram_ready"]
+        assert list(events) == ["blog_ready", "insight_ready", "diagram_ready"]
         diagram_llm.assert_awaited_once()
         assert brief in diagram_llm.await_args.kwargs["user_prompt"]
     else:
@@ -287,6 +275,8 @@ async def test_blog_miss_defers_diagram_until_heal_recovers_insight(
     )
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
+        if prewarm := scheduler._prewarm_tasks.get(paper.id):
+            await asyncio.wait_for(prewarm, 2)
         events = _drain(queue)
         assert blog_calls >= 3
         assert events["paper_ready"]["pipeline_state"] == "completed"
@@ -460,11 +450,14 @@ async def test_slow_layout_does_not_hold_card_metadata_or_paper_ready(scheduler:
 
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
-        events = _drain(queue)
-    assert list(events).index("paper_meta_ready") < list(events).index("paper_ready")
-    assert layout is not None and not layout.done()
-    layout_gate.set()
-    await layout
+        assert layout is not None and not layout.done()
+        assert _drain(queue)["paper_ready"]["pipeline_state"] == "completed"
+        if prewarm := scheduler._prewarm_tasks.get(paper.id):
+            await asyncio.wait_for(prewarm, 2)
+        assert _drain(queue)["paper_meta_ready"]["ai_rating"] == 3
+        assert not layout.done()
+        layout_gate.set()
+        await layout
 
 
 async def test_clean_card_metadata_miss_does_not_sleep_or_schedule_heal(
@@ -482,6 +475,8 @@ async def test_clean_card_metadata_miss_does_not_sleep_or_schedule_heal(
     monkeypatch.setattr("backend.scheduler.asyncio.sleep", sleep)
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
+        if prewarm := scheduler._prewarm_tasks.get(paper.id):
+            await asyncio.wait_for(prewarm, 2)
         events = _drain(queue)
     complete.assert_awaited_once()
     assert paper.id in scheduler.companion._card_meta_attempts
@@ -491,38 +486,31 @@ async def test_clean_card_metadata_miss_does_not_sleep_or_schedule_heal(
     assert paper.id not in scheduler._heal_tasks
 
 
-async def test_artifact_deadline_delivers_paper_and_heals_missing_blog(scheduler: JobScheduler) -> None:
+async def test_artifact_wait_timeout_leaves_background_prewarm_running(scheduler: JobScheduler) -> None:
     paper = await _create_paper(scheduler)
     job = await scheduler.db.create_job(paper.id)
-    scheduler.artifact_settle_timeout = 0.05
-    scheduler.heal_retry_delays = (0,)
-    cancelled = asyncio.Event()
-    release_heal = asyncio.Event()
+    scheduler.artifact_settle_timeout = 0.01
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def blog(paper_id: str, *, force: bool) -> str:
-        if not cancelled.is_set():
-            try:
-                await asyncio.Future()
-            finally:
-                cancelled.set()
-        assert _LLM_PRIORITY.get() == 2
-        await release_heal.wait()
-        await scheduler.db.update_paper(paper_id, blog_md="## Recovered")
+        started.set()
+        await release.wait()
         return "## Recovered"
 
     scheduler.companion = SimpleNamespace(generate_blog=AsyncMock(side_effect=blog))
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
-        assert cancelled.is_set()
-        early = _drain(queue)
-        assert early["paper_ready"]["pipeline_state"] == "completed"
-        assert "blog_ready" not in early and "paper_failed" not in early
-        assert paper.id not in scheduler._prewarm_tasks
-        task = scheduler._heal_tasks[paper.id]
-        release_heal.set()
-        await asyncio.wait_for(task, 2)
+        assert _drain(queue)["paper_ready"]["pipeline_state"] == "completed"
+        await asyncio.wait_for(started.wait(), 2)
+        task = scheduler._prewarm_tasks[paper.id]
+        assert await scheduler._settle_reading_artifacts(
+            paper.id, job.id, asyncio.Event(), task, progress=0.99,
+        ) is False
+        assert not task.done() and paper.id not in scheduler._heal_tasks
+        release.set()
+        assert await asyncio.wait_for(task, 2) is True
         assert _drain(queue)["blog_ready"] == {"blog_len": len("## Recovered")}
-    assert paper.id not in scheduler._heal_tasks
+    scheduler.companion.generate_blog.assert_awaited_once()
 
 
 @pytest.mark.parametrize("stage_failure", [False, True])
@@ -625,14 +613,18 @@ async def test_artifact_auth_and_config_fail_without_retries(
 
 
 @pytest.mark.parametrize("primary_queued", [False, True])
-async def test_startup_sweep_uses_actual_blocks_and_only_enqueues_pdf_when_idle(
+async def test_startup_sweep_uses_actual_blocks_and_runs_pdf_only_when_idle(
     scheduler: JobScheduler, primary_queued: bool,
 ) -> None:
     scheduler.llm_client = SimpleNamespace()
     await scheduler.db.update_settings(SettingsUpdate(base_url="http://localhost:9999/v1"))
     runtime = scheduler.data_dir / "babeldoc-python"
     runtime.touch()
-    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime)
+    async def translate_pdf(*, output_dir: Path, **_: Any):
+        return _pdf_outputs(output_dir)
+
+    translate = AsyncMock(side_effect=translate_pdf)
+    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate)
     ready_ids: set[str] = set()
     no_focus_id = ""
 
@@ -687,9 +679,11 @@ async def test_startup_sweep_uses_actual_blocks_and_only_enqueues_pdf_when_idle(
     diagram.assert_not_awaited()
     scheduler.pipeline.run_translate_html.assert_not_awaited()
     assert not scheduler._heal_tasks
+    await asyncio.wait_for(asyncio.gather(*scheduler._auto_dual_pdf_tasks.values()), 2)
     queued = await scheduler.db.list_jobs(status="queued")
-    assert len(queued) == 1
-    assert queued[0].job_type == ("ingest_and_translate" if primary_queued else "fallback_babeldoc")
+    assert [job.job_type for job in queued] == (["ingest_and_translate"] if primary_queued else [])
+    translated_ids = {call.kwargs["paper_id"] for call in translate.await_args_list}
+    assert translated_ids == ready_ids - {no_focus_id}
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -777,10 +771,10 @@ async def test_auto_dual_pdf_only_for_eligible_html_imports(
     if origin != "missing-runtime":
         runtime.touch()
     release_download = asyncio.Event()
-    release_pdf = asyncio.Event()
+    finish_polish, release_pdf = asyncio.Event(), asyncio.Event()
     pdf_started = asyncio.Event()
     html_started = asyncio.Event()
-    eligible = origin in {"local", "lazy", "partial"}
+    eligible = origin in {"local", "lazy", "partial", "retranslate"}
 
     async def download(*args: Any, **kwargs: Any) -> Path | None:
         await release_download.wait()
@@ -791,7 +785,7 @@ async def test_auto_dual_pdf_only_for_eligible_html_imports(
 
     async def translate_pdf(*, output_dir: Path, **kwargs: Any) -> tuple[Path, Path]:
         assert kwargs["input_pdf"] == origin_path and origin_path.is_file()
-        assert kwargs["parallel_with_html"] and not kwargs["background_auto"]
+        assert kwargs["background_auto"] and not kwargs["parallel_with_html"]
         assert kwargs["brief"] == paper.brief and kwargs["glossary_terms"]
         pdf_started.set()
         await release_pdf.wait()
@@ -799,11 +793,8 @@ async def test_auto_dual_pdf_only_for_eligible_html_imports(
 
     async def polish(*_: Any, **kwargs: Any) -> None:
         html_started.set()
-        if eligible:
-            assert "progress_sink" in kwargs
-            await pdf_started.wait()
-        else:
-            assert "progress_sink" not in kwargs or origin == "lazy-miss"
+        assert "progress_sink" not in kwargs
+        await finish_polish.wait()
 
     translate = AsyncMock(side_effect=translate_pdf)
     scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime)
@@ -832,118 +823,85 @@ async def test_auto_dual_pdf_only_for_eligible_html_imports(
         assert updated is not None
         paper = updated
 
-    emit = scheduler.event_bus.emit
-
-    async def assert_ready_pdf(paper_id: str, event: str, data: dict[str, Any], **kwargs: Any) -> SSEEvent:
-        if event == "paper_ready" and (eligible or origin == "existing"):
-            saved = await scheduler.db.get_paper(paper_id)
-            assert saved is not None and saved.dual_pdf_path is not None and Path(saved.dual_pdf_path).is_file()
-            assert "pdf_babeldoc" in data["available_modes"] == saved.available_modes
-        return await emit(paper_id, event, data, **kwargs)
-
-    monkeypatch.setattr(scheduler.event_bus, "emit", assert_ready_pdf)
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         task = asyncio.create_task(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()))
         try:
-            await asyncio.wait_for(html_started.wait(), timeout=3)
+            await asyncio.wait_for(html_started.wait(), 3)
+            assert not pdf_started.is_set()
             if origin in {"lazy", "lazy-miss"}:
-                assert not origin_path.is_file() and not pdf_started.is_set()
                 release_download.set()
+            finish_polish.set()
+            await asyncio.wait_for(task, 3)
+            ready = _drain(queue)["paper_ready"]
+            assert ("pdf_babeldoc" in ready["available_modes"]) == (origin == "existing")
             if eligible:
-                # HTML entered polish while the primary PDF worker was still running.
-                await asyncio.wait_for(pdf_started.wait(), timeout=3)
-                assert "paper_ready" not in _drain(queue) and not task.done()
-            release_pdf.set()
-            await asyncio.wait_for(task, timeout=3)
+                await asyncio.wait_for(pdf_started.wait(), 3)
+                assert (await scheduler.db.get_job(job.id)).status == ready["pipeline_state"]
+                release_pdf.set()
+            if background := scheduler._auto_dual_pdf_tasks.get(paper.id):
+                await asyncio.wait_for(background, 3)
+            events = _drain(queue)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        ready = _drain(queue)["paper_ready"]
     assert translate.await_count == int(eligible)
     assert ready["pipeline_state"] == ("partial" if origin == "partial" else "completed")
-    assert ("pdf_babeldoc" in ready["available_modes"]) == (eligible or origin == "existing")
-    if origin == "lazy-miss":
-        if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
-            await task
-        retry = await scheduler.db.get_active_job_for_paper(paper.id)
-        assert retry is not None and retry.job_type == "fallback_babeldoc" and retry.payload["auto"]
-    else:
-        assert len(await scheduler.db.list_jobs(paper_id=paper.id)) == 1
+    assert ("dual_pdf_ready" in events) == eligible
+    if eligible:
+        saved = await scheduler.db.get_paper(paper.id)
+        assert saved is not None and saved.dual_pdf_path and Path(saved.dual_pdf_path).is_file()
+        assert "pdf_babeldoc" in events["dual_pdf_ready"]["available_modes"]
+    assert len(await scheduler.db.list_jobs(paper_id=paper.id)) == 1
     assert paper.id not in scheduler._auto_dual_pdf_tasks
 
 
-async def test_primary_pdf_progress_blends_pipeline_reports_until_delivery(
+async def test_polish_overlaps_later_translation_and_announces_promotion_once(
     scheduler: JobScheduler, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paper = await _create_paper(scheduler)
-    block = (await scheduler.db.list_blocks(paper.id))[0]
-    await scheduler.db.replace_paper_blocks(paper.id, [
-        block.model_copy(update={"status": "pending", "draft_zh": None, "draft_zh_html": None}),
-    ])
     job = await scheduler.db.create_job(paper.id)
-    paper_dir = get_paper_dir(paper.id, data_dir=scheduler.data_dir)
-    paper_dir.mkdir(parents=True)
-    (paper_dir / "origin.pdf").touch()
-    runtime = scheduler.data_dir / "babeldoc-python"
-    runtime.touch()
-    pdf_reported, release_pdf = asyncio.Event(), asyncio.Event()
+    original = (await scheduler.db.list_blocks(paper.id))[0]
+    first = original.model_copy(update={
+        "kind": "title", "status": "pending", "draft_zh": None, "draft_zh_html": None,
+    })
+    second = first.model_copy(update={"block_id": "b_0002", "order_index": 1, "kind": "paragraph"})
+    await scheduler.db.replace_paper_blocks(paper.id, [first, second])
+    polishing_title = asyncio.Event()
 
-    async def translate_pdf(*, on_progress: Any, output_dir: Path, **_: Any) -> tuple[Path, Path]:
-        await on_progress(0.25, "PDF translating")
-        pdf_reported.set()
-        await release_pdf.wait()
-        await on_progress(0.75, "PDF translating")
-        await on_progress(0.4, "Stale PDF progress")
-        await on_progress(1.0, "Writing PDF")
-        return _pdf_outputs(output_dir)
+    async def complete(*, stage: str, user_prompt: str, **_: Any) -> tuple[str, str]:
+        block_id = "b_0002" if ('<block id="b_0002">' in user_prompt or '<item id="b_0002">' in user_prompt) else "b_0001"
+        if stage == "translate" and block_id == "b_0002":
+            await polishing_title.wait()
+        if stage == "polish" and block_id == "b_0001":
+            saved = await scheduler.db.get_block(paper.id, "b_0001")
+            assert saved is not None and saved.draft_zh
+            assert not (await scheduler.db.get_paper(paper.id)).polish_ready
+            polishing_title.set()
+        return f'<block id="{block_id}">该方法对候选项排序。</block>', "mock"
 
-    async def complete(**_: Any) -> tuple[str, str]:
-        await pdf_reported.wait()
-        return '<block id="b_0001">该方法对候选项排序。</block>', "mock"
-
-    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate_pdf)
     scheduler.pipeline = TranslationPipeline(
         scheduler.db, SimpleNamespace(complete=complete), scheduler.event_bus.publish,
     )
     monkeypatch.setattr(scheduler, "_schedule_background_layout_enrichment", Mock())
     async with scheduler.event_bus.subscribe(paper.id) as queue:
-        task = asyncio.create_task(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()))
-        observed: list[SSEEvent] = []
-        try:
-            while True:
-                event = await asyncio.wait_for(queue.get(), 2)
-                observed.append(event)
-                assert event.event != "paper_ready"
-                if event.event == "job_progress" and event.data["stage_label"] == "正在完善双语 PDF":
-                    assert event.data["stage"] == "polishing"
-                    assert event.data["progress"] == pytest.approx(0.7301)
-                    saved = await scheduler.db.get_paper(paper.id)
-                    assert saved is not None and saved.pipeline_state == "polishing"
-                    break
-            release_pdf.set()
-            await asyncio.wait_for(task, 2)
-            observed.extend(queue.get_nowait() for _ in range(queue.qsize()))
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-    reports = [e.data for e in observed if e.event == "job_progress"]
-    values = [r["progress"] for r in reports]
-    assert values == sorted(values)
-    assert all(r["job_type"] == "ingest_and_translate" for r in reports)
-    assert max(values[:-1]) == 0.99 and values[-1] == 1.0
-    assert any(value == pytest.approx(0.9034) for value in values)
-    assert observed[-2].event == "paper_ready"
-    assert "pdf_babeldoc" in observed[-2].data["available_modes"]
+        await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
+        observed = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert polishing_title.is_set()
+    progress = [e.data["progress"] for e in observed if e.event == "job_progress"]
+    assert progress == sorted(progress) and progress[-1] == 1.0
+    ready = [event for event in observed if event.event == "polish_ready"]
+    assert len(ready) == 1 and ready[0].data["auto_applied"]
+    assert all(block.active_zh_version == "polished" for block in await scheduler.db.list_blocks(paper.id))
 
 
-@pytest.mark.parametrize(("failure", "attempts", "generated", "fallback"), [
-    (RuntimeError("temporary failure"), 2, True, False),
-    (RuntimeError("persistent failure"), 2, False, True),
-    (LLMAuthError("wrong key", status_code=401), 1, False, False),
-    (LLMConfigError("missing model"), 1, False, False),
+@pytest.mark.parametrize(("failure", "attempts", "generated"), [
+    (RuntimeError("temporary failure"), 2, True),
+    (RuntimeError("persistent failure"), 3, False),
+    (LLMAuthError("wrong key", status_code=401), 1, False),
+    (LLMConfigError("missing model"), 1, False),
 ])
-async def test_primary_pdf_retry_and_nonfatal_fallback(
-    scheduler: JobScheduler, failure: Exception, attempts: int, generated: bool, fallback: bool,
+async def test_background_pdf_retry_keeps_html_ready(
+    scheduler: JobScheduler, failure: Exception, attempts: int, generated: bool,
 ) -> None:
     paper = await _create_paper(scheduler)
     job = await scheduler.db.create_job(paper.id)
@@ -953,6 +911,7 @@ async def test_primary_pdf_retry_and_nonfatal_fallback(
     runtime = scheduler.data_dir / "babeldoc-python"
     runtime.touch()
     scheduler.dual_pdf_retry_delay = 0
+    scheduler.heal_retry_delays = (0,)
     calls = 0
 
     async def translate_pdf(*, output_dir: Path, **_: Any) -> tuple[Path, Path]:
@@ -965,18 +924,16 @@ async def test_primary_pdf_retry_and_nonfatal_fallback(
     scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate_pdf)
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await asyncio.wait_for(scheduler._run_html_translation_stages(paper, job.id, asyncio.Event()), 2)
+        if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
+            await asyncio.wait_for(task, 2)
         events = _drain(queue)
-    if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
-        await task
     assert calls == attempts
     assert events["paper_ready"]["pipeline_state"] == "completed"
-    assert ("pdf_babeldoc" in events["paper_ready"]["available_modes"]) is generated
+    assert "pdf_babeldoc" not in events["paper_ready"]["available_modes"]
+    assert ("dual_pdf_ready" in events) is generated
     assert "paper_failed" not in events
     pending = await scheduler.db.get_active_job_for_paper(paper.id)
-    if fallback:
-        assert pending is not None and pending.job_type == "fallback_babeldoc" and pending.payload == {"auto": True}
-    else:
-        assert pending is None and paper.id not in scheduler._heal_tasks
+    assert pending is None and paper.id not in scheduler._heal_tasks
 
 
 @pytest.mark.parametrize(("stats", "rejected"), [
@@ -995,6 +952,7 @@ async def test_automatic_pdf_delivery_enforces_quality_gate(
     origin = paper_dir / "origin.pdf"
     origin.touch()
     scheduler.heal_retry_delays = (0,)
+    scheduler.dual_pdf_retry_delay = 0
     staged_dirs: list[Path] = []
 
     async def translate_pdf(
@@ -1011,45 +969,26 @@ async def test_automatic_pdf_delivery_enforces_quality_gate(
     scheduler.babel_runner = SimpleNamespace(babeldoc_python=origin, translate_pdf=translate_pdf)
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await scheduler._run_html_translation_stages(paper, job.id, asyncio.Event())
-        ready = _drain(queue)["paper_ready"]
-    if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
-        await task
+        if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
+            await asyncio.wait_for(task, 2)
+        events = _drain(queue)
 
     saved = await scheduler.db.get_paper(paper.id)
     assert saved is not None and saved.pipeline_state == "completed"
-    assert ready["available_modes"] == saved.available_modes
+    assert "pdf_babeldoc" not in events["paper_ready"]["available_modes"]
+    assert ("dual_pdf_ready" in events) == (not rejected)
     assert ("pdf_babeldoc" in saved.available_modes) == (not rejected)
-    assert len(staged_dirs) == 1 and not staged_dirs[0].exists()
-    fallback = await scheduler.db.get_active_job_for_paper(paper.id)
-    if not rejected:
-        assert fallback is None
-        assert saved.mono_pdf_path == str(paper_dir / "mono.pdf")
-        assert saved.dual_pdf_path == str(paper_dir / "dual.pdf")
-        assert Path(saved.mono_pdf_path).is_file() and Path(saved.dual_pdf_path).is_file()
-        return
-
-    assert saved.mono_pdf_path is None and saved.dual_pdf_path is None
-    assert not (paper_dir / "mono.pdf").exists() and not (paper_dir / "dual.pdf").exists()
-    assert "In-job dual PDF rejected" in caplog.text
-    assert fallback is not None and fallback.job_type == "fallback_babeldoc" and fallback.payload == {"auto": True}
-
-    await scheduler._execute_job(fallback, asyncio.Event())
-    if task := scheduler._heal_tasks.get(paper.id):
-        await task
-    retry = await scheduler.db.get_active_job_for_paper(paper.id)
-    assert retry is not None and retry.payload == {"auto": True, "heal_attempt": 1}
-    failed = await scheduler.db.get_job(fallback.id)
-    assert failed is not None and failed.status == "failed"
-    saved = await scheduler.db.get_paper(paper.id)
-    assert saved is not None and saved.pipeline_state == "completed"
-    assert saved.dual_pdf_path is None and "pdf_babeldoc" not in saved.available_modes
-    assert not (paper_dir / "mono.pdf").exists() and not (paper_dir / "dual.pdf").exists()
-    assert len(staged_dirs) == 2 and not any(path.exists() for path in staged_dirs)
+    assert len(staged_dirs) == (3 if rejected else 1) and not any(path.exists() for path in staged_dirs)
+    assert await scheduler.db.get_active_job_for_paper(paper.id) is None
+    assert (paper_dir / "mono.pdf").is_file() == (not rejected)
+    assert (paper_dir / "dual.pdf").is_file() == (not rejected)
+    if rejected:
+        assert saved.dual_pdf_path is None and "双语 PDF 未发布" in caplog.text
     assert origin.is_file()
 
 
 @pytest.mark.parametrize("html_error", [False, True])
-async def test_cancel_or_fail_primary_import_drains_dual_pdf(
+async def test_cancel_or_fail_primary_import_does_not_start_dual_pdf(
     scheduler: JobScheduler, monkeypatch: pytest.MonkeyPatch, html_error: bool,
 ) -> None:
     paper = await _create_paper(scheduler)
@@ -1059,41 +998,26 @@ async def test_cancel_or_fail_primary_import_drains_dual_pdf(
     (paper_dir / "origin.pdf").touch()
     runtime = scheduler.data_dir / "babeldoc-python"
     runtime.touch()
-    cancel_event, pdf_started, pdf_cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def translate_pdf(**kwargs: Any) -> None:
-        assert kwargs["cancel_event"] is cancel_event
-        pdf_started.set()
-        try:
-            await asyncio.Future()
-        finally:
-            pdf_cleaned.set()
+    cancel_event, polish_started = asyncio.Event(), asyncio.Event()
 
     async def polish(*_: Any, **__: Any) -> None:
-        await pdf_started.wait()
+        polish_started.set()
         if html_error:
             raise RuntimeError("HTML failed")
+        await cancel_event.wait()
 
-    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate_pdf)
+    translate = AsyncMock()
+    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate)
     scheduler.pipeline.run_polish_html = polish
     monkeypatch.setattr(scheduler, "_postprocess_sources", AsyncMock(return_value=(paper, True, False)))
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         task = asyncio.create_task(scheduler._execute_job(job, cancel_event))
-        try:
-            await asyncio.wait_for(pdf_started.wait(), 2)
-            if not html_error:
-                while True:
-                    event = await asyncio.wait_for(queue.get(), 2)
-                    if event.data.get("stage_label") == "正在完善双语 PDF":
-                        break
-                cancel_event.set()
-            await asyncio.wait_for(task, 2)
-            assert "paper_ready" not in _drain(queue)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-    assert pdf_cleaned.is_set()
-    assert all(t.get_name() != f"ingest-dual-pdf-{paper.id}" for t in asyncio.all_tasks())
+        await asyncio.wait_for(polish_started.wait(), 2)
+        if not html_error:
+            cancel_event.set()
+        await asyncio.wait_for(task, 2)
+        assert "paper_ready" not in _drain(queue)
+    translate.assert_not_awaited()
     settled = await scheduler.db.get_job(job.id)
     assert settled is not None and settled.status == ("failed" if html_error else "cancelled")
     assert paper.id not in scheduler._auto_dual_pdf_tasks
@@ -1139,6 +1063,8 @@ async def test_pdf_pipeline_preserves_html_and_prewarms_pdf_only(
     scheduler.companion = SimpleNamespace(generate_blog=blog)
     async with scheduler.event_bus.subscribe(paper.id) as queue:
         await scheduler._execute_job(job, asyncio.Event())
+        if prewarm := scheduler._prewarm_tasks.get(paper.id):
+            await asyncio.wait_for(prewarm, 2)
         events = _drain(queue)
     final = await scheduler.db.get_paper(paper.id)
     assert final is not None
@@ -1146,7 +1072,7 @@ async def test_pdf_pipeline_preserves_html_and_prewarms_pdf_only(
     assert final.active_mode == ("html" if html else "pdf_babeldoc")
     assert final.pipeline_state == ("partial" if html else "completed")
     assert final.failed_blocks == (2 if html else 1)
-    assert events["paper_ready"] == {
+    assert events["dual_pdf_ready" if html else "paper_ready"] == {
         "active_mode": final.active_mode,
         "available_modes": final.available_modes,
         "pipeline_state": final.pipeline_state,
@@ -1271,12 +1197,15 @@ async def test_pdf_only_repair_preserves_readable_partial_state(
                 if outcome == "translating_cancel":
                     await asyncio.wait_for(at_translation.wait(), 2)
                 if outcome == "prewarm_cancel":
-                    while True:
-                        event = await asyncio.wait_for(queue.get(), 2)
-                        events.append(event)
-                        if event.event == "job_progress" and event.data["stage"] == "polishing":
-                            break
-                    await assert_partial()
+                    await asyncio.wait_for(task, 2)
+                    assert "paper_ready" in _drain(queue)
+                    prewarm = scheduler._prewarm_tasks[paper.id]
+                    assert not prewarm.done()
+                    assert await scheduler.cancel_paper_job(paper.id)
+                    assert prewarm.cancelled()
+                    settled = await scheduler.db.get_job(job.id)
+                    assert settled is not None and settled.status == "completed"
+                    return
                 if outcome != "failure":
                     cancel_event.set()
                 await asyncio.wait_for(task, 2)
@@ -1443,9 +1372,9 @@ async def test_html_resume_and_retranslate_recover_missing_dual_pdf(
     await scheduler._execute_job(job, asyncio.Event())
     if task := scheduler._auto_dual_pdf_tasks.get(paper.id):
         await asyncio.wait_for(task, 2)
-    assert resolve.await_count == int(not retranslate)
+    assert resolve.await_count == (1 if retranslate else 2)
     pending = await scheduler.db.get_active_job_for_paper(paper.id)
-    assert pending is not None and pending.job_type == "fallback_babeldoc" and pending.payload == {"auto": True}
+    assert pending is None
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -1722,7 +1651,7 @@ async def test_ingest_reuses_resolution_and_keeps_source_progress_monotonic(
         return SimpleNamespace(llm_enriched=True, callouts=[])
 
     monkeypatch.setattr(sources, "analyze_pdf_layout_profile", lambda *args, **kwargs: object())
-    monkeypatch.setattr(sources, "optimize_layout_with_llm", enrich)
+    monkeypatch.setattr("backend.scheduler.optimize_layout_with_llm", enrich)
 
     async def parse(*args: Any, on_progress: Any, **kwargs: Any) -> pdf_vlm_parser.PDFVLMResult:
         for done in (2, 1, 4):
@@ -1786,7 +1715,7 @@ async def test_ingest_reuses_resolution_and_keeps_source_progress_monotonic(
         assert by_stage("translate") == [translate_start]
         assert by_stage("translating") == [translate_start, polish_start]
         assert by_stage("polish") == [polish_start]
-        assert by_stage("polishing") == [polish_start, 0.99]
+        assert all(polish_start <= progress <= 0.99 for progress in by_stage("polish") + by_stage("polishing"))
         assert reindex.await_count == (3 if source in ("vlm", "html_no_polish") else 2)
         assert any(hit.field == "title" for hit in (await db.search("translatedkeyword", paper_id=paper.id)).hits)
         assert any(hit.field == "overview" for hit in (await db.search("overviewkeyword", paper_id=paper.id)).hits)

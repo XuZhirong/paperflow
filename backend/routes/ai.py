@@ -88,7 +88,15 @@ async def test_model_connection(
     payload: ModelTestRequest, request: Request
 ) -> list[ModelInfo]:
     llm_client = request.app.state.llm_client
-    draft_settings = Settings(base_url=payload.base_url, api_key=payload.api_key)
+    if payload.api_key is None:
+        saved = await _get_db(request).get_settings()
+        if payload.base_url.strip().rstrip("/") == saved.base_url.strip().rstrip("/"):
+            effective_api_key = saved.api_key
+        else:
+            effective_api_key = ""
+    else:
+        effective_api_key = payload.api_key
+    draft_settings = Settings(base_url=payload.base_url, api_key=effective_api_key)
     try:
         return await llm_client.list_models(draft_settings)
     except Exception as exc:

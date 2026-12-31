@@ -620,14 +620,17 @@ def test_smart_focus_cache_validation_and_600_block_anti_oom(tmp_path: Path) -> 
         assert gen_body["generated_at"]
         assert gen_body["model_used"] == "mock-focus-model"
 
-        # 600-block (~53p) paper fits in ONE coherent global pass under 180K-char budget
+        # Richer previews span multiple calls without dropping catalog entries.
         chunk_calls = len(fake_llm.calls)
-        assert chunk_calls == 1
+        assert chunk_calls == 2
+        sent_ids = set()
         for call in fake_llm.calls:
             assert call["max_tokens"] is None
             assert FOCUS_OUTPUT_MAX_TOKENS is None
             catalog_part = call["user_prompt"].split("约 12%–22%）：\n\n", 1)[1]
-            assert len(catalog_part) <= FOCUS_CHUNK_MAX_CHARS
+            assert len(call["user_prompt"]) <= FOCUS_CHUNK_MAX_CHARS
+            sent_ids.update(re.findall(r"\[(b_\d+) \|", catalog_part))
+        assert sent_ids == {f"b_{i:04d}" for i in range(600)}
 
         # Oversized catalog exceeding FOCUS_CHUNK_MAX_CHARS still chunks safely
         previews_600 = _run_coro(client, db.list_block_previews, pid)
@@ -1289,10 +1292,31 @@ def test_asgi_413_dry_run_model_test_clean_errors_and_null_scroll_anchor(
         assert test_401.status_code == 401
         assert "API Key" in test_401.json()["detail"]
 
-        # Confirm saved settings in DB were NEVER modified by dry-run tests
+        # Confirm saved settings in DB were NEVER modified by dry-run tests & plaintext is masked over HTTP
         after_settings = client.get("/api/settings").json()
         assert after_settings["base_url"] == "http://127.0.0.1:8000/v1"
-        assert after_settings["api_key"] == "saved-real-key"
+        assert "api_key" not in after_settings
+        assert after_settings["api_key_configured"] is True
+        assert after_settings["api_key_preview"] == "sav••••-key"
+        stored = _run_coro(client, db.get_settings)
+        assert stored.api_key == "saved-real-key"
+
+        # Omitting api_key on matching base_url reuses stored key; different base_url gets ""
+        test_reuse = client.post(
+            "/api/models/test",
+            json={"base_url": "http://127.0.0.1:8000/v1/"},
+            headers=headers,
+        )
+        assert test_reuse.status_code == 200
+        assert fake_llm.model_test_calls[-1].api_key == "saved-real-key"
+
+        test_diff_host = client.post(
+            "/api/models/test",
+            json={"base_url": "https://other.example/v1"},
+            headers=headers,
+        )
+        assert test_diff_host.status_code == 200
+        assert fake_llm.model_test_calls[-1].api_key == ""
 
         # 3. Clean AI error mapping (401 / 429 / sanitized 502 without raw internal error leak)
         async def seed_one() -> str:

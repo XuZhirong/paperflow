@@ -373,7 +373,9 @@ async def community_share(
         return _rejected_submission("社区书库已收录该版本，无需重复提交")
     if action == "downgrade":
         assert hit is not None
-        return _rejected_submission(f"社区书库已有更新版本 {hit.arxiv_version}，无需提交旧版本")
+        return _rejected_submission(
+            f"社区书库已有更新版本 v{numeric_version(hit.arxiv_version)}，无需提交旧版本"
+        )
 
     settings = await db.get_settings()
     allow_custom = bool(payload and payload.allow_custom_gateway)

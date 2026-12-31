@@ -25,14 +25,20 @@ from ..translator.llm_client import (
 )
 from . import pdf_visuals as visuals
 from .dom_extractor import _float_anchor_number, _outline_title_key, read_pdf_outline
-from .front_matter import ask_page_structure, bbox_rect, crop_normalized_visual, page_jpeg, snippet
+from .front_matter import (
+    ask_page_structure,
+    bbox_rect,
+    crop_normalized_visual,
+    page_jpeg,
+    snippet,
+)
 from .integrity import _normalize_visual_number
 from .pymupdf_lock import PYMUPDF_LOCK, open_pdf
 
 logger = logging.getLogger(__name__)
 
 _MAX_SUSPECT_PAGES = 16
-_AUDIT_BATCH_SIZE = 6
+_AUDIT_CONCURRENCY = 6
 _MISSING_VISUAL_ATTRIBUTES = ("data-missing-visual", "empty_visual")
 _MISSING_VISUAL_CLASSES = {"empty_visual", "pf-missing-visual"}
 _PROMPT = """Inspect the PDF page image and local HTML blocks for supplied missing or broken visuals.
@@ -439,7 +445,20 @@ def _has_complete_table_crop(path: Path, page_no: int, bbox: Any, expected: Coun
             with PYMUPDF_LOCK:
                 page = doc[page_no - 1]
                 rect = bbox_rect(bbox, page.rect)
-            return rect is not None and visuals._table_crop_coverage(page, rect, expected) == 1.0
+                next_page = doc[page_no] if page_no < doc.page_count else None
+            if rect is None or not expected:
+                return False
+            page_tokens = visuals._pdf_table_tokens(page, rect)
+            matched = (expected & page_tokens).total()
+            if matched < visuals.MIN_TABLE_TEXT_COVERAGE * expected.total():
+                return False
+            missing = expected - page_tokens
+            if missing and next_page is not None:
+                next_tokens = visuals._pdf_table_tokens(next_page, next_page.rect)
+                continued = (missing & next_tokens).total()
+                if continued >= 2 and continued >= 0.5 * missing.total():
+                    return False
+            return True
     except (OSError, RuntimeError, ValueError, IndexError):
         return False
 
@@ -487,15 +506,15 @@ async def audit_html_visuals(
     if not suspects:
         return blocks, {}
 
+    sem = asyncio.Semaphore(_AUDIT_CONCURRENCY)
+
+    async def inspect_bounded(suspect: _SuspectPage) -> list[dict[str, Any]] | None:
+        async with sem:
+            return await inspect(suspect)
+
     try:
-        # Probe the first page before launching the rest against an untested vision provider.
-        responses = [await inspect(suspects[0])]
-        for start in range(0, len(suspects), _AUDIT_BATCH_SIZE):
-            batch = suspects[max(1, start):start + _AUDIT_BATCH_SIZE]
-            responses.extend(await gather_cancellable(*(inspect(suspect) for suspect in batch)))
-            if len(responses) < len(suspects) and all(items is None for items in responses[start:]):
-                logger.warning("PDF visual audit for %s stopped after a batch of failed pages", paper_id)
-                break
+        first = await inspect(suspects[0])
+        responses = [first, *await gather_cancellable(*(inspect_bounded(suspect) for suspect in suspects[1:]))]
     except LLMVisionUnsupportedError:
         logger.debug("Vision unsupported during PDF visual audit for %s", paper_id)
         return blocks, {}
@@ -508,19 +527,24 @@ async def audit_html_visuals(
     replacements = {}
     assets = {}
     recovered: set[CaptionKey] = set()
-    for suspect, items in zip(suspects[:len(responses)], responses, strict=True):
+    for suspect, items in zip(suspects, responses, strict=True):
         if items is None:
             continue
         allowed = {block.block_id for block in suspect.local}
         repaired_shells = set()
+        failed_shells = set()
+        preserved_native_tables = set()
         for item in items:
             kind, anchor_id = item.get("kind"), item.get("after_block_id")
-            if kind not in ("figure", "table") or not isinstance(anchor_id, str) or anchor_id not in allowed:
+            if kind not in ("figure", "table"):
                 continue
+            anchor_id = anchor_id.strip() if isinstance(anchor_id, str) else ""
             caption = item.get("caption")
             raw_caption = caption.strip() if isinstance(caption, str) else ""
             key = _caption_key(raw_caption)
             shell_id = item.get("missing_block_id")
+            if isinstance(shell_id, str):
+                shell_id = shell_id.strip() or None
             if shell_id is None:
                 matches = [bid for bid, shell_key in suspect.shells.items() if (
                     (key is not None and shell_key == key)
@@ -533,6 +557,10 @@ async def audit_html_visuals(
                 not isinstance(shell_id, str) or shell_id not in suspect.shells or shell_id in repaired_shells
             ):
                 continue
+            if anchor_id not in allowed:
+                if shell_id is None:
+                    continue
+                anchor_id = shell_id
             shell = blocks[index_by_id[shell_id]] if shell_id else None
             broken_svg = shell_id in suspect.svg_shells
             if shell is not None:
@@ -551,6 +579,8 @@ async def audit_html_visuals(
                 isinstance(bbox, list) and len(bbox) == 4 and all(type(coord) in (int, float) for coord in bbox)
                 and bbox[2] - bbox[0] >= 880 and bbox[3] - bbox[1] >= 880
             ):
+                if shell_id:
+                    failed_shells.add(shell_id)
                 continue
             existing_caption = (
                 visuals._extract_caption_text_for_block(blocks, index_by_id[shell_id], is_table_el=kind == "table")
@@ -572,9 +602,12 @@ async def audit_html_visuals(
                         visuals._table_body_tokens(shell, caption),
                     )
                     if not verified_native_table:
+                        preserved_native_tables.add(shell_id)
                         continue
             crop = await asyncio.to_thread(crop_normalized_visual, pdf_path, suspect.number, bbox)
             if crop is None:
+                if shell_id:
+                    failed_shells.add(shell_id)
                 continue
             png, width = crop
             sha8 = hashlib.sha256(png).hexdigest()[:8]
@@ -623,15 +656,28 @@ async def audit_html_visuals(
                 recovered.add(key)
             if shell_id:
                 repaired_shells.add(shell_id)
+                attrs = replacements[shell_id].dom_attrs
+                attrs[visuals.VISUAL_AUDITED] = "true"
+                attrs.pop(visuals.PDF_VISUAL_UNRESOLVED, None)
+                attrs.pop(visuals.PDF_VISUAL_PAGE_HINT, None)
+                if shell_id in suspect.broken_table_shells:
+                    attrs[visuals.BROKEN_TABLE_AUDITED] = "true"
 
-        for block_id in suspect.shells.keys() - replacements.keys():
-            block = blocks[index_by_id[block_id]]
-            attrs = {**block.dom_attrs, visuals.VISUAL_AUDITED: "true"}
+        for shell_id in suspect.shells:
+            if shell_id in repaired_shells or shell_id in failed_shells:
+                continue
+            if shell_id not in preserved_native_tables and items:
+                continue
+            shell = replacements.get(shell_id, blocks[index_by_id[shell_id]])
+            attrs = dict(shell.dom_attrs)
+            attrs[visuals.VISUAL_AUDITED] = "true"
             attrs.pop(visuals.PDF_VISUAL_UNRESOLVED, None)
             attrs.pop(visuals.PDF_VISUAL_PAGE_HINT, None)
-            if block_id in suspect.broken_table_shells:
+            if shell_id in suspect.broken_table_shells:
                 attrs[visuals.BROKEN_TABLE_AUDITED] = "true"
-            replacements[block_id] = block.model_copy(update={"dom_attrs": attrs})
+            if attrs != shell.dom_attrs:
+                replacements[shell_id] = shell.model_copy(update={"dom_attrs": attrs})
+
     if not (assets or replacements):
         return blocks, {}
     return [

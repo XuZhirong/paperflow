@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from itertools import islice
 from typing import Any
 
@@ -21,8 +22,55 @@ _XML_Q_RE = re.compile(
     r"|[ \t]*([^\n]*?)(?=<q[ \t]*>|</(?:followups|questions)(?![A-Za-z0-9_-])|\n|$))",
     re.DOTALL | re.IGNORECASE,
 )
-_JSON_START_RE = re.compile(r'\{\s*(?=["}])|\[\s*(?=[\[\]{"0-9-]|(?:true|false|null)\b)')
 _JSON_FENCE_RE = re.compile(r"```(?:json\b)?\s*([\[{].*?)\s*```", re.DOTALL | re.IGNORECASE)
+_JSON_START_RE = re.compile(r'\{\s*(?=["}])|\[\s*(?=[\[\]{"0-9-]|(?:true|false|null)\b)')
+# \b, \f and \r rarely precede a word in prose. Use command names for \n and \t
+# so ordinary newlines and tabs such as "\nHowever" and "\tIndented" survive.
+_LATEX_COLLISIONS = re.compile(
+    r"\\(?:[bfr][a-z]+|(?:text[A-Za-z]*|tfrac|tbinom|tan|tanh|top|triangle[A-Za-z]*|tau|theta|"
+    r"times|tilde|to|tag|tiny|therefore|thick(?:approx|sim|space)|thinspace|tt|twohead(?:left|right)arrow|"
+    r"nabla|natural|ne|nearrow|neg(?:medspace|thickspace|thinspace)?|neq|newline|newcommand|nexists|"
+    r"nobreak(?:space)?|noindent|nolimits|nonumber|norm(?:alsize)?|not|notag|notin|notni|ni|nu|"
+    r"n(?:[lL](?:eft|eftright)|[rR]ight)arrow|n(?:leq|geq)(?:q|slant)?|n(?:less|gtr|cong|sim)|"
+    r"n(?:short)?(?:mid|parallel)|n(?:sub|sup)seteq(?:q)?|n(?:prec|succ)(?:eq)?|"
+    r"ntriangle[A-Za-z]*|n[vV][dD]ash|nwarrow)(?![A-Za-z]))"
+)
+_JSON_UNICODE = re.compile(r"\\u[0-9a-fA-F]{4}")
+
+
+def _read_json_container(raw: str, start: int) -> tuple[str, int] | None:
+    """Balance the JSON envelope while repairing escapes inside its strings."""
+    out: list[str] = []
+    depth, index = 0, start
+    in_string = False
+    while index < len(raw):
+        char = raw[index]
+        if in_string:
+            if char == "\\" and index + 1 < len(raw):
+                following = raw[index + 1]
+                if (
+                    _LATEX_COLLISIONS.match(raw, index)
+                    or (following not in '"\\/bfnrt' and not _JSON_UNICODE.match(raw, index))
+                ):
+                    out.append("\\")
+                out.append(raw[index:index + 2])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            elif ord(char) < 32:
+                char = json.dumps(char)[1:-1]
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+            if depth == 0:
+                return "".join(out) + char, index + 1
+        out.append(char)
+        index += 1
+    return None
 
 
 def parse_xml_attrs(attr_str: str) -> dict[str, str]:
@@ -35,36 +83,42 @@ def parse_xml_attrs(attr_str: str) -> dict[str, str]:
     return attrs
 
 
-def try_parse_json_payload(raw: str) -> Any | None:
-    """Read an object or array, tolerating Markdown fences and surrounding model prose."""
+def iter_json_payloads(raw: str) -> Iterator[Any]:
+    """Yield whole JSON envelopes from model prose or Markdown fences."""
     text = raw.strip()
-    if not text or text.startswith("<"):
-        # A legacy XML answer can contain literal JSON that isn't its response envelope.
-        return None
-    decoder = json.JSONDecoder()
+    if text.startswith("<"):
+        return  # Legacy XML answers can contain literal JSON in their bodies.
     for match in _JSON_FENCE_RE.finditer(text):
-        try:
-            return json.loads(match.group(1))
-        except (ValueError, RecursionError):
-            continue
-    array: list[Any] | None = None
+        if extracted := _read_json_container(match[1], 0):
+            try:
+                yield json.loads(extracted[0])
+            except (ValueError, RecursionError):
+                pass
     consumed_until = 0
     for match in islice(_JSON_START_RE.finditer(text), 32):
         start = match.start()
         if start < consumed_until:
             continue
+        extracted = _read_json_container(text, start)
+        if extracted is None:
+            return  # Never accept a child of an incomplete response.
+        candidate, consumed_until = extracted
         try:
-            value, consumed_until = decoder.raw_decode(text, start)
+            value = json.loads(candidate)
         except (ValueError, RecursionError):
-            if start == 0:
-                return None  # Don't mistake a child of a truncated envelope for the answer.
             continue
+        if isinstance(value, dict) or start == 0 or any(isinstance(item, (dict, str)) for item in value):
+            yield value
+
+
+def try_parse_json_payload(raw: str) -> Any | None:
+    """Read an object or array, tolerating Markdown fences and bare LaTeX."""
+    array = None
+    for value in iter_json_payloads(raw):
         if isinstance(value, dict):
             return value
-        if array is None and (start == 0 or any(isinstance(item, (dict, str)) for item in value)):
+        if array is None:
             array = value
-            if not text[consumed_until:].strip():
-                break
     return array
 
 

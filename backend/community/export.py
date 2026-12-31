@@ -96,6 +96,7 @@ class ExportResult:
 async def read_snapshot(db_path: Path) -> AsyncIterator[aiosqlite.Connection]:
     async with aiosqlite.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
         conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA busy_timeout=10000")
         await conn.execute("BEGIN")
         yield conn
 
@@ -141,6 +142,36 @@ def _public_reference(value: str | None) -> str | None:
     except ValueError:
         return urlunsplit(url._replace(query="", fragment=""))
     return None
+
+
+def _sanitize_front_matter_link(link: Any) -> dict[str, Any] | None:
+    if not isinstance(link, dict):
+        return None
+    raw_url = link.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    url = raw_url.strip()
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() == "mailto":
+        if parsed.netloc:
+            return None
+        cleaned_mailto = f"mailto:{parsed.path.strip()}"
+        if not safe_link(cleaned_mailto, allow_fragment=True):
+            return None
+        domain = parsed.path.strip().rpartition("@")[2].rstrip(".").lower()
+        if "." not in domain or "[" in domain or "]" in domain or domain.endswith(
+            (".local", ".localhost", ".lan", ".internal", ".home", ".corp", ".arpa")
+        ):
+            return None
+        try:
+            ip_address(domain)
+        except ValueError:
+            return {**link, "url": cleaned_mailto}
+        return None
+    cleaned = _public_reference(url)
+    if not cleaned:
+        return None
+    return {**link, "url": cleaned}
 
 
 def _read_cache(path: Path, model: type[BaseModel], paper_id: str) -> dict[str, Any] | None:
@@ -196,6 +227,15 @@ def _build_export(
     paper["doi"] = normalized_doi[4:] if normalized_doi else None
     for field in ("source_url", "original_url"):
         paper[field] = _public_reference(paper[field])
+    if isinstance(front_matter := paper.get("front_matter"), dict) and isinstance(front_matter.get("links"), list):
+        paper["front_matter"] = {
+            **front_matter,
+            "links": [
+                cleaned
+                for item in front_matter["links"]
+                if (cleaned := _sanitize_front_matter_link(item)) is not None
+            ],
+        }
     version = numeric_version(paper["arxiv_version"] or (arxiv[1] if arxiv else None))
     paper["arxiv_version"] = f"v{version}" if arxiv and version else None
 

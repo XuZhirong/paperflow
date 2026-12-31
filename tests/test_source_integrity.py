@@ -244,7 +244,8 @@ async def test_pdf_object_and_empty_visuals_survive_extraction_and_recover(
     assert "data-missing-visual" not in recovered.dom_attrs and "data-missing-visual" not in recovered.en_html
     assert [b.block_id for b in aligned] == [b.block_id for b in blocks]
     asset = get_paper_assets_dir(PAPER_ID, data_dir=tmp_path) / recovered.dom_attrs["visual_asset"]
-    assert asset.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    raw = asset.read_bytes()
+    assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
 
 
 def test_orphan_captions_get_new_ids_in_document_order_and_keep_existing_content(tmp_path: Path) -> None:
@@ -759,3 +760,54 @@ async def test_three_source_acquisition_checks_html_against_the_authoritative_pd
     assert acquired.quality_report.has_tex_source and acquired.tex_context.macros[r"\metric"] == r"\kappa"
     assert acquired.origin_pdf_path and Path(acquired.origin_pdf_path).read_bytes() == pdf_bytes
     assert requests.count(PDF_URL) == (0 if uploaded else 1)
+
+
+def test_integrity_discounts_native_labels_inside_verified_vlm_figure(tmp_path: Path) -> None:
+    import json
+
+    sentence = "The benchmark measures throughput and reliability across systems."
+    annotation = "One of many visual labels illustrated by the original PDF crop."
+    pdf_path = tmp_path / "figure-heavy.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            page = doc.new_page()
+            for n in range(23):
+                page.insert_text((72, 48 + 12 * n), sentence, fontsize=10)
+            for n in range(42):
+                page.insert_text((72, 345 + 9 * n), annotation, fontsize=7)
+        doc.save(pdf_path)
+
+    output = _extract(f"<p>{sentence}</p>" * 92 + (
+        f'<figure><img src="/api/papers/{PAPER_ID}/assets/crop.webp"></figure>' * 4
+    ))
+    assets = get_paper_assets_dir(PAPER_ID, data_dir=tmp_path)
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / "crop.webp").write_bytes(b"fixture")
+    figures = [block for block in output if block.dom_tag == "figure"]
+    for page_no, figure in enumerate(figures, 1):
+        figure.dom_attrs.update(visual_source="vlm_crop", pdf_page=str(page_no))
+    assert any(i.code == "pdf_text_truncation" for i in verify_cross_source_integrity(
+        PAPER_ID, output, origin_pdf_path=pdf_path, data_dir=tmp_path,
+    ))
+    for figure in figures:
+        figure.dom_attrs["pdf_crop_rect"] = json.dumps([60, 330, 535, 740])
+    assert not any(i.code == "pdf_text_truncation" for i in verify_cross_source_integrity(
+        PAPER_ID, output, origin_pdf_path=pdf_path, data_dir=tmp_path,
+    ))
+
+
+def test_integrity_uses_visible_prose_for_math_heavy_divergence(tmp_path: Path) -> None:
+    source = "The empirical distributions remained stable across test conditions."
+    pdf_path = tmp_path / "math-heavy.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            page = doc.new_page()
+            for n in range(30):
+                page.insert_text((65, 65 + 20 * n), source, fontsize=10)
+        doc.save(pdf_path)
+    formulas = '<math display="block"><mi>' + "longExpansions" * 1000 + "</mi></math>"
+    blocks = _extract(f"<p>{source}</p>" * 120 + formulas)
+    assert sum(len(block.en_plain) for block in blocks) > 18_000
+    assert not any(issue.code == "pdf_text_divergence" for issue in verify_cross_source_integrity(
+        PAPER_ID, blocks, origin_pdf_path=pdf_path, data_dir=tmp_path,
+    ))

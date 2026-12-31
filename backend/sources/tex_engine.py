@@ -10,8 +10,10 @@ import re
 import tarfile
 import zipfile
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 from backend.config import PRESCAN_MAX_CHARS
 
@@ -29,6 +31,7 @@ _FIGURE_ASSET_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".png", ".jpg", ".
 _PDF_MAGIC = b"%PDF-"
 _GZIP_MAGIC = b"\x1f\x8b"
 _ZIP_MAGIC = b"PK\x03\x04"
+_TEX_READ_LOCK = Lock()
 
 
 class UnsafeArchiveError(ValueError):
@@ -240,19 +243,34 @@ def _is_tar_bytes(data: bytes) -> bool:
         return False
 
 
+def _tex_revision(path: Path) -> tuple[Path, int, int]:
+    path = Path(path).resolve()
+    info = path.stat()
+    return path, info.st_mtime_ns, info.st_size
+
+
+@lru_cache(maxsize=2)
+def _read_tex_bytes(path: Path, mtime_ns: int, size: int) -> tuple[bytes, bool]:
+    raw = path.read_bytes()
+    if raw.startswith(_GZIP_MAGIC):
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+            return _read_bounded_stream(gz, MAX_TEX_UNCOMPRESSED_BYTES, [0]), True
+    return raw, False
+
+
+@lru_cache(maxsize=4)
 def _load_tex_virtual_fs(
-    tex_archive_path: Path,
-    *,
-    include_media: bool = False,
+    path: Path, mtime_ns: int, size: int, *, include_media: bool = False,
 ) -> tuple[dict[str, str], dict[str, bytes]]:
-    """Inspect magic bytes and safely load TeX text files (and optional figure media) into memory."""
-    raw = tex_archive_path.read_bytes()
+    """Load text and optional media, reusing the decompressed archive across consumers."""
+    with _TEX_READ_LOCK:
+        raw, gzipped = _read_tex_bytes(path, mtime_ns, size)
     media: dict[str, bytes] = {}
     if not raw:
         return {}, media
 
     if raw.startswith(_PDF_MAGIC):
-        logger.info("TeX archive %s is a PDF (no LaTeX source available)", tex_archive_path)
+        logger.info("TeX archive %s is a PDF (no LaTeX source available)", path)
         return {}, media
 
     total_budget = [0]
@@ -261,23 +279,11 @@ def _load_tex_virtual_fs(
     if raw.startswith(_ZIP_MAGIC):
         return _extract_zip_to_memory(raw, total_budget, media_out=media_out), media
 
-    if raw.startswith(_GZIP_MAGIC):
-        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
-            decompressed = _read_bounded_stream(gz, MAX_TEX_UNCOMPRESSED_BYTES, total_budget)
-        if decompressed.startswith(_PDF_MAGIC):
-            return {}, media
-        if _is_tar_bytes(decompressed):
-            # Reset budget for actual extracted files since decompressed tar holds them
-            return _extract_tar_to_memory(decompressed, [0], media_out=media_out), media
-        if _is_likely_text(decompressed):
-            return {"main.tex": _decode_tex_bytes(decompressed)}, media
-        return {}, media
-
     if _is_tar_bytes(raw):
         return _extract_tar_to_memory(raw, total_budget, media_out=media_out), media
 
     if _is_likely_text(raw):
-        return {tex_archive_path.name or "main.tex": _decode_tex_bytes(raw)}, media
+        return {"main.tex" if gzipped else path.name: _decode_tex_bytes(raw)}, media
 
     return {}, media
 
@@ -328,26 +334,43 @@ def _select_root_tex(files: dict[str, str]) -> str | None:
         return tex_files[0]
 
     preferred_names = {"main.tex", "paper.tex", "ms.tex", "manuscript.tex", "article.tex"}
-    best_path: str | None = None
-    best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+    sources = {path: strip_tex_comments(files[path]) for path in tex_files}
+    included = {
+        path: {
+            resolved for match in _INCLUDE_CMD_RE.finditer(source)
+            if (resolved := _resolve_include_target(match[1] or match[2], path, files)) and resolved != path
+        }
+        for path, source in sources.items()
+    }
+    descendants = set().union(*included.values())
+    markers = {
+        path: (bool(_DOCUMENTCLASS_RE.search(source)), bool(_BEGIN_DOC_RE.search(source)))
+        for path, source in sources.items()
+    }
 
-    for path in tex_files:
-        stripped = strip_tex_comments(files[path])
-        has_docclass = 1 if _DOCUMENTCLASS_RE.search(stripped) else 0
-        has_begin_doc = 1 if _BEGIN_DOC_RE.search(stripped) else 0
-        depth_bonus = 1 if "/" not in path else 0
-        name_bonus = 1 if posixpath.basename(path).lower() in preferred_names else 0
-        has_structure = (
-            1
-            if re.search(r"\\(?:section|begin\s*\{abstract\}|input|include|title)\b", stripped)
-            else 0
+    def score(path: str) -> tuple[bool, bool, bool, bool, bool, bool, bool, int, int]:
+        source = sources[path]
+        name = posixpath.basename(path).lower()
+        supplemental = re.search(r"(?:^|[-_.\s])(?:supp(?:lement\w*)?|appendix)(?=$|[-_.\s])", name)
+        docclass, document = markers[path]
+        pending, visited = list(included[path]), {path}
+        while pending and not (docclass and document):
+            child = pending.pop()
+            if child in visited or child not in sources:
+                continue
+            visited.add(child)
+            child_class, child_document = markers[child]
+            docclass |= child_class
+            document |= child_document
+            pending.extend(included[child])
+        return (
+            docclass, document, path not in descendants,
+            not supplemental, name in preferred_names, bool(included[path]),
+            bool(re.search(r"\\(?:section|title|begin\s*\{abstract\})\b", source)),
+            -path.count("/"), len(source),
         )
-        score = (has_docclass, has_begin_doc, has_structure + name_bonus, depth_bonus, len(stripped))
-        if score > best_score:
-            best_score = score
-            best_path = path
 
-    return best_path
+    return max(tex_files, key=score)
 
 
 def _resolve_include_target(target: str, current_file: str, files: dict[str, str]) -> str | None:
@@ -442,6 +465,13 @@ def _tex_document_body(expanded: str) -> str:
     return expanded[start.end() if start else 0 : end.start() if end else len(expanded)]
 
 
+@lru_cache(maxsize=4)
+def _expanded_tex(path: Path, mtime_ns: int, size: int) -> tuple[dict[str, str], str | None, str]:
+    files, _ = _load_tex_virtual_fs(path, mtime_ns, size)
+    root = _select_root_tex(files)
+    return files, root, _expand_includes(root, files) if root else ""
+
+
 # ---------------------------------------------------------------------------
 # Balanced-Brace Parsing, Macro Mining, Term Candidates & Section Titles
 # ---------------------------------------------------------------------------
@@ -489,11 +519,8 @@ class TexFootnote:
 
 def extract_tex_footnotes(path: Path) -> list[TexFootnote]:
     """Read footnote bodies in document order without unpacking or running TeX."""
-    files, _ = _load_tex_virtual_fs(path, include_media=False)
-    root = _select_root_tex(files)
-    if not root:
-        return []
-    body = _tex_document_body(_expand_includes(root, files))
+    _, _, expanded = _expanded_tex(*_tex_revision(path))
+    body = _tex_document_body(expanded)
     notes = []
     counter, end = 0, 0
     for match in re.finditer(r"(?<!\\)\\footnote(?![A-Za-z@])", body):
@@ -618,9 +645,7 @@ def extract_section_titles(expanded_tex: str) -> list[str]:
 
 def extract_tex_structure(tex_archive_path: Path) -> tuple[dict[str, int], int]:
     """Count explicit floats and top-level section commands in the expanded document body."""
-    files, _ = _load_tex_virtual_fs(tex_archive_path)
-    root = _select_root_tex(files)
-    expanded = _expand_includes(root, files) if root else ""
+    _, _, expanded = _expanded_tex(*_tex_revision(tex_archive_path))
     expanded = re.sub(
         r"\\begin\s*\{(verbatim\*?|lstlisting|minted|comment)\}.*?\\end\s*\{\1\}|\\iffalse\b.*?\\fi\b",
         "\n", expanded, flags=re.DOTALL,
@@ -743,14 +768,25 @@ _BIB_ENV_RE = re.compile(
 )
 
 
-def _strip_tabular_if_noisy(match: re.Match[str]) -> str:
-    body = match.group(0)
-    amp_count = body.count("&")
-    digit_count = sum(1 for c in body if c.isdigit())
-    # Strip dense numeric/large data tables while keeping tiny 2-cell label snippets if desired
-    if amp_count >= 4 or digit_count >= 12 or len(body) >= 350:
-        return "[Tabular data omitted]"
-    return body
+def _trim_noisy_tables(body: str, excess: int) -> str:
+    replacement = "[Tabular data omitted]"
+    candidates = sorted(
+        (match for match in _TABULAR_ENV_RE.finditer(body)
+         if len(match[0]) >= 350 and (match[0].count("&") >= 4 or sum(c.isdigit() for c in match[0]) >= 12)),
+        key=lambda match: len(match[0]), reverse=True,
+    )
+    omitted = []
+    for match in candidates:
+        omitted.append(match.span())
+        excess -= len(match[0]) - len(replacement)
+        if excess <= 0:
+            break
+    parts = []
+    offset = 0
+    for start, end in sorted(omitted):
+        parts.extend((body[offset:start], replacement))
+        offset = end
+    return "".join([*parts, body[offset:]])
 
 
 def _extract_command_arg(tex: str, cmd: str) -> str:
@@ -769,7 +805,7 @@ def _extract_abstract_block(tex: str) -> str:
 
 
 def _clean_tex_for_reading(expanded_tex: str) -> tuple[str, str, str]:
-    """Strip TikZ, dense numeric tabulars, bibliography, and preamble noise.
+    """Strip TikZ, bibliography, and preamble noise.
 
     Returns `(title, abstract, cleaned_body)`.
     """
@@ -783,7 +819,6 @@ def _clean_tex_for_reading(expanded_tex: str) -> tuple[str, str, str]:
         body = body[: end_doc.start()]
 
     body = _TIKZ_ENV_RE.sub("[TikZ figure omitted]", body)
-    body = _TABULAR_ENV_RE.sub(_strip_tabular_if_noisy, body)
     body = _BIB_ENV_RE.sub("[Bibliography omitted]", body)
     body = re.sub(r"\\(?:maketitle|tableofcontents|newpage|clearpage|vspace\*?\{[^}]*\}|hspace\*?\{[^}]*\})", "", body)
     body = re.sub(r"[ \t]+\n", "\n", body)
@@ -813,6 +848,10 @@ def _build_prescan_excerpt(
     # Remove duplicate abstract from body for cleaner full inclusion
     body_no_abs = re.sub(r"\\begin\s*\{abstract\}.*?\\end\s*\{abstract\}", "", body, flags=re.DOTALL).strip()
 
+    full_candidate = f"{header_block}\n\n# Body\n{body_no_abs}".strip() if header_block else body_no_abs
+    if len(full_candidate) <= max_chars:
+        return full_candidate
+    body_no_abs = _trim_noisy_tables(body_no_abs, len(full_candidate) - max_chars)
     full_candidate = f"{header_block}\n\n# Body\n{body_no_abs}".strip() if header_block else body_no_abs
     if len(full_candidate) <= max_chars:
         return full_candidate
@@ -873,31 +912,18 @@ def _build_prescan_excerpt(
 
 def extract_tex_context(tex_archive_path: Path) -> TexContext:
     """Safely inspect, unpack, expand, and mine a `.tex` source file or archive."""
-    path = Path(tex_archive_path)
-    if not path.exists():
-        raise FileNotFoundError(f"TeX source file not found: {path}")
+    cached = _extract_tex_context(*_tex_revision(tex_archive_path))
+    return replace(
+        cached, macros=cached.macros.copy(),
+        term_candidates=cached.term_candidates.copy(), section_titles=cached.section_titles.copy(),
+    )
 
-    files, _ = _load_tex_virtual_fs(path, include_media=False)
-    if not files:
-        return TexContext(
-            full_text="",
-            prescan_excerpt="",
-            macros={},
-            term_candidates=[],
-            section_titles=[],
-        )
 
-    root_path = _select_root_tex(files)
+@lru_cache(maxsize=4)
+def _extract_tex_context(path: Path, mtime_ns: int, size: int) -> TexContext:
+    files, root_path, expanded = _expanded_tex(path, mtime_ns, size)
     if root_path is None:
-        return TexContext(
-            full_text="",
-            prescan_excerpt="",
-            macros={},
-            term_candidates=[],
-            section_titles=[],
-        )
-
-    expanded = _expand_includes(root_path, files)
+        return TexContext(full_text="", prescan_excerpt="")
 
     # Mine macros from expanded TeX + all bundled .sty/.def/.cls files
     macro_sources = [expanded] + [
@@ -1040,16 +1066,12 @@ def extract_standalone_tex_figures(tex_archive_path: Path) -> list[TexStandalone
     if not path.exists():
         return []
 
-    files, media = _load_tex_virtual_fs(path, include_media=True)
-    if not files or not media:
+    revision = _tex_revision(path)
+    _, root_path, expanded = _expanded_tex(*revision)
+    if root_path is None or not expanded or not _INCLUDEGRAPHICS_RE.search(expanded):
         return []
-
-    root_path = _select_root_tex(files)
-    if root_path is None:
-        return []
-
-    expanded = _expand_includes(root_path, files)
-    if not expanded:
+    _, media = _load_tex_virtual_fs(*revision, include_media=True)
+    if not media:
         return []
 
     root_dir = posixpath.dirname(root_path)

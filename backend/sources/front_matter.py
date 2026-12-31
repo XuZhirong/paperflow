@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import pymupdf
@@ -22,7 +22,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from pydantic import ValidationError
 
 from ..config import get_paper_dir
-from ..insight import _read_json_object
+from ..llm_protocol import iter_json_payloads
 from ..schemas import (
     FrontMatterAuthor,
     FrontMatterLink,
@@ -80,9 +80,9 @@ PDF_FRONT_MATTER_PROMPT = f"""On page 1 also include the following top-level fie
 {_HERO_INSTRUCTIONS}
 Use the same masthead and link evidence when transcribing the page elements."""
 
-_PAGE_SIDE = 1350
+_PAGE_SIDE = 1800
 _MAX_PREAMBLE = 40
-_HERO_FILE = "pdf_hero_p1.png"
+_HERO_FILE = "pdf_hero_p1.webp"
 _HERO_CLASS = "ltx_figure pf-pdf-visual pf-pdf-visual-figure pf-hero-figure"
 _SYMBOLS = {"dagger": "†", "ddagger": "‡", "ast": "*", "star": "★", "S": "§"}
 _SYMBOL_RE = re.compile(r"\\(dagger|ddagger|ast|star|S)(?![a-zA-Z])")
@@ -150,7 +150,7 @@ def paper_pdf_path(paper: PaperDetail, data_dir: Path | None) -> Path | None:
 
 def page_jpeg(page: pymupdf.Page, max_side: int = _PAGE_SIDE) -> bytes:
     with PYMUPDF_LOCK:
-        scale = min(max_side / max(page.rect.width, page.rect.height), 3)
+        scale = max_side / max(page.rect.width, page.rect.height)
         return page.get_pixmap(
             matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False,
         ).tobytes("jpeg", jpg_quality=90)
@@ -166,13 +166,13 @@ def image_message(prompt: str, jpeg: bytes) -> dict[str, Any]:
 
 
 def structure_json(raw: str) -> dict[str, Any]:
-    raw = raw.strip()
-    if raw.startswith("```") and raw.endswith("```") and "\n" in raw:
-        raw = raw.partition("\n")[2][:-3].strip()
-    parsed = _read_json_object(raw, 0) if raw.startswith("{") else None
-    if parsed is None or raw[parsed[1]:].strip():
-        raise ValueError("expected a complete top-level JSON object")
-    return json.loads(parsed[0])
+    for payload in iter_json_payloads(raw):
+        if isinstance(payload, dict):
+            return payload
+    # Keep a concrete syntax error when the answer begins with a malformed object.
+    if raw.lstrip().startswith("{"):
+        json.loads(raw)
+    raise ValueError("expected a complete top-level JSON object")
 
 
 def bbox_rect(value: Any, bounds: pymupdf.Rect) -> pymupdf.Rect | None:
@@ -274,7 +274,7 @@ def read_page_one(
         with open_pdf(pdf_path) as doc, PYMUPDF_LOCK:
             first = doc[0]
             if read_text:
-                page.text = first.get_text("text", sort=True).strip()
+                page.text = visuals._pdf_display_text(first)
             page.annotations = tuple(dict.fromkeys(
                 safe for link in first.get_links()
                 if isinstance(uri := link.get("uri"), str) and (safe := _safe_url(uri, arxiv_id))
@@ -319,7 +319,7 @@ def _link_key(url: str) -> str | tuple[str, str, str, str]:
     parts = urlsplit(url)
     if parts.scheme == "mailto":
         return url.casefold()
-    return parts.scheme.lower(), (parts.hostname or "").lower(), parts.path.rstrip("/").lower(), parts.query
+    return "web", parts.netloc.lower(), parts.path.rstrip("/").lower(), parts.query
 
 
 def _is_truncated_url(url: str, complete_url: str) -> bool:
@@ -459,6 +459,9 @@ def ground_front_matter(
             safe for link in fragment.select("a[href]") if (safe := _safe_url(str(link["href"]), arxiv_id))
         )
 
+    allowed_by_key = {_link_key(url): url for url in sorted(allowed)}
+    allowed_by_key.update((_link_key(url), url) for url in annotations)
+
     verified: dict[str | tuple[str, str, str, str], FrontMatterLink] = {}
     for item in _as_list(links):
         if not isinstance(item, dict):
@@ -470,8 +473,34 @@ def ground_front_matter(
             })
         except ValidationError:
             continue
-        url = _safe_url(link.url.strip(), arxiv_id)
-        if url not in allowed:
+        raw = link.url.strip()
+        # A line-wrap may retain a real hyphen or insert a discretionary one.
+        variants = dict.fromkeys((raw, re.sub(r"[-\u00ad][ \t]*\r?\n", "", raw)))
+        url = None
+        for variant in variants:
+            compact = re.sub(r"\s+", "", variant).replace("\u00ad", "")
+            if ":" not in compact and _ADDRESS.fullmatch(compact):
+                compact = "mailto:" + compact
+            elif compact.lower().startswith("www."):
+                compact = "https://" + compact
+            if not (safe := _safe_url(compact, arxiv_id)):
+                continue
+            grounded = safe if safe in allowed else allowed_by_key.get(_link_key(safe))
+            if grounded is None and "\n" in page.text:
+                # Match wrapped printed URLs without guessing where a URL ends in running text.
+                parts = urlsplit(safe)
+                prefix = r"https?://" if parts.scheme != "mailto" else r"(?:mailto:)?"
+                target = safe.split(":", 1)[1].removeprefix("//").removesuffix("/")
+                wrap = r"(?:[-\u00ad]?[ \t]*\r?\n[ \t]*)?"
+                pattern = prefix + wrap.join(re.escape(char) for char in target) + r"(?=$|[\s.,;<>\"]|/$)"
+                if re.search(pattern, page.text, re.I):
+                    grounded = safe
+            if grounded is not None:
+                url = grounded
+                break
+            if not allowed and not page.text.strip() and url is None:
+                url = safe
+        if url is None:
             continue
         fallback = _link_from_url(url, project=url in project_urls)
         if fallback.kind not in {"other", "project"} or link.kind == "other":
@@ -584,8 +613,8 @@ def _metadata_covers(
 ) -> bool:
     markup = BeautifulSoup(block.en_html, "lxml")
     if markup.select_one(
-        "pre, code, blockquote, caption, figcaption, .ltx_caption, video, audio, iframe, object, embed, canvas"
-    ) or any(
+        "pre, blockquote, caption, figcaption, .ltx_caption, video, audio, iframe, object, embed, canvas"
+    ) or (infer_duplicate and markup.select_one("code")) or any(
         not _is_math_note_marker(math) for math in markup.find_all("math")
     ):
         return False
@@ -593,6 +622,14 @@ def _metadata_covers(
         return True
     text = _plain_without_annotations(markup) or (block.en_plain or block.en_text).strip()
     has_icons = markup.select_one("img, svg") is not None
+    if allow_markers and not infer_duplicate:
+        for ref in markup.select('a[href^="#fn"], a.pf-footnote-ref[href^="#"]'):
+            mark = _symbols(_plain_without_annotations(ref))
+            if not mark or re.fullmatch(r"[\d\s,†‡*★§¶∗⋆]+", mark):
+                ref.decompose()
+            else:
+                ref.unwrap()
+        text = _plain_without_annotations(markup) or text
     anchors = markup.select("a[href]")
     if allow_markers and not has_icons:
         marker = _symbols(text)
@@ -640,8 +677,8 @@ def _metadata_covers(
     affiliations = {_words(_symbols(item.name)) for item in matter.affiliations}
     text_key = original_key = _words(_AFFILIATION_LABEL.sub("", _symbols(text)))
     has_multiple_words = " " in text_key
-    if not has_multiple_words and (infer_duplicate or not anchors):
-        return False
+    if not has_multiple_words and not anchors:
+        return allow_markers and not has_icons and text_key in affiliations
     if not has_icons and _affiliation_fragment(text_key, affiliations):
         return True
     values = [
@@ -888,14 +925,21 @@ def _hero_seed(value: Any) -> bool:
     return width >= 300 and height >= 100 and not (width >= 880 and height >= 880)
 
 
-def crop_normalized_visual(path: Path, page_no: int, value: Any) -> tuple[bytes, float] | None:
+def crop_normalized_visual(
+    path: Path, page_no: int, value: Any, *, image_format: Literal["png", "webp"] = "png",
+) -> tuple[bytes, float] | None:
     try:
         with open_pdf(path) as doc:
             with PYMUPDF_LOCK:
                 page = doc[page_no - 1]
                 seed = bbox_rect(value, page.rect)
             if seed is not None:
-                rendered = visuals._render_pdf_rect_to_png(page, seed, has_visual_content=True, scale=2.5)
+                renderer = (
+                    visuals._render_pdf_rect_to_webp
+                    if image_format == "webp"
+                    else visuals._render_pdf_rect_to_png
+                )
+                rendered = renderer(page, seed, has_visual_content=True, scale=2.5)
                 if rendered:
                     return rendered[0], rendered[1]
     except (OSError, RuntimeError, ValueError, IndexError) as exc:
@@ -926,11 +970,11 @@ def recover_hero(
 ) -> tuple[list[PaperBlock], dict[str, bytes]]:
     if pdf_path is None or not _hero_seed(bbox) or _has_hero_or_figure(blocks):
         return blocks, {}
-    crop = crop_normalized_visual(pdf_path, 1, bbox)
+    crop = crop_normalized_visual(pdf_path, 1, bbox, image_format="webp")
     if crop is None:
         return blocks, {}
-    png, _ = crop
-    sha8 = hashlib.sha256(png).hexdigest()[:8]
+    img_bytes, _ = crop
+    sha8 = hashlib.sha256(img_bytes).hexdigest()[:8]
     source = f"/api/papers/{paper_id}/assets/{_HERO_FILE}?v={sha8}"
     attrs = {"class": _HERO_CLASS, "data-hero-visual": "true", "pdf_page": "1",
              "visual_source": "vlm_crop", "visual_asset": _HERO_FILE, "visual_hash": sha8}
@@ -945,4 +989,4 @@ def recover_hero(
     preamble = pre_section_blocks(blocks, limit=None)
     index = max((i + 1 for i, block in enumerate(preamble) if block.kind == "abstract" or block.block_id in abstracts),
                 default=len(preamble))
-    return [*blocks[:index], hero, *blocks[index:]], {_HERO_FILE: png}
+    return [*blocks[:index], hero, *blocks[index:]], {_HERO_FILE: img_bytes}

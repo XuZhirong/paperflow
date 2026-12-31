@@ -799,11 +799,17 @@ def normalize_citations(blocks: list[PaperBlock], *, source_kind: SourceKind) ->
     return cross_refs.install([edit.apply(fresh=True) for edit in edits])
 
 
+_BATCH_SIZE = 36
+_BATCH_CONCURRENCY = 4
+
+
 async def repair_citations(
     blocks: list[PaperBlock], *, source_kind: SourceKind | None = None, llm: LLMClient | None = None,
     pdf_path: Path | None = None, tex_path: Path | None = None, fresh: bool = False,
 ) -> list[PaperBlock]:
     """Review citations in fresh blocks or backfill without retokenizing published text."""
+    from ..translator.provenance import track_stage
+
     def inspect() -> tuple[list[_BlockEdits], _Resolver, InternalTargets]:
         repaired = list(blocks)
         if tex_path:
@@ -815,10 +821,11 @@ async def repair_citations(
         )
         return edits, resolver, cross_refs
 
-    edits, resolver, cross_refs = await asyncio.to_thread(inspect)
-    if llm and resolver.suspects:
-        await _review_suspects(resolver, llm, pdf_path)
-    return cross_refs.install([edit.apply(fresh=fresh) for edit in edits])
+    with track_stage("citations"):
+        edits, resolver, cross_refs = await asyncio.to_thread(inspect)
+        if llm and resolver.suspects and callable(getattr(llm, "complete", None)):
+            await _review_suspects(resolver, llm, pdf_path)
+        return cross_refs.install([edit.apply(fresh=fresh) for edit in edits])
 
 
 @dataclass(frozen=True, slots=True)
@@ -919,28 +926,30 @@ def _review_groups(resolver: _Resolver) -> list[list[_Suspicion]]:
 
 
 async def _review_suspects(resolver: _Resolver, llm: LLMClient, pdf_path: Path | None) -> None:
-    from ..translator.llm_client import LLMError
-    from .front_matter import structure_json
+    from ..llm_protocol import try_parse_json_payload
+    from ..translator.llm_client import LLMError, gather_cancellable, require_complete
 
     annotations = await asyncio.to_thread(_pdf_citations, pdf_path) if pdf_path else []
     groups = _review_groups(resolver)
-    for start in range(0, len(groups), 36):
-        batch = {}
+    slots = asyncio.Semaphore(_BATCH_CONCURRENCY)
+
+    async def review_batch(start: int) -> None:
+        batch: dict[str, tuple[list[_Suspicion], set[str]]] = {}
         requests, bibliography = [], {}
-        for index, group in enumerate(groups[start:start + 36], start=start + 1):
+        for index, group in enumerate(groups[start:start + _BATCH_SIZE], start=start + 1):
             suspect = group[0]
             request_id = f"r{index}"
             hints = _pdf_hints(suspect.query, annotations)
             candidates = _shortlist(suspect, resolver.bib, hints)
             batch[request_id] = (group, set(candidates))
             for bib_id in candidates:
-                bibliography[bib_id] = resolver.bib.entries[bib_id].text[:420]
+                bibliography[bib_id] = resolver.bib.entries[bib_id].text
             request = {
-                "id": request_id, "text": suspect.query.label[:240], "context": suspect.context[:440],
+                "id": request_id, "text": suspect.query.label, "context": suspect.context,
                 "reason": suspect.reason, "candidates": candidates,
             }
             if suspect.query.old_id:
-                request["original_target"] = suspect.query.old_id[:240]
+                request["original_target"] = suspect.query.old_id
             if suspect.query.hint:
                 request["link_title"] = suspect.query.hint
             if hints:
@@ -949,17 +958,21 @@ async def _review_suspects(resolver: _Resolver, llm: LLMClient, pdf_path: Path |
                 ]
             requests.append(request)
         try:
-            raw, _ = await llm.complete(
-                stage="prescan", system_prompt=_LLM_SYSTEM,
-                user_prompt=json.dumps({"citations": requests, "bibliography": bibliography}, ensure_ascii=False),
-                temperature=0, max_tokens=2600, max_retries=0, prefer_stream=False,
-            )
-            answers = structure_json(raw).get("repairs")
-        except (LLMError, OSError, ValueError, TypeError):
-            logger.info("Grounded citation review unavailable; deterministic repairs retained", exc_info=True)
+            async with slots:
+                raw, _ = require_complete(
+                    await llm.complete(
+                        stage="prescan", system_prompt=_LLM_SYSTEM,
+                        user_prompt=json.dumps({"citations": requests, "bibliography": bibliography}, ensure_ascii=False),
+                        temperature=0, prefer_stream=True,
+                    )
+                )
+            payload = try_parse_json_payload(raw)
+        except (LLMError, OSError, ValueError, TypeError) as exc:
+            logger.info("Citation review batch %d unavailable: %s", start // _BATCH_SIZE + 1, exc)
             return
+        answers = payload.get("repairs") if isinstance(payload, dict) else None
         if not isinstance(answers, list):
-            continue
+            return
         answer_counts = Counter(
             answer.get("id") for answer in answers if isinstance(answer, dict) and isinstance(answer.get("id"), str)
         )
@@ -977,3 +990,5 @@ async def _review_suspects(resolver: _Resolver, llm: LLMClient, pdf_path: Path |
             for suspect in group:
                 suspect.choice = target
                 suspect.rejected = target is None
+
+    await gather_cancellable(*(review_batch(start) for start in range(0, len(groups), _BATCH_SIZE)))

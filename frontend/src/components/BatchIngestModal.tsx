@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { api, PAPER_INGEST_LIMIT } from "../lib/api";
+import { formatIngestError } from "../lib/llmErrors";
 import { isExistingIngest } from "../lib/paperOmni";
 import type { PaperIngestResultItem } from "../types/api";
 
@@ -25,6 +26,9 @@ interface BatchIngestModalProps {
   open: boolean;
   onClose: () => void;
   checkCommunityEnabled: boolean;
+  llmUnconfigured?: boolean;
+  onOpenSettings?: () => void;
+  onOpenOnboarding?: () => void;
   onCommunityImported: CommunityImported;
   onIngested: (items: PaperIngestResultItem[], tagsRequested: boolean) => Promise<void>;
   onOpenPaper: (paperId: string) => void;
@@ -66,6 +70,9 @@ function BatchIngestDialog({
   onIngested,
   onOpenPaper,
   checkCommunityEnabled,
+  llmUnconfigured = false,
+  onOpenSettings,
+  onOpenOnboarding,
   onCommunityImported,
 }: Omit<BatchIngestModalProps, "open">) {
   const [parseInputs, setParseInputs] = useState<string[]>([]);
@@ -317,6 +324,26 @@ function BatchIngestDialog({
             </div>
           </div>
 
+          {llmUnconfigured && (
+            <div className="pf-import-llm-banner" role="status">
+              <AlertCircle size={15} aria-hidden="true" />
+              <span>尚未配置 AI 模型，自行解析论文前需先完成模型配置（命中社区精读仍可直接导入）。</span>
+              {(onOpenSettings || onOpenOnboarding) && (
+                <button
+                  type="button"
+                  className="pf-btn pf-btn-soft pf-btn-xs"
+                  disabled={submitting}
+                  onClick={() => {
+                    dismiss();
+                    (onOpenSettings ?? onOpenOnboarding)?.();
+                  }}
+                >
+                  前往设置
+                </button>
+              )}
+            </div>
+          )}
+
           {hits.map((hit) => <CommunityHitPrompt key={hit.input} hit={hit}
             onImported={async (result) => {
               const single = total === 1;
@@ -333,21 +360,27 @@ function BatchIngestDialog({
               {results.map((item, index) => {
                 const { paper_id: paperId } = item;
                 const failed = item.status === "error";
+                const formattedError = failed ? formatIngestError(item.error) : null;
                 return (
                   <li key={`${item.input_raw}-${index}`} className={`pf-import-result${failed ? " is-error" : ""}`}>
                     {failed ? <AlertCircle size={15} aria-hidden="true" /> : <CheckCircle2 size={15} aria-hidden="true" />}
                     <div className="pf-import-result-copy">
                       <strong title={item.input_raw}>{item.input_raw}</strong>
-                      <span>{failed ? item.error || "导入失败" : isExistingIngest(item) ? "已在论文库中" :
+                      <span>{failed ? formattedError!.message : isExistingIngest(item) ? "已在论文库中" :
                         item.deduplicated ? "已加入重新翻译队列" : "已加入解析队列"}</span>
                     </div>
-                    {paperId && (
+                    {paperId ? (
                       <button type="button" className="pf-btn pf-btn-ghost pf-btn-xs"
                         disabled={submitting} onClick={() => { onOpenPaper(paperId); dismiss(); }}>
                         打开阅读
                         <ArrowRight size={13} aria-hidden="true" />
                       </button>
-                    )}
+                    ) : formattedError?.isLlmConfigError && (onOpenSettings || onOpenOnboarding) ? (
+                      <button type="button" className="pf-btn pf-btn-soft pf-btn-xs"
+                        disabled={submitting} onClick={() => { dismiss(); (onOpenSettings ?? onOpenOnboarding)?.(); }}>
+                        前往设置
+                      </button>
+                    ) : null}
                   </li>
                 );
               })}

@@ -1028,6 +1028,7 @@ def share_events(response):
 @pytest.mark.parametrize(("catalog_state", "version", "rejected"), [
     ("same", "v10", "社区书库已收录该版本，无需重复提交"),
     ("downgrade", "v11", "社区书库已有更新版本 v11，无需提交旧版本"),
+    ("downgrade", 11, "社区书库已有更新版本 v11，无需提交旧版本"),
     ("new", None, None),
     ("upgrade", "v2", None),
     ("unreachable", None, None),
@@ -1312,7 +1313,9 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         if url.startswith((GATEWAY, upload_root)):
             outbound = kwargs["client"]
             assert not outbound.is_closed
-            assert kwargs["strict_public"] and kwargs["max_redirects"] == 0
+            assert not kwargs.get("allow_private", False)
+            assert kwargs.get("https_only") is True and kwargs["max_redirects"] == 0
+            assert outbound._trust_env is True
             submission_clients.add(outbound)
         return await fetch(url, **kwargs)
 
@@ -1660,3 +1663,172 @@ async def test_settings_env_defaults_and_overrides(app_env, monkeypatch):
     assert (await client.get("/api/settings")).json()["community_source_url"] == "https://new-source.example"
     await client.patch("/api/settings", json={"community_source_url": ""})
     assert (await client.get("/api/settings")).json()["community_source_url"] == ""
+
+
+@pytest.mark.parametrize(("status", "error", "expected"), [
+    (403, "GitHub account is too new", "GitHub 账号注册时间过短，暂不支持署名提交，可取消勾选署名改用匿名分享"),
+    (409, "submission branch already exists", "该论文已有正在处理中的提交分支，请稍后再试或前往仓库查看现有 PR"),
+    (409, "submission branches already exist", "该论文已有正在处理中的提交分支，请稍后再试或前往仓库查看现有 PR"),
+])
+def test_gateway_403_too_new_and_409_branch_exists_map_to_chinese(status, error, expected):
+    resp = security.SafeFetchResult(
+        url=f"{GATEWAY}/api/submit/presign",
+        initial_url=f"{GATEWAY}/api/submit/presign",
+        status_code=status,
+        headers={},
+        content_type="application/json",
+        content=json.dumps({"error": error}).encode("utf-8"),
+    )
+    exc = community_sharing._gateway_error(resp, attributed=True)
+    assert isinstance(exc, CommunityError)
+    assert str(exc) == expected
+
+
+@pytest.mark.parametrize(("translated_count", "expected_ok"), [
+    (8, False),
+    (9, True),
+    (10, True),
+])
+async def test_submission_preflight_enforces_90_percent_translation_coverage(
+    source_db, translated_count, expected_ok,
+):
+    paper, _ = await populate_paper(source_db)
+    blocks = []
+    for idx in range(10):
+        zh = f"<p>第 {idx} 段译文</p>" if idx < translated_count else None
+        blocks.append(
+            PaperBlock(
+                paper_id=paper.id,
+                block_id=f"b_{idx:04d}",
+                order_index=idx,
+                translatable=True,
+                en_html=f"<p>Paragraph {idx}</p>",
+                en_text=f"Paragraph {idx}",
+                en_plain=f"Paragraph {idx}",
+                draft_zh=f"第 {idx} 段译文" if zh else None,
+                draft_zh_html=zh,
+                status="draft" if zh else "pending",
+            )
+        )
+    # Non-translatable passthrough blocks must not penalize translation coverage
+    for idx in range(5):
+        blocks.append(
+            PaperBlock(
+                paper_id=paper.id,
+                block_id=f"b_pt_{idx:04d}",
+                order_index=10 + idx,
+                kind="passthrough",
+                translatable=False,
+                en_html="<figure><img src='x.png'/></figure>",
+                en_text="",
+                en_plain="",
+                status="skipped",
+            )
+        )
+    await source_db.replace_paper_blocks(paper.id, blocks, preserve_translation_state=True)
+    latest = await source_db.get_paper(paper.id)
+    key, reason = await community_sharing.submission_preflight(source_db, latest)
+    assert key == paper.canonical_key
+    if expected_ok:
+        assert reason is None
+    else:
+        assert reason is not None and "90%" in reason
+
+
+async def test_export_sanitizes_front_matter_links_and_sets_read_snapshot_busy_timeout(
+    source_db, tmp_path,
+):
+    from backend.community.export import read_snapshot
+    from backend.schemas import FrontMatterLink, PaperFrontMatter
+
+    async with read_snapshot(source_db.db_path) as conn:
+        [row] = await conn.execute_fetchall("PRAGMA busy_timeout")
+        assert row[0] == 10000
+
+    paper, _ = await populate_paper(source_db)
+    await source_db.update_paper(
+        paper.id,
+        front_matter=PaperFrontMatter(
+            links=[
+                FrontMatterLink(
+                    kind="github",
+                    label="Code",
+                    url="https://github.com/org/repo?utm_source=twitter&token=abc#readme",
+                ),
+                FrontMatterLink(kind="email", label="Email", url="mailto:author@stanford.edu"),
+                FrontMatterLink(kind="email", label="BadEmail", url="mailto:root@localhost"),
+                FrontMatterLink(kind="demo", label="Local", url="http://127.0.0.1:8080/demo"),
+                FrontMatterLink(kind="other", label="LAN", url="http://intranet.local/doc"),
+                FrontMatterLink(kind="other", label="XSS", url="javascript:alert(1)"),
+                FrontMatterLink(kind="other", label="File", url="file:///etc/passwd"),
+            ]
+        ),
+    )
+    exported = await export_paper_bundle(source_db, paper.id, tmp_path / "export_fm", contributor=LOGIN)
+    fm = exported.bundle.paper.front_matter
+    assert fm is not None
+    assert [(link.kind, link.url) for link in fm.links] == [
+        ("github", "https://github.com/org/repo"),
+        ("email", "mailto:author@stanford.edu"),
+    ]
+
+
+async def test_community_clients_support_tun_fake_ip_and_https_proxy(
+    app_env, monkeypatch,
+):
+    _, client, _ = app_env
+
+    async def tun_dns(_host, _port):
+        return ["198.18.16.46"]
+
+    monkeypatch.setattr(security, "_default_resolve_host", tun_dns)
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+
+    with respx.mock(assert_all_called=False) as routes:
+        routes.get(f"{SOURCE_URL}/catalog.json").mock(
+            return_value=httpx.Response(200, json={"schema_version": 1, "papers": []})
+        )
+        routes.post("https://github.com/login/device/code").mock(
+            return_value=httpx.Response(200, json={
+                "device_code": "dc",
+                "user_code": "AAAA-BBBB",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 600,
+                "interval": 5,
+            })
+        )
+        cat = (await client.get("/api/community/catalog")).json()
+        assert cat["reachable"] is True
+        dev = await client.post("/api/community/github/device-start")
+        assert dev.status_code == 200
+
+    # Non-HTTPS public community source is blocked when private mode is disabled
+    await client.patch("/api/settings", json={"community_source_url": "http://community.example/published"})
+    blocked = (await client.get("/api/community/catalog", params={"refresh": True})).json()
+    assert blocked["reachable"] is False and "blocked" in (blocked["error"] or "")
+
+    # Verify community source client honors HTTPS_PROXY
+    seen = []
+
+    async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            seen.append(headers.split(b"\r\n", 1)[0])
+            writer.write(b"HTTP/1.1 502 ProxyHit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    async with server:
+        proxied = (await client.get("/api/community/catalog", params={"refresh": True})).json()
+    assert proxied["reachable"] is False
+    assert seen == [b"CONNECT community.example:443 HTTP/1.1"]
+

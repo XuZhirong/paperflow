@@ -9,10 +9,10 @@ import json
 import logging
 import tempfile
 from collections.abc import Awaitable, Callable, Coroutine
-from functools import partial
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
+import pymupdf
 from pydantic import TypeAdapter, ValidationError
 
 from .config import DATA_DIR, PRESCAN_MAX_CHARS, get_paper_dir
@@ -21,10 +21,10 @@ from .db import (
     ActiveJobExistsError,
     Database,
     PaperStructureChangedError,
-    render_plain_with_placeholders,
     utc_now_iso,
 )
 from .events import EventBus
+from .sources.layout_enricher import optimize_layout_with_llm
 from .paper_domains import replace_paper_domain_tags
 from .schemas import (
     JobState,
@@ -40,6 +40,7 @@ from .schemas import (
 from .sources.resolver import (
     NonPaperPDFError,
     ResolvedInput,
+    discard_staged_pdf_url,
     is_academic_doi_record,
     is_high_confidence_paper_match,
     is_known_proceedings_paper_url,
@@ -50,6 +51,11 @@ from .sources.resolver import (
     query_crossref_doi,
     resolved_to_dict,
 )
+from .storage_cleanup import (
+    cleanup_completed_tex_source,
+    collect_referenced_assets,
+    prune_unreferenced_paper_assets,
+)
 from .translator.llm_client import (
     LLMAuthError,
     LLMClient,
@@ -59,7 +65,12 @@ from .translator.llm_client import (
     llm_priority,
 )
 from .translator.pipeline import refresh_pdf_visual_blocks
-from .translator.provenance import capture_translation_models
+from .translator.provenance import (
+    capture_translation_models,
+    capture_usage_stats,
+    current_usage_stats,
+    track_stage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +82,11 @@ _RETRANSLATE_PROGRESS = (0.0, 0.12, 0.76, 0.99)
 _HEAL_TERMINAL_ERRORS = (LLMAuthError, LLMConfigError, NonPaperPDFError)
 _HEAL_TERMINAL_ERROR_PREFIXES = tuple(f"{cls.__name__}:" for cls in _HEAL_TERMINAL_ERRORS)
 _RESOLVED_INPUT_ADAPTER = TypeAdapter(ResolvedInput)
-_DualPDFResult = Literal["ready", "retry", "blocked"] | None
+
+
+def _pdf_page_count(path: Path) -> int:
+    with pymupdf.open(path) as document:
+        return document.page_count
 
 
 class _BabelDocQualityError(RuntimeError):
@@ -118,75 +133,6 @@ def _merge_unique_modes(existing: list[RenderMode], *extras: RenderMode) -> list
     return out
 
 
-class _ParallelImportProgress:
-    """Serialize primary-job updates and keep PDF progress independent of HTML step counts."""
-
-    def __init__(self, scheduler: JobScheduler, paper_id: str, job_id: str, start: float, end: float) -> None:
-        self.scheduler = scheduler
-        self.paper_id = paper_id
-        self.job_id = job_id
-        self.start = start
-        self.end = end
-        self.html = start
-        self.pdf = 0.0
-        self.last = start
-        self.stage = "translating"
-        self.label = "正在逐句并发翻译正文"
-        self.lock = asyncio.Lock()
-
-    def _combined(self) -> float:
-        return min(self.end, max(self.last, round(0.55 * self.html + 0.45 * (
-            self.start + (self.end - self.start) * self.pdf
-        ), 4)))
-
-    async def set_stage(
-        self, *, progress: float, pipeline_state: PaperPipelineState, stage: str, stage_label: str,
-        completed_steps: int | None = None, total_steps: int | None = None, failed_steps: int | None = None,
-    ) -> None:
-        async with self.lock:
-            self.html = max(self.html, progress)
-            self.stage, self.label = stage, stage_label
-            self.last = self._combined()
-            await self.scheduler._set_stage(
-                self.paper_id, self.job_id, pipeline_state=pipeline_state, stage=stage,
-                stage_label=stage_label, progress=self.last, completed_steps=completed_steps,
-                total_steps=total_steps, failed_steps=failed_steps,
-            )
-
-    async def report_html(
-        self, progress: float, stage: str, label: str, completed: int, total: int, failed: int,
-    ) -> None:
-        async with self.lock:
-            self.html = max(self.html, progress)
-            self.stage, self.label = stage, label
-            await self._publish(self._combined(), completed_steps=completed, total_steps=total, failed_steps=failed)
-
-    async def report_pdf(self, fraction: float, _label: str = "") -> None:
-        async with self.lock:
-            self.pdf = max(self.pdf, min(1.0, fraction))
-            combined = self._combined()
-            if combined - self.last >= 0.005 or (combined == self.end and combined > self.last):
-                await self._publish(combined)
-
-    async def finish_html(self) -> None:
-        async with self.lock:
-            self.html = self.end
-            if (combined := self._combined()) > self.last:
-                await self._publish(combined)
-
-    async def _publish(self, progress: float, **counts: int) -> None:
-        self.last = progress
-        job = await self.scheduler.db.update_job(
-            self.job_id, progress=progress, stage=self.stage, stage_label=self.label, **counts,
-        )
-        if job is not None:
-            await self.scheduler.event_bus.emit(self.paper_id, "job_progress", {
-                "job_type": job.job_type, "status": "running", "stage": job.stage, "stage_label": job.stage_label,
-                "progress": job.progress, "completed_steps": job.completed_steps,
-                "total_steps": job.total_steps, "failed_steps": job.failed_steps,
-            }, job_id=self.job_id)
-
-
 class JobScheduler:
     """Coordinates paper-level concurrency, lifecycle checkpoints, cancellation, and SSE updates."""
 
@@ -229,10 +175,11 @@ class JobScheduler:
         self._lazy_pdf_tasks: dict[str, asyncio.Task[Any]] = {}
         self._layout_tasks: dict[str, asyncio.Task[Any]] = {}
         self._prewarm_tasks: dict[str, asyncio.Task[Any]] = {}
-        self._prewarm_priorities: dict[str, LLMPriority] = {}
         self._auto_dual_pdf_tasks: dict[str, asyncio.Task[Any]] = {}
         self._heal_tasks: dict[str, asyncio.Task[Any]] = {}
         self._dispatch_lock = asyncio.Lock()
+        self._usage_write_lock = asyncio.Lock()
+        self._auto_pdf_slot = asyncio.Semaphore(1)
         self._wakeup_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._dispatcher_task: asyncio.Task[None] | None = None
@@ -273,8 +220,14 @@ class JobScheduler:
                 self._startup_sweep(), name="paperflow-startup-sweep"
             )
 
-    async def stop(self, timeout: float = 5.0) -> None:
+    async def stop(self, timeout: float | None = None) -> None:
         """Gracefully cancel and await all running paper jobs and background tasks on shutdown."""
+        if timeout is None:
+            kill_grace = getattr(self.babel_runner, "kill_grace_sec", None)
+            if isinstance(kill_grace, (float, int)) and not isinstance(kill_grace, bool):
+                timeout = max(5.0, float(kill_grace) + 3.0)
+            else:
+                timeout = 8.0
         self._stop_event.set()
         self._wakeup_event.set()
 
@@ -307,7 +260,6 @@ class JobScheduler:
         self._active_job_ids.clear()
         for task_map in self._background_task_maps():
             task_map.clear()
-        self._prewarm_priorities.clear()
 
     async def _is_supplemental_pdf_job(
         self, job: JobState, paper: PaperDetail | None = None
@@ -398,7 +350,9 @@ class JobScheduler:
 
     async def _cancel_reading_artifacts(self, paper_id: str, *, timeout: float | None = None) -> bool:
         tasks = [
-            task for task_map in (self._layout_tasks, self._prewarm_tasks, self._heal_tasks)
+            task for task_map in (
+                self._layout_tasks, self._prewarm_tasks, self._heal_tasks, self._auto_dual_pdf_tasks,
+            )
             if (task := task_map.get(paper_id)) is not None and not task.done()
         ]
         for task in tasks:
@@ -628,10 +582,18 @@ class JobScheduler:
         if self._stop_event.is_set():
             work.close()
             return None
-        task = asyncio.create_task(work, name=f"{name}-{paper_id}")
+        async def tracked() -> T:
+            result = await work
+            if not self._stop_event.is_set():
+                await self._persist_usage_summary(paper_id)
+            return result
+
+        task = asyncio.create_task(tracked(), name=f"{name}-{paper_id}")
         task_map[paper_id] = task
 
         def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if inspect.getcoroutinestate(work) == inspect.CORO_CREATED:
+                work.close()
             if task_map.get(paper_id) is done_task:
                 task_map.pop(paper_id, None)
 
@@ -728,14 +690,15 @@ class JobScheduler:
                 llm_client = getattr(self.pipeline, "llm", None)
                 hints = pdf_profile
                 if llm_client is not None:
-                    hints = await sources_mod.optimize_layout_with_llm(
-                        cur_paper,
-                        cur_blocks,
-                        pdf_profile,
-                        llm=llm_client,
-                        data_dir=self.data_dir,
-                        db=self.db,
-                    )
+                    with track_stage("layout"):
+                        hints = await optimize_layout_with_llm(
+                            cur_paper,
+                            cur_blocks,
+                            pdf_profile,
+                            llm=llm_client,
+                            data_dir=self.data_dir,
+                            db=self.db,
+                        )
                 if not hints.llm_enriched:
                     if cached_layout is not None and cached_layout.llm_enriched:
                         return  # Keep the usable v1 layout until enrichment succeeds.
@@ -772,10 +735,13 @@ class JobScheduler:
 
         async def _prewarm() -> bool | None:
             try:
-                return await self._prepare_reading_artifacts(
+                ready = await self._prepare_reading_artifacts(
                     paper_id, include_focus=include_focus, priority=priority,
                     retry_delays=self.artifact_retry_delays,
                 )
+                if not ready and await self._healable_paper(paper_id) is not None:
+                    self._schedule_heal(paper_id)
+                return ready
             except (LLMAuthError, LLMConfigError) as exc:
                 logger.warning("AI prewarm cannot run for %s: %s", paper_id, exc)
                 return None
@@ -783,15 +749,7 @@ class JobScheduler:
                 logger.exception("AI prewarm failed for %s", paper_id)
                 return False
 
-        task = self._start_background_task(self._prewarm_tasks, paper_id, _prewarm(), name="bg-ai")
-        if task is not None:
-            self._prewarm_priorities[paper_id] = priority
-
-            def _forget_priority(_: asyncio.Task[Any]) -> None:
-                if self._prewarm_priorities.get(paper_id) is priority:
-                    self._prewarm_priorities.pop(paper_id, None)
-
-            task.add_done_callback(_forget_priority)
+        self._start_background_task(self._prewarm_tasks, paper_id, _prewarm(), name="bg-ai")
 
     async def _prepare_reading_artifacts(
         self,
@@ -815,6 +773,10 @@ class JobScheduler:
                         data = await work()
                     if data:
                         await self.event_bus.emit(paper_id, event, data)
+                        if event == "blog_ready":
+                            paper = await self.db.get_paper(paper_id)
+                            if paper is not None and paper.insight is not None:
+                                await self.event_bus.emit(paper_id, "insight_ready", data)
                     if data is not None:
                         return True
                 except (LLMAuthError, LLMConfigError):
@@ -910,35 +872,20 @@ class JobScheduler:
     async def _settle_reading_artifacts(
         self, paper_id: str, job_id: str, cancel_event: asyncio.Event,
         task: asyncio.Task[Any] | None, *, progress: float,
-        parallel_progress: _ParallelImportProgress | None = None,
         preserve_paper_state: bool = False,
     ) -> bool | None:
-        """Wait for prewarm without turning an optional artifact failure into a failed import."""
+        """Wait for a snapshot of prewarm progress while leaving the task tracked on timeout."""
         if task is None:
             return True
-        if not task.done():
-            priority = self._prewarm_priorities.get(paper_id)
-            if priority is not None:
-                priority.promote(1)
-            set_stage = parallel_progress.set_stage if parallel_progress else partial(
-                self._set_stage, paper_id, job_id, preserve_paper_state=preserve_paper_state,
-            )
-            await set_stage(
-                pipeline_state="polishing", stage="polishing",
-                stage_label="正在准备论文解读与可视化", progress=progress,
-            )
 
-        async def _wait() -> bool | None:
-            return await task
+        async def wait() -> bool | None:
+            return await asyncio.shield(task)
 
         try:
             async with asyncio.timeout(self.artifact_settle_timeout):
-                return await self._await_cancellable(_wait(), cancel_event)
+                return await self._await_cancellable(wait(), cancel_event)
         except TimeoutError:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            logger.warning("AI artifact delivery deadline reached for %s; deferring missing work", paper_id)
+            logger.debug("AI artifacts are still preparing for %s", paper_id)
             return False
 
     def _has_babeldoc_runtime(self) -> bool:
@@ -985,7 +932,8 @@ class JobScheduler:
 
         from .sources.pdf_vlm_parser import screen_pdf_document
 
-        await screen_pdf_document(origin, llm_client=self.llm_client)
+        with track_stage("pdf_screening"):
+            await screen_pdf_document(origin, llm_client=self.llm_client)
         return True
 
     async def _screen_job_pdf(
@@ -1046,31 +994,37 @@ class JobScheduler:
             self.notify()
             return True
 
-    def _schedule_auto_dual_pdf(self, paper_id: str) -> None:
-        """Enqueue supplemental PDF translation once the original file is available."""
-        if not self._has_babeldoc_runtime():
+    def _schedule_auto_dual_pdf(self, paper_id: str, job_id: str | None = None, *, allow_download: bool = True) -> None:
+        """Generate a supplemental PDF after the primary HTML job has committed."""
+        if not self._has_babeldoc_runtime() or not callable(getattr(self.babel_runner, "translate_pdf", None)):
             return
         existing = self._auto_dual_pdf_tasks.get(paper_id)
         if self._stop_event.is_set() or (existing is not None and not existing.done()):
             return
 
-        async def _enqueue() -> None:
+        async def generate() -> None:
             try:
                 lazy_pdf = self._lazy_pdf_tasks.get(paper_id)
                 if lazy_pdf is not None:
                     await asyncio.shield(lazy_pdf)
-                await self._enqueue_auto_dual_pdf(paper_id, allow_download=True)
+                paper = await self.db.get_paper(paper_id)
+                if (
+                    paper is None or await self.db.get_active_job_for_paper(paper_id)
+                    or not self._can_generate_dual_pdf(paper, allow_download=allow_download)
+                ):
+                    return
+                await self._run_import_dual_pdf(paper, job_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Auto-enqueue of dual PDF failed for %s: %s", paper_id, exc)
+                logger.warning("Background dual PDF generation failed for %s: %s", paper_id, exc)
 
-        self._start_background_task(self._auto_dual_pdf_tasks, paper_id, _enqueue(), name="auto-pdf")
+        self._start_background_task(self._auto_dual_pdf_tasks, paper_id, generate(), name="auto-pdf")
 
     async def _record_translation_stage(
         self, paper_id: str, stage: str, work: Awaitable[Any], *, completed_key: str,
     ) -> None:
-        with capture_translation_models() as models:
+        with capture_translation_models() as models, track_stage(stage):
             result = await work
         if models and isinstance(result, dict) and result.get(completed_key):
             await self.db.record_translation_models(paper_id, stage, models)
@@ -1080,7 +1034,7 @@ class JobScheduler:
         paper: PaperDetail,
         origin: Path,
         cancel_event: asyncio.Event,
-        on_progress: Callable[[float, str], Awaitable[None]],
+        on_progress: Callable[[float, str], Awaitable[None]] | None,
         *,
         background_auto: bool = False,
         parallel_with_html: bool = False,
@@ -1099,7 +1053,7 @@ class JobScheduler:
         )
         stats: dict[str, int] = {}
         with output as output_dir:
-            with capture_translation_models() as models:
+            with capture_translation_models() as models, track_stage("dual_pdf"):
                 mono, dual = await self.babel_runner.translate_pdf(
                     paper_id=paper.id, input_pdf=origin, output_dir=Path(output_dir),
                     settings=settings, glossary_terms=glossary_terms, brief=paper.brief,
@@ -1115,74 +1069,84 @@ class JobScheduler:
                     raise _BabelDocQualityError(
                         f"双语 PDF 未发布：空响应回退 {fallback} 处，截断 {truncated} 处"
                     )
-                if not (mono and dual and Path(mono).is_file() and Path(dual).is_file()):
-                    raise RuntimeError("BabelDOC did not produce both PDF files")
-                mono = Path(mono).replace(paper_dir / "mono.pdf")
+                if not (dual and Path(dual).is_file()):
+                    raise RuntimeError("BabelDOC did not produce dual PDF file")
+                if mono and Path(mono).is_file():
+                    mono = Path(mono).replace(paper_dir / "mono.pdf")
+                else:
+                    mono = None
+                    stale_mono = paper_dir / "mono.pdf"
+                    if stale_mono.exists() and not stale_mono.is_symlink() and stale_mono.is_file():
+                        with contextlib.suppress(OSError):
+                            stale_mono.unlink()
                 dual = Path(dual).replace(paper_dir / "dual.pdf")
+            else:
+                mono = Path(mono) if (mono and Path(mono).is_file()) else None
         if models and dual:
             await self.db.record_translation_models(paper.id, "pdf_translate", models)
         return mono, dual, stats
 
-    async def _run_import_dual_pdf(
-        self, paper_id: str, cancel_event: asyncio.Event, progress: _ParallelImportProgress,
-    ) -> _DualPDFResult:
-        """Generate both PDF variants in the primary import without changing its HTML state."""
-        paper = await self.db.get_paper(paper_id)
-        if paper is None:
-            return None
+    async def _run_import_dual_pdf(self, paper: PaperDetail, job_id: str | None) -> None:
+        paper_id = paper.id
+        cancel_event = asyncio.Event()
         origin = self._local_origin_pdf(paper)
-        lazy_pdf = self._lazy_pdf_tasks.get(paper_id)
-        if origin is None and lazy_pdf is not None:
-            async def _wait_for_origin() -> None:
-                await asyncio.shield(lazy_pdf)
-
-            await self._await_cancellable(_wait_for_origin(), cancel_event)
-            paper = await self.db.get_paper(paper_id) or paper
-            origin = self._local_origin_pdf(paper)
         if origin is None:
-            return "retry" if lazy_pdf is not None else None
+            from . import sources as sources_mod
 
-        try:
-            await self._screen_job_pdf(paper, origin, progress.job_id, cancel_event)
-        except _HEAL_TERMINAL_ERRORS as exc:
-            logger.warning("In-job dual PDF skipped for %s: %s", paper_id, exc)
-            return "blocked"
-
-        async def _on_pdf_progress(fraction: float, stage: str) -> None:
-            # The worker can report 100% before moving its files into place.
-            await progress.report_pdf(min(0.99, fraction), stage)
-
-        for attempt in range(2):
-            if cancel_event.is_set():
-                raise asyncio.CancelledError("Job cancelled before dual PDF generation")
+            job = await self.db.get_job(job_id) if job_id else None
+            resolved = _decode_resolved(job.payload.get("resolved")) if job else None
+            if resolved is None:
+                resolved = await sources_mod.resolve_input(
+                    paper.arxiv_id or paper.input_raw, data_dir=self.data_dir,
+                )
             try:
-                latest = await self.db.get_paper(paper_id)
-                if latest is None:
-                    return None
-                mono, dual, _ = await self._translate_pdf_artifacts(
-                    latest, origin, cancel_event, _on_pdf_progress, parallel_with_html=True,
-                )
-                saved = await self.db.update_paper(
-                    paper_id, origin_pdf_path=str(origin), mono_pdf_path=str(mono), dual_pdf_path=str(dual),
-                    add_available_modes=("pdf_origin", "pdf_babeldoc"),
-                )
-                if saved is None:
-                    return None
-            except (LLMAuthError, LLMConfigError) as exc:
-                logger.warning("In-job dual PDF blocked for %s: %s", paper_id, exc)
-                return "blocked"
-            except _BabelDocQualityError as exc:
-                logger.warning("In-job dual PDF rejected for %s: %s", paper_id, exc)
-                return "retry"
+                origin = await sources_mod.ensure_origin_pdf(paper_id, resolved, data_dir=self.data_dir)
+            finally:
+                discard_staged_pdf_url(resolved, data_dir=self.data_dir)
+        if origin is None:
+            return
+        origin = Path(origin)
+        if job_id is None:
+            await self.screen_pdf_import(paper, origin)
+        else:
+            await self._screen_job_pdf(paper, origin, job_id, cancel_event)
+
+        delays = (0.0, self.dual_pdf_retry_delay, *self.heal_retry_delays)
+        for index, delay in enumerate(delays):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with self._auto_pdf_slot:
+                    if self._stop_event.is_set() or await self.db.get_active_job_for_paper(paper_id):
+                        return
+                    latest = await self.db.get_paper(paper_id)
+                    if latest is None or not self._can_generate_dual_pdf(latest):
+                        return
+                    mono, dual, _ = await self._translate_pdf_artifacts(
+                        latest, origin, cancel_event, None, background_auto=True,
+                    )
+                    saved = await self.db.update_paper(
+                        paper_id,
+                        origin_pdf_path=str(origin),
+                        mono_pdf_path=str(mono) if mono is not None else None,
+                        dual_pdf_path=str(dual),
+                        add_available_modes=("pdf_origin", "pdf_babeldoc"),
+                    )
+            except _HEAL_TERMINAL_ERRORS:
+                raise
             except Exception as exc:
-                logger.warning("In-job dual PDF attempt %d failed for %s: %s", attempt + 1, paper_id, exc)
-                if attempt == 1:
-                    return "retry"
-                await self._await_cancellable(asyncio.sleep(self.dual_pdf_retry_delay), cancel_event)
+                if index + 1 == len(delays):
+                    raise
+                logger.warning("Supplemental PDF attempt %d failed for %s: %s", index + 1, paper_id, exc)
             else:
-                await progress.report_pdf(1.0)
-                return "ready"
-        return None
+                if saved is not None:
+                    await self.event_bus.emit(paper_id, "dual_pdf_ready", {
+                        "active_mode": saved.active_mode,
+                        "available_modes": saved.available_modes,
+                        "pipeline_state": saved.pipeline_state,
+                    }, job_id=job_id)
+                    await self.event_bus.emit(paper_id, "resync", {"reason": "dual_pdf_ready"})
+                return
 
     async def _healable_paper(self, paper_id: str, *, allow_supplemental: bool = True) -> PaperDetail | None:
         paper = await self.db.get_paper(paper_id)
@@ -1239,7 +1203,9 @@ class JobScheduler:
             and (recovered_blocks or 0 < paper.total_blocks == paper.translated_blocks)
         ):
             stage = {"pipeline_state": "completed", "stage_label": "翻译完成"}
-            await self.db.update_paper(paper_id, **stage, error_message=None, failed_blocks=0)
+            healed_paper = await self.db.update_paper(paper_id, **stage, error_message=None, failed_blocks=0)
+            if healed_paper is not None:
+                paper = await self._cleanup_completed_tex_source(healed_paper)
             await self.event_bus.emit(paper_id, "stage_changed", stage)
             await self.event_bus.emit(paper_id, "paper_ready", {
                 "active_mode": paper.active_mode,
@@ -1330,7 +1296,7 @@ class JobScheduler:
             if paper is None or "html" not in paper.available_modes:
                 return
             await self._heal_reading(paper, set(), priority=LLMPriority(2))
-            await self._enqueue_auto_dual_pdf(paper_id, only_if_idle=True)
+            self._schedule_auto_dual_pdf(paper_id, allow_download=False)
 
         try:
             if self.llm_client is None or not (await self.db.get_settings()).base_url.strip():
@@ -1362,7 +1328,49 @@ class JobScheduler:
     # Job Execution Lifecycle
     # -----------------------------------------------------------------------
 
+    async def _persist_usage_summary(self, paper_id: str, *, ready: bool = False, supplemental: bool = False) -> None:
+        stats = current_usage_stats()
+        if stats is None or (not ready and stats.ready_elapsed_ms is None):
+            return
+        if ready:
+            stats.mark_ready()
+        try:
+            async with self._usage_write_lock:
+                paper = await self.db.get_paper(paper_id)
+                if paper is None:
+                    return
+                report = paper.quality_report
+                previous = report.usage_summary if report else None
+                if not ready and (not previous or previous.get("job_id") != stats.job_id):
+                    return
+                page_count = previous.get("page_count") if previous else None
+                if page_count is None and (origin := self._local_origin_pdf(paper)):
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        page_count = await asyncio.to_thread(_pdf_page_count, origin) or None
+                summary = stats.summary(page_count, previous=previous if supplemental or not ready else None)
+                if report is None:
+                    report = QualityReport(
+                        passed=paper.active_mode == "html",
+                        decision="html_ok" if paper.active_mode == "html" else "fallback_babeldoc",
+                        source_kind=paper.source_kind or ("html_direct" if paper.active_mode == "html" else "pdf_only"),
+                    )
+                if summary != previous:
+                    await self.db.update_paper(paper_id, quality_report=report.model_copy(update={"usage_summary": summary}))
+            if ready:
+                logger.info(
+                    "Paper %s ready: %.2fs, pages=%s, tokens=%d (cached=%d, usage=%d/%d calls)",
+                    paper_id, (summary["total_elapsed_ms"] or 0) / 1000, page_count, summary["total_tokens"],
+                    summary["cached_tokens"], summary["calls_with_usage"], summary["llm_calls"],
+                )
+        except Exception:
+            logger.exception("Could not persist usage summary for %s", paper_id)
+
     async def _execute_job(self, job: JobState, cancel_event: asyncio.Event) -> None:
+        with capture_usage_stats() as stats:
+            stats.job_id = job.id
+            await self._execute_job_impl(job, cancel_event)
+
+    async def _execute_job_impl(self, job: JobState, cancel_event: asyncio.Event) -> None:
         paper_id = job.paper_id
         job_id = job.id
         supplemental_pdf = False
@@ -1441,7 +1449,16 @@ class JobScheduler:
             api_key = ""
             with contextlib.suppress(Exception):
                 api_key = (await self.db.get_settings()).api_key
-            err_msg = redact_secret_text(f"{type(exc).__name__}: {exc}", api_key)[:1000]
+            if isinstance(exc, LLMConfigError):
+                raw_detail = str(exc).strip()
+                formatted_err = (
+                    f"LLMConfigError: 请先在「设置」中配置模型接口地址、模型名称或 API Key（{raw_detail}）"
+                    if raw_detail
+                    else "LLMConfigError: 请先在「设置」中配置模型接口地址、模型名称或 API Key"
+                )
+            else:
+                formatted_err = f"{type(exc).__name__}: {exc}"
+            err_msg = redact_secret_text(formatted_err, api_key)[:1000]
             logger.error("Job %s for paper %s failed: %s", job_id, paper_id, err_msg)
             now = utc_now_iso()
             try:
@@ -1526,6 +1543,43 @@ class JobScheduler:
             )
         except Exception as exc:
             logger.warning("Failed to persist tex_macros.json for %s: %s", paper_id, exc)
+
+    async def _prune_paper_assets(self, paper: PaperDetail | None, blocks: list[PaperBlock]) -> None:
+        if paper is None or not blocks:
+            return
+        try:
+            extra_texts: tuple[str | None, ...] = ()
+            if hasattr(self.db, "get_paper_diagram"):
+                try:
+                    diagram = await self.db.get_paper_diagram(paper.id)
+                    if diagram and diagram.visual_html:
+                        extra_texts = (diagram.visual_html,)
+                except Exception:
+                    extra_texts = ()
+            referenced = collect_referenced_assets(paper, blocks, extra_texts=extra_texts)
+            await asyncio.to_thread(
+                prune_unreferenced_paper_assets,
+                get_paper_dir(paper.id, data_dir=self.data_dir),
+                referenced,
+            )
+        except Exception as exc:
+            logger.debug("Asset pruning skipped for %s: %s", paper.id, exc)
+
+    async def _cleanup_completed_tex_source(self, paper: PaperDetail) -> PaperDetail:
+        try:
+            paper_dir = get_paper_dir(paper.id, data_dir=self.data_dir)
+            _removed, _freed, clear_db = await asyncio.to_thread(
+                cleanup_completed_tex_source,
+                paper_dir,
+                paper.tex_source_path,
+            )
+            if clear_db and paper.tex_source_path is not None:
+                updated = await self.db.update_paper(paper.id, tex_source_path=None)
+                if updated is not None:
+                    return updated
+        except Exception as exc:
+            logger.debug("Completed TeX source cleanup skipped for %s: %s", paper.id, exc)
+        return paper
 
     async def _acquire_sources(
         self, paper: PaperDetail, job_id: str, cancel_event: asyncio.Event
@@ -1623,6 +1677,7 @@ class JobScheduler:
             updated_paper = await self.db.replace_paper_blocks(
                 paper.id, acquired.blocks, data_dir=self.data_dir, **update_fields,
             )
+            await self._prune_paper_assets(updated_paper, acquired.blocks)
         else:
             updated_paper = await self.db.update_paper(paper.id, **update_fields)
             await self.db.reindex_paper_fts(paper.id)
@@ -1733,11 +1788,12 @@ class JobScheduler:
         if paper.dual_pdf_path:
             modes.append("pdf_babeldoc")
         if report and blocks and not diverged and not report.passed:
-            repaired, audited = await repair_html_bad_blocks_with_vlm(
-                paper.id, blocks, report, pdf_path=origin, llm_client=llm,
-                tex_source_path=tex_archive,
-                data_dir=self.data_dir, cancel_event=cancel_event, audit_pages=True,
-            )
+            with track_stage("visual_audit"):
+                repaired, audited = await repair_html_bad_blocks_with_vlm(
+                    paper.id, blocks, report, pdf_path=origin, llm_client=llm,
+                    tex_source_path=tex_archive,
+                    data_dir=self.data_dir, cancel_event=cancel_event, audit_pages=True,
+                )
             if audited is not report:
                 html_ready = audited.passed
                 if html_ready:
@@ -1748,6 +1804,8 @@ class JobScheduler:
                             reconcile_toc_with_pdf_outline, repaired, paper.toc, pdf_path=origin,
                         ),
                     )
+                    if repaired:
+                        await self._prune_paper_assets(updated or paper, repaired)
                     audited_visual_pages = all(
                         issue.code in INTEGRITY_ISSUE_CODES for issue in report.issues if issue.severity == "fail"
                     )
@@ -1778,10 +1836,11 @@ class JobScheduler:
                 completed_steps=done, total_steps=total,
             )
 
-        parsed = await parse_pdf_with_vlm(
-            paper.id, origin, llm_client=llm, settings=await self.db.get_settings(),
-            data_dir=self.data_dir, cancel_event=cancel_event, on_progress=progress, arxiv_id=paper.arxiv_id,
-        )
+        with track_stage("vlm_parse"):
+            parsed = await parse_pdf_with_vlm(
+                paper.id, origin, llm_client=llm, settings=await self.db.get_settings(),
+                data_dir=self.data_dir, cancel_event=cancel_event, on_progress=progress, arxiv_id=paper.arxiv_id,
+            )
         if cancel_event.is_set():
             parsed.discard_assets()
             raise asyncio.CancelledError
@@ -1848,6 +1907,8 @@ class JobScheduler:
             front_matter=parsed.front_matter or paper.front_matter,
             active_mode="html", available_modes=modes, origin_pdf_path=str(origin), scoped_css_path=None,
         )
+        if parsed.blocks:
+            await self._prune_paper_assets(updated or paper, parsed.blocks)
         return updated or paper, True, False
 
     async def _run_prescan_and_sync(
@@ -1871,16 +1932,17 @@ class JobScheduler:
             progress=progress,
             preserve_paper_state=preserve_paper_state,
         )
-        brief, overview = await self._await_cancellable(
-            self.pipeline.run_prescan(
-                paper.id,
-                tex_text=tex_text,
-                tex_macros=tex_macros,
-                term_candidates=term_candidates,
-                preserve_paper_state=preserve_paper_state,
-            ),
-            cancel_event,
-        )
+        with track_stage("prescan"):
+            brief, overview = await self._await_cancellable(
+                self.pipeline.run_prescan(
+                    paper.id,
+                    tex_text=tex_text,
+                    tex_macros=tex_macros,
+                    term_candidates=term_candidates,
+                    preserve_paper_state=preserve_paper_state,
+                ),
+                cancel_event,
+            )
         return await self._sync_prescan_fields(paper, brief, overview)
 
     async def _sync_prescan_fields(self, paper: PaperDetail, brief: Any, overview: Any) -> PaperDetail:
@@ -1911,31 +1973,6 @@ class JobScheduler:
             assert updated is not None
             return updated
         return refreshed
-
-    async def _sync_title_and_abstract_zh(self, paper_id: str) -> None:
-        """Populate `papers.title_zh` and `papers.abstract_zh` from translated blocks if present."""
-        blocks = await self.db.list_blocks(paper_id)
-        title_parts: list[str] = []
-        abstract_parts: list[str] = []
-        for blk in blocks:
-            zh = blk.active_zh_text()
-            if not zh:
-                continue
-            plain = render_plain_with_placeholders(zh, blk.placeholders)
-            if not plain:
-                continue
-            if blk.kind == "title":
-                title_parts.append(plain)
-            elif blk.kind == "abstract":
-                abstract_parts.append(plain)
-
-        updates: dict[str, Any] = {}
-        if title_parts:
-            updates["title_zh"] = " ".join(title_parts)
-        if abstract_parts:
-            updates["abstract_zh"] = "\n".join(abstract_parts)
-        if updates:
-            await self.db.update_paper(paper_id, **updates)
 
     async def _run_html_translation_stages(
         self,
@@ -1999,74 +2036,24 @@ class JobScheduler:
             raise asyncio.CancelledError("Job cancelled after prescan")
 
         blocks = await self.db.list_blocks(paper.id)
+        started_prewarm = bool(blocks and paper.brief is not None)
+        if started_prewarm:
+            self._schedule_background_ai_prewarm(paper.id)
         prewarm = self._prewarm_tasks.get(paper.id)
-        started_prewarm = prewarm is not None or bool(blocks and paper.brief is not None)
-        if prewarm is None and started_prewarm:
-            self._schedule_background_ai_prewarm(paper.id, include_focus=True)
-            prewarm = self._prewarm_tasks.get(paper.id)
-        dual_pdf_task: asyncio.Task[_DualPDFResult] | None = None
-        parallel_progress: _ParallelImportProgress | None = None
-        pdf_result: _DualPDFResult = None
         try:
-            if (
-                not retranslate and paper.brief is not None
-                and not (paper.dual_pdf_path and Path(paper.dual_pdf_path).is_file())
-                and self._has_babeldoc_runtime() and callable(getattr(self.babel_runner, "translate_pdf", None))
-                and (self._local_origin_pdf(paper) is not None or paper.id in self._lazy_pdf_tasks)
-                and (job := await self.db.get_job(job_id)) is not None and job.job_type == "ingest_and_translate"
-            ):
-                parallel_progress = _ParallelImportProgress(self, paper.id, job_id, translate_start, progress_end)
-                dual_pdf_task = asyncio.create_task(
-                    self._run_import_dual_pdf(paper.id, cancel_event, parallel_progress),
-                    name=f"ingest-dual-pdf-{paper.id}",
-                )
-
             await self._translate_and_polish_html(
                 paper.id, job_id, cancel_event, blocks,
                 progress_range=(translate_start, polish_start, progress_end),
-                parallel_progress=parallel_progress,
             )
             html_paper = await self.db.get_paper(paper.id)
             assert html_paper is not None
             failed_blocks = len(await self.db.list_failed_block_ids(paper.id))
             if html_paper.translated_blocks == 0 and failed_blocks:
                 raise RuntimeError("所有可译段落均翻译失败，请检查模型配置或稍后重试")
-            if parallel_progress is not None:
-                await parallel_progress.finish_html()
-
-            if not started_prewarm:
-                self._schedule_background_ai_prewarm(paper.id, include_focus=True)
-                prewarm = self._prewarm_tasks.get(paper.id)
-            artifacts_ready = await self._settle_reading_artifacts(
-                paper.id, job_id, cancel_event, prewarm, progress=progress_end, parallel_progress=parallel_progress,
-            )
-            if dual_pdf_task is not None and parallel_progress is not None:
-                if not dual_pdf_task.done():
-                    await parallel_progress.set_stage(
-                        pipeline_state="polishing", stage="polishing",
-                        stage_label="正在完善双语 PDF", progress=progress_end,
-                    )
-
-                async def _wait_for_dual_pdf() -> _DualPDFResult:
-                    return await asyncio.shield(dual_pdf_task)
-
-                pdf_result = await self._await_cancellable(_wait_for_dual_pdf(), cancel_event)
-                await parallel_progress.report_pdf(1.0)
             if cancel_event.is_set():
                 raise asyncio.CancelledError("Job cancelled before HTML delivery")
         except (Exception, asyncio.CancelledError):
-            children = [task for task in (prewarm, dual_pdf_task) if task is not None]
-            for task in children:
-                if not task.done() and not task.cancelling():
-                    task.cancel()
-            # A force-cancel during cooperative shutdown must not interrupt the
-            # child's process-group cleanup or return before it settles.
-            cleanup = asyncio.gather(*children, return_exceptions=True)
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await cleanup
-                raise
+            await self._cancel_reading_artifacts(paper.id)
             raise
 
         if failed_blocks:
@@ -2086,6 +2073,8 @@ class JobScheduler:
             error_message=None,
         )
         assert final_paper is not None
+        if final_state == "completed":
+            final_paper = await self._cleanup_completed_tex_source(final_paper)
         finished_job = await self.db.update_job(
             job_id,
             status=final_state,
@@ -2097,6 +2086,7 @@ class JobScheduler:
             failed_steps=failed_blocks,
             finished_at=utc_now_iso(),
         )
+        await self._persist_usage_summary(paper.id, ready=True)
         await self.event_bus.emit(
             paper.id,
             "paper_ready",
@@ -2123,91 +2113,104 @@ class JobScheduler:
             job_id=job_id,
         )
         if not cancel_event.is_set():
-            if (pdf_result == "retry" or (pdf_result is None and retry_origin)) and final_paper.translated_blocks > 0:
-                self._schedule_auto_dual_pdf(paper.id)
-            if failed_blocks or artifacts_ready is False:
-                self._schedule_heal(paper.id, include_artifacts=artifacts_ready is not None)
+            if not started_prewarm:
+                self._schedule_background_ai_prewarm(paper.id)
+            artifacts_failed = bool(
+                prewarm is not None and prewarm.done() and not prewarm.cancelled() and prewarm.result() is False
+            )
+            if not retranslate and final_paper.translated_blocks > 0 and (
+                retry_origin or self._local_origin_pdf(final_paper) is not None or paper.id in self._lazy_pdf_tasks
+            ):
+                self._schedule_auto_dual_pdf(paper.id, job_id, allow_download=retry_origin)
+            if failed_blocks or artifacts_failed:
+                self._schedule_heal(paper.id, include_artifacts=artifacts_failed)
 
     async def _translate_and_polish_html(
         self, paper_id: str, job_id: str, cancel_event: asyncio.Event, blocks: list[PaperBlock],
         *, progress_range: tuple[float, float, float],
-        parallel_progress: _ParallelImportProgress | None = None,
     ) -> None:
         translate_start, polish_start, progress_end = progress_range
-        set_stage = parallel_progress.set_stage if parallel_progress else partial(self._set_stage, paper_id, job_id)
-        progress_args = {"progress_sink": parallel_progress.report_html} if parallel_progress else {}
-        # Stage 3: HTML translation (skip already-drafted/polished blocks when resuming)
-        pending_blocks = [
-            b
-            for b in blocks
-            if b.translatable and b.status not in ("draft", "polished")
-        ]
-        if pending_blocks:
-            await set_stage(
-                pipeline_state="translating",
-                stage="translate",
-                stage_label="正在逐句并发翻译正文",
-                progress=translate_start,
-                total_steps=sum(1 for b in blocks if b.translatable),
-                completed_steps=sum(1 for b in blocks if b.translatable and b.draft_zh is not None),
-            )
-            await self._record_translation_stage(
-                paper_id, "translate", self.pipeline.run_translate_html(
-                    paper_id,
-                    job_id=job_id,
-                    cancel_event=cancel_event,
-                    progress_range=(translate_start, polish_start),
-                    **progress_args,
-                ), completed_key="translated",
-            )
-            if cancel_event.is_set():
-                raise asyncio.CancelledError("Job cancelled during HTML translation")
-            await self._sync_title_and_abstract_zh(paper_id)
+        polish_tasks: list[asyncio.Task[None]] = []
+        scheduled: set[str] = set()
+        run_translate = getattr(self.pipeline, "run_translate_html", None)
 
-        # Stage 4: Whole-paper polish for blocks with an unpolished draft
-        blocks_after = await self.db.list_blocks(paper_id)
-        unpolished = [
-            b
-            for b in blocks_after
-            if b.translatable and b.draft_zh is not None and b.polished_zh is None
-        ]
-        if unpolished:
-            await set_stage(
-                pipeline_state="polishing",
-                stage="polish",
-                stage_label="正在全篇对照终审润色",
-                progress=polish_start,
-            )
-            await self._record_translation_stage(
+        def start_polish(block_ids: set[str]) -> None:
+            fresh_ids = block_ids - scheduled
+            if not fresh_ids or cancel_event.is_set():
+                return
+            scheduled.update(fresh_ids)
+            polish_tasks.append(asyncio.create_task(self._record_translation_stage(
                 paper_id, "polish", self.pipeline.run_polish_html(
-                    paper_id,
-                    job_id=job_id,
-                    cancel_event=cancel_event,
-                    progress_range=(polish_start, progress_end),
-                    **progress_args,
+                    paper_id, job_id=job_id, cancel_event=cancel_event, block_ids=fresh_ids,
                 ), completed_key="polished",
-            )
+            )))
+
+        try:
+            pending_blocks = [block for block in blocks if block.translatable and block.status not in ("draft", "polished")]
+            if pending_blocks:
+                await self._set_stage(
+                    paper_id, job_id, pipeline_state="translating", stage="translate",
+                    stage_label="正在逐句并发翻译正文", progress=translate_start,
+                    total_steps=sum(block.translatable for block in blocks),
+                    completed_steps=sum(block.translatable and block.draft_zh is not None for block in blocks),
+                )
+                overlap = "on_draft_chunk" in inspect.signature(run_translate).parameters
+                await self._record_translation_stage(
+                    paper_id, "translate", run_translate(
+                        paper_id, job_id=job_id, cancel_event=cancel_event,
+                        progress_range=(translate_start, polish_start),
+                        **({"on_draft_chunk": start_polish} if overlap else {}),
+                    ), completed_key="translated",
+                )
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("Job cancelled during HTML translation")
+
+            remaining = {
+                block.block_id for block in await self.db.list_blocks(paper_id)
+                if block.translatable and block.draft_zh and not block.polished_zh and block.block_id not in scheduled
+            }
+            if polish_tasks or remaining:
+                await self._set_stage(
+                    paper_id, job_id, pipeline_state="polishing", stage="polish",
+                    stage_label="正在全篇对照终审润色", progress=polish_start,
+                )
+                work = list(polish_tasks)
+                if remaining:
+                    work.append(asyncio.create_task(self._record_translation_stage(
+                        paper_id, "polish", self.pipeline.run_polish_html(
+                            paper_id, job_id=job_id, cancel_event=cancel_event,
+                            progress_range=(polish_start, progress_end),
+                            **({"block_ids": remaining} if scheduled else {}),
+                        ), completed_key="polished",
+                    )))
+                await gather_cancellable(*work)
             if cancel_event.is_set():
                 raise asyncio.CancelledError("Job cancelled during polish")
+        finally:
+            for task in polish_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*polish_tasks, return_exceptions=True)
 
-        refreshed_after_polish = await self.db.get_paper(paper_id)
-        if refreshed_after_polish and refreshed_after_polish.polished_blocks > 0:
-            await self.db.apply_polished_blocks(paper_id, data_dir=self.data_dir)
-            if not refreshed_after_polish.polish_ready:
+        await self._promote_polish(paper_id, job_id)
+
+    async def _promote_polish(self, paper_id: str, job_id: str) -> None:
+        paper = await self.db.get_paper(paper_id)
+        if paper is None:
+            return
+        if paper.polished_blocks:
+            applied = await self.db.apply_polished_blocks(paper_id, data_dir=self.data_dir)
+            if not paper.polish_ready:
                 await self.db.update_paper(paper_id, polish_ready=True)
-            await self.event_bus.emit(
-                paper_id,
-                "polish_ready",
-                {
-                    "polished_blocks": refreshed_after_polish.polished_blocks,
-                    "total_blocks": refreshed_after_polish.total_blocks,
-                    "auto_applied": True,
-                },
-                job_id=job_id,
-            )
-
+            if (sync_meta := getattr(self.pipeline, "_sync_paper_toc_and_meta", None)) and await sync_meta(paper_id):
+                await self.db.reindex_paper_fts(paper_id)
+            if applied or not paper.polish_ready:
+                await self.event_bus.emit(
+                    paper_id, "polish_ready",
+                    {"polished_blocks": paper.polished_blocks, "total_blocks": paper.total_blocks, "auto_applied": True},
+                    job_id=job_id,
+                )
         else:
-            # No promotion means the paper-level title and abstract still need reindexing.
             await self.db.reindex_paper_fts(paper_id)
 
     async def _run_pdf_babeldoc_pipeline(
@@ -2298,10 +2301,9 @@ class JobScheduler:
         if cancel_event.is_set():
             raise asyncio.CancelledError("Job cancelled before BabelDOC translation")
 
-        prewarm = None
         if not supplemental_pdf:
             self._schedule_background_ai_prewarm(paper.id, include_focus=False)
-            prewarm = self._prewarm_tasks.get(paper.id)
+        prewarm = self._prewarm_tasks.get(paper.id)
 
         await self._set_stage(
             paper.id,
@@ -2370,17 +2372,13 @@ class JobScheduler:
             final_label = "PDF 翻译完成"
             warn_msg = None
 
-        artifacts_ready = await self._settle_reading_artifacts(
-            paper.id, job_id, cancel_event, prewarm, progress=0.99,
-            preserve_paper_state=preserve_paper_state,
-        )
         if cancel_event.is_set():
             raise asyncio.CancelledError("Job cancelled before PDF delivery")
 
         refreshed = await self.db.get_paper(paper.id) or paper
         final_modes = _merge_unique_modes(refreshed.available_modes, "pdf_babeldoc", "pdf_origin")
         paper_updates: dict[str, Any] = {
-            "mono_pdf_path": str(mono_path) if mono_path else None,
+            "mono_pdf_path": str(mono_path) if (mono_path and Path(mono_path).is_file()) else None,
             "dual_pdf_path": str(dual_path) if dual_path else None,
             "available_modes": final_modes,
         }
@@ -2406,9 +2404,10 @@ class JobScheduler:
             error_message=warn_msg,
             finished_at=utc_now_iso(),
         )
+        await self._persist_usage_summary(paper.id, ready=True, supplemental=supplemental_pdf)
         await self.event_bus.emit(
             paper.id,
-            "paper_ready",
+            "dual_pdf_ready" if supplemental_pdf else "paper_ready",
             {
                 "active_mode": final_paper.active_mode,
                 "available_modes": final_modes,
@@ -2417,6 +2416,8 @@ class JobScheduler:
             },
             job_id=job_id,
         )
+        if supplemental_pdf:
+            await self.event_bus.emit(paper.id, "resync", {"reason": "dual_pdf_ready"})
         await self.event_bus.emit(
             paper.id,
             "job_progress",
@@ -2433,8 +2434,11 @@ class JobScheduler:
             job_id=job_id,
         )
         repair_pdf = substantial_failure and not supplemental_pdf and self._has_babeldoc_runtime()
-        if not cancel_event.is_set() and (artifacts_ready is False or prescan_failed or repair_pdf):
-            self._schedule_heal(paper.id, retry_prescan=prescan_failed)
+        artifacts_failed = bool(
+            prewarm is not None and prewarm.done() and not prewarm.cancelled() and prewarm.result() is False
+        )
+        if not cancel_event.is_set() and (prescan_failed or repair_pdf or artifacts_failed):
+            self._schedule_heal(paper.id, retry_prescan=prescan_failed, include_artifacts=artifacts_failed)
 
     async def _run_ingest_or_resume(
         self, paper: PaperDetail, job: JobState, cancel_event: asyncio.Event
@@ -2450,7 +2454,8 @@ class JobScheduler:
         resolved = _decode_resolved(job.payload.get("resolved")) if already_acquired else None
         tex_context = None
         if not already_acquired:
-            paper, resolved, acquired = await self._acquire_sources(paper, job.id, cancel_event)
+            with track_stage("source"):
+                paper, resolved, acquired = await self._acquire_sources(paper, job.id, cancel_event)
             tex_context = acquired.tex_context
             existing_blocks = await self.db.list_blocks(paper.id)
 
@@ -2550,8 +2555,10 @@ class JobScheduler:
                 )
                 for blk in blocks
             ]
-            await self.db.replace_paper_blocks(paper.id, reset_blocks, data_dir=self.data_dir)
-            paper = await self.db.get_paper(paper.id) or paper
+            updated_retranslate = await self.db.replace_paper_blocks(paper.id, reset_blocks, data_dir=self.data_dir)
+            if reset_blocks:
+                await self._prune_paper_assets(updated_retranslate or paper, reset_blocks)
+            paper = updated_retranslate or await self.db.get_paper(paper.id) or paper
 
         if cancel_event.is_set():
             raise asyncio.CancelledError("Job cancelled during source postprocessing")
@@ -2565,7 +2572,7 @@ class JobScheduler:
             visual_pages_audited=visual_pages_audited,
         )
         if not cancel_event.is_set():
-            self._schedule_auto_dual_pdf(paper.id)
+            self._schedule_auto_dual_pdf(paper.id, job.id)
 
     async def _run_polish_only(
         self, paper: PaperDetail, job_id: str, cancel_event: asyncio.Event
@@ -2597,23 +2604,7 @@ class JobScheduler:
         final_paper = await self.db.get_paper(paper.id)
         assert final_paper is not None
 
-        if final_paper.polished_blocks > 0:
-            await self.db.apply_polished_blocks(paper.id, data_dir=self.data_dir)
-            if not final_paper.polish_ready:
-                await self.db.update_paper(paper.id, polish_ready=True)
-            await self.event_bus.emit(
-                paper.id,
-                "polish_ready",
-                {
-                    "polished_blocks": final_paper.polished_blocks,
-                    "total_blocks": final_paper.total_blocks,
-                    "auto_applied": True,
-                },
-                job_id=job_id,
-            )
-
-        else:
-            await self.db.reindex_paper_fts(paper.id)
+        await self._promote_polish(paper.id, job_id)
         final_paper = await self.db.get_paper(paper.id)
         assert final_paper is not None
 
@@ -2631,6 +2622,7 @@ class JobScheduler:
             progress=1.0,
             finished_at=utc_now_iso(),
         )
+        await self._persist_usage_summary(paper.id, ready=True)
         await self.event_bus.emit(
             paper.id,
             "paper_ready",

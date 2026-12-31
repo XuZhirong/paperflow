@@ -659,12 +659,10 @@ async def test_chunk_prefix_is_static_and_qa_retries_run_after_passing_batch(
     assert stats["translated" if stage == "translate" else "polished"] == 5
     assert retries_started == {"b_0002", "b_0003"}
     assert match_terms.call_count == 1 and match_terms.call_args.kwargs == {"max_terms": 150}
-    prefixes = {
-        (call["system_prompt"], call["user_prompt"].split("\n\n[当前章节]", 1)[0])
-        for call in llm.calls
-    }
+    prefixes = {call["system_prompt"] for call in llm.calls}
     assert len(prefixes) == 1
-    _, prefix = prefixes.pop()
+    prefix = prefixes.pop()
+    assert "论文标题" in prefix and "严禁音译人名" in prefix
     assert "静态简报" in prefix and prefix.count(" => ") == 150
     assert terms[150].source not in prefix
     assert sorted(len(call.args[1]) for call in persist.await_args_list) == [1, 2, 2]
@@ -1006,12 +1004,13 @@ def test_qa_validator_direct_unit_checks() -> None:
     assert cap_res.passed
     assert "possible_compression" not in cap_res.flags
 
-    # Long >=40-word prose severely compressed MUST be flagged
+    # Length alone does not establish an omission.
     long_prose = (
         "Our distributed runtime decomposes incoming inference requests into independent prefill "
         "and decode phases across heterogeneous clusters, dynamically adjusting batch sizes based "
         "on measured memory pressure, interconnect bandwidth, and service level objectives while "
-        "preserving prefix cache locality across multi-turn agent trajectories without redundant computation."
+        "preserving prefix cache locality across multi-turn agent trajectories without redundant computation. "
+        "The method also records the resulting latency for each request."
     )
     long_blk = PaperBlock(
         paper_id="pap_qa",
@@ -1022,8 +1021,8 @@ def test_qa_validator_direct_unit_checks() -> None:
         en_plain=long_prose,
     )
     comp_res = validate_block_translation(long_blk, "本文提出了一种分布式推理方法。")
-    assert not comp_res.passed
-    assert "possible_compression" in comp_res.flags
+    assert comp_res.passed
+    assert "unchanged_prose" in validate_block_translation(long_blk, long_prose).flags
 
 
 def test_qa_renders_inline_backtick_code_without_changing_restored_markup() -> None:
@@ -1077,25 +1076,19 @@ _CONTRIBUTORS = (
     ("Business & Compliance: ", "商务与合规："),
     ("", ""),
 ])
-def test_qa_exempts_roster_names_but_requires_retention(prefix: str, translated_prefix: str) -> None:
+def test_qa_accepts_english_contributor_names(prefix: str, translated_prefix: str) -> None:
     source = prefix + _CONTRIBUTORS
     block = PaperBlock(paper_id="pap_roster", block_id="b_1", order_index=0, en_text=source, en_html=f"<p>{source}</p>")
-    good = validate_block_translation(block, translated_prefix + _CONTRIBUTORS.replace(",", "、"))
-    assert good.passed and not good.flags
-    if not prefix:
-        identical = validate_block_translation(block, block.en_text)
-        assert identical.passed and identical.zh_chars == 0
-    else:
-        assert "untranslated_english" in validate_block_translation(block, block.en_text).flags
-    shortened = validate_block_translation(block, translated_prefix + "Anyi Xu 等人")
-    assert not shortened.passed and "missing_roster_names" in shortened.flags
+    assert validate_block_translation(block, translated_prefix + _CONTRIBUTORS.replace(",", "、")).passed
+    assert validate_block_translation(block, source).passed
+    assert validate_block_translation(block, source.replace(",", "").replace(";", "").replace("\n", " ")).passed
 
 
-def test_qa_roster_exemption_keeps_prose_headings_and_placeholders_checked() -> None:
+def test_qa_accepts_short_headings_and_still_checks_placeholders() -> None:
     heading = "Towards Scalable Prefill-Decode Disaggregation for Large Language Models"
     block = PaperBlock(paper_id="pap_roster", block_id="b_title", order_index=0, kind="heading",
                        en_text=heading, en_html=f"<h2>{heading}</h2>")
-    assert "untranslated_english" in validate_block_translation(block, heading).flags
+    assert validate_block_translation(block, heading).passed
 
     prose = "We use the values from the same 16 experiments to determine how much of the improvement transfers."
     source = f'Research & Engineering: {_CONTRIBUTORS}; {prose} <ph id="0"/>'
@@ -1104,7 +1097,7 @@ def test_qa_roster_exemption_keeps_prose_headings_and_placeholders_checked() -> 
         "placeholders": [PlaceholderItem(id="0", kind="math", raw_html="<math><mi>x</mi></math>", summary="x")],
     })
     leaked = validate_block_translation(mixed, f'研发与工程：{_CONTRIBUTORS}；{prose} <ph id="0"/>')
-    assert "untranslated_english" in leaked.flags
+    assert leaked.passed
     omitted = validate_block_translation(mixed, f"研发与工程：{_CONTRIBUTORS}；我们进行了多轮实验。")
     assert "placeholder_mismatch" in omitted.flags
 
@@ -1113,15 +1106,13 @@ def test_qa_roster_exemption_keeps_prose_headings_and_placeholders_checked() -> 
     "Outline: Introduction, Related Work, Method, Experiments, Results, Conclusion",
     "Outline: In The Beginning, Of The Models, For The Experiments, On The Results, Under The Curve, With The Team",
 ])
-def test_qa_title_case_outline_does_not_count_as_a_roster(outline: str) -> None:
+def test_qa_accepts_title_case_outline(outline: str) -> None:
     block = PaperBlock(
         paper_id="pap_roster", block_id="b_outline", order_index=0, kind="paragraph",
         en_text=outline, en_html=f"<p>{outline}</p>",
     )
     qa = validate_block_translation(block, outline)
-    assert not qa.passed
-    assert qa.en_prose_words == len(outline.split())
-    assert "untranslated_english" in qa.flags
+    assert qa.passed
 
 
 async def _retry_test_paper(db: Database, *, blocks: int = 2) -> tuple[str, set[str]]:
@@ -1303,7 +1294,7 @@ async def test_qa_placeholder_parity_html_escape_and_model_numeric_review(db: Da
     assert reviewed is not None and reviewed.status == "polished" and reviewed.polished_zh == polished
 
 
-async def test_qa_tiered_anti_compression_and_keep_terms_exclusion(db: Database) -> None:
+async def test_qa_retries_verbatim_long_prose_but_accepts_compact_translations(db: Database) -> None:
     paper = await db.create_paper(
         canonical_key="arxiv:2503.10002",
         input_raw="2503.10002",
@@ -1355,7 +1346,7 @@ async def test_qa_tiered_anti_compression_and_keep_terms_exclusion(db: Database)
             en_text="We combine FlashAttention, PagedAttention, KV Cache, and GQA.",
             en_plain="We combine FlashAttention, PagedAttention, KV Cache, and GQA.",
         ),
-        # Long >=40-word paragraph -> severe summary compression MUST be caught & retried
+        # A compact candidate must pass mechanical QA.
         PaperBlock(
             paper_id=paper.id,
             block_id="b_long_comp",
@@ -1399,7 +1390,7 @@ async def test_qa_tiered_anti_compression_and_keep_terms_exclusion(db: Database)
                 )
             elif bid == "b_long_comp":
                 if attempts[bid] == 1:
-                    # Severe compression (< 15 chars for 80+ EN words) -> MUST trigger retry
+                    # A short candidate is judged by bilingual polish, without a length threshold.
                     out.append('<block id="b_long_comp">本段介绍了动态调度方法。</block>')
                 else:
                     out.append(f'<block id="b_long_comp">{full_long_zh}</block>')
@@ -1416,7 +1407,7 @@ async def test_qa_tiered_anti_compression_and_keep_terms_exclusion(db: Database)
 
     assert attempts["b_short_cap"] == 1, "Short <40-word caption should pass without false-positive retry"
     assert attempts["b_keep_terms"] == 1, "Keep-terms should be excluded from untranslated leak check"
-    assert attempts["b_long_comp"] >= 2, "Severe summary compression on long paragraph must trigger retry"
+    assert attempts["b_long_comp"] == 1
     assert attempts["b_long_leak"] >= 2, "Untranslated English leak on long paragraph must trigger retry"
 
     for bid in ("b_short_cap", "b_keep_terms", "b_long_comp", "b_long_leak"):
@@ -1716,7 +1707,7 @@ async def test_pipeline_prescan_anti_oom_chunking_and_single_block_retry(
     # 2. Stage 3 chunked translation obeys anti-OOM chunk limits & single-block retry
     await pipeline.run_translate_html(paper.id)
     tr_calls = [c for c in mock_llm.calls if c["stage"] == "translate"]
-    assert len(tr_calls) >= 4, "45 blocks (~11.7K chars) must be split across multiple anti-OOM chunks"
+    assert len(tr_calls) == 2, "Minor subsection boundaries must not force another completion"
 
     for c in tr_calls:
         chunk_ids = _extract_target_ids(c["user_prompt"], valid_ids)
@@ -1861,8 +1852,8 @@ async def test_polish_failure_preserves_draft_zh_and_retranslate_single_block(
     assert b2.active_zh_html() == orig_draft_2_html
     assert b2.status != "failed"
 
-    assert paper_after.polish_ready is True
-    assert any(e.event == "polish_ready" for e in events)
+    assert paper_after.polish_ready is False
+    assert not any(e.event == "polish_ready" for e in events)
 
     # Single-block retranslate with user hint & model_override
     retranslated = await pipeline.retranslate_single_block(
@@ -2435,6 +2426,8 @@ def test_babel_accepts_clean_stream_without_finish_reason(
     assert translator.get_translation_stats() == {
         "translated_count": 1 - truncated, "fallback_count": 0, "truncated_count": truncated, "total_segments": 1,
     }
+    assert translator.get_usage()["completion_tokens"] == 2 * (1 + truncated)
+    assert translator.get_usage()["calls_with_usage"] == 1 + truncated
 
 
 @pytest.mark.parametrize("failure", [
@@ -2707,6 +2700,8 @@ def test_babel_worker_safe_translator_do_llm_translate_and_no_cache_poisoning() 
     )
     assert tc_default["use_side_by_side_dual"] is True
     assert tc_default["dual_translate_first"] is False
+    assert tc_default["no_dual"] is False
+    assert tc_default["no_mono"] is True
     assert "pages" not in tc_default
 
     tc_pages = build_translation_config_kwargs(
@@ -2830,15 +2825,15 @@ def test_section_scale_chunker_and_polish_windows() -> None:
     all_blocks = sec1_blocks + sec2_blocks
     chunks = build_anti_oom_chunks(all_blocks, all_blocks)
 
-    # Chunk 0: all 30 blocks of sec_1 (~9,600 chars <= target 10,000, <= 45 blocks)
-    assert len(chunks) == 3
-    assert len(chunks[0].blocks) == 30
-    assert chunks[0].section_id == "sec_1"
-    # Chunk 1: sec_2 short block (flushed cleanly before oversized block; gets 6 preceding window blocks!)
-    assert [b.block_id for b in chunks[1].blocks] == ["b_0030"]
+    assert len(chunks) == 2
+    assert len(chunks[0].blocks) == 31
+    assert chunks[0].following_block_ids == ("b_0031",)
+    assert [b.block_id for b in chunks[1].blocks] == ["b_0031"]
     assert len(chunks[1].preceding_block_ids) == SLIDING_WINDOW_BLOCKS == 6
-    # Chunk 2: single oversized 18K block isolated cleanly without dropping or crashing
-    assert [b.block_id for b in chunks[2].blocks] == ["b_0031"]
+
+    all_blocks[30] = all_blocks[30].model_copy(update={"kind": "heading", "section_level": 1})
+    chunks = build_anti_oom_chunks(all_blocks, all_blocks)
+    assert [len(chunk.blocks) for chunk in chunks] == [30, 1, 1]
 
 
 # ---------------------------------------------------------------------------
@@ -3461,3 +3456,105 @@ async def test_pipeline_truncation_split_duplicate_ids_open_domain_tags_empty_gl
         assert not chosen_qa.has_hard_errors
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize(("base_url", "expected"), [
+    ("http://localhost:11434/v1", False),
+    ("http://LOCALHOST./v1", False),
+    ("http://ollama.localhost:8000/v1", False),
+    ("http://127.0.0.1:8000/v1", False),
+    ("http://127.0.1.5:9000/v1", False),
+    ("http://[::1]:8000/v1", False),
+    ("http://[::ffff:127.0.0.1]:8000/v1", False),
+    ("", False),
+    ("https://api.openai.com/v1", True),
+    ("https://api.anthropic.com/v1", True),
+    ("https://generativelanguage.googleapis.com/v1beta/openai", True),
+    ("https://openrouter.ai/api/v1", True),
+    ("https://1.1.1.1/v1", True),
+])
+async def test_llm_and_babel_should_trust_env_matches_loopback_vs_remote(
+    base_url: str, expected: bool,
+) -> None:
+    from backend.translator.llm_client import should_trust_env as llm_should_trust_env
+
+    assert babel_worker.should_trust_env(base_url) is expected
+    assert llm_should_trust_env(base_url) is expected
+
+    async def get_settings() -> Settings:
+        return Settings(base_url=base_url, default_model="mock")
+
+    llm = LLMClient(get_settings)
+    try:
+        client = llm._get_client(base_url)
+        assert client._trust_env is expected
+        if base_url:
+            # Verify switching between loopback and public URLs uses distinct trust_env clients
+            opposite = "https://api.openai.com/v1" if not expected else "http://127.0.0.1:8000/v1"
+            other_client = llm._get_client(opposite)
+            assert other_client._trust_env is (not expected)
+            assert other_client is not client
+    finally:
+        await llm.aclose()
+
+
+def test_babel_worker_retry_after_and_exponential_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    monkeypatch.setattr(babel_worker.random, "uniform", lambda a, b: b)
+
+    # 1. Exponential backoff progression with jitter and 30s base cap
+    assert babel_worker._compute_retry_delay(0) == pytest.approx(1.25)
+    assert babel_worker._compute_retry_delay(1) == pytest.approx(2.5)
+    assert babel_worker._compute_retry_delay(2) == pytest.approx(5.0)
+    assert babel_worker._compute_retry_delay(5) == pytest.approx(31.0)
+    assert babel_worker._compute_retry_delay(10) == pytest.approx(31.0)
+
+    # 2. Numeric Retry-After (normal, over-cap -> 60s, negative/invalid -> fallback)
+    def err_with_header(val: str) -> Exception:
+        exc = RuntimeError("rate limited")
+        exc.status_code = 429
+        exc.response = SimpleNamespace(headers={"Retry-After": val})
+        return exc
+
+    assert babel_worker._compute_retry_delay(0, err_with_header("7")) == pytest.approx(7.0)
+    assert babel_worker._compute_retry_delay(0, err_with_header("120")) == pytest.approx(60.0)
+    assert babel_worker._compute_retry_delay(0, err_with_header("-5")) == pytest.approx(1.25)
+    assert babel_worker._compute_retry_delay(0, err_with_header("garbage")) == pytest.approx(1.25)
+
+    # 3. HTTP-date Retry-After (future within 60s, future > 60s capped at 60s, past -> 0.0)
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    future_15 = format_datetime(now + timedelta(seconds=15), usegmt=True)
+    future_300 = format_datetime(now + timedelta(seconds=300), usegmt=True)
+    past_10 = format_datetime(now - timedelta(seconds=10), usegmt=True)
+    assert babel_worker._compute_retry_delay(0, err_with_header(future_15), now=now) == pytest.approx(15.0)
+    assert babel_worker._compute_retry_delay(0, err_with_header(future_300), now=now) == pytest.approx(60.0)
+    assert babel_worker._compute_retry_delay(0, err_with_header(past_10), now=now) == pytest.approx(0.0)
+
+    # 4. End-to-end _request_completion invokes sleep with Retry-After on 429 and backoff on 503
+    sleeps: list[float] = []
+    monkeypatch.setattr(babel_worker.time, "sleep", sleeps.append)
+
+    attempts = {"n": 0}
+
+    def create(*, model: str, stream: bool, **_: Any):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise err_with_header("9")
+        if attempts["n"] == 2:
+            exc = RuntimeError("service unavailable")
+            exc.status_code = 503
+            raise exc
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="译文"), finish_reason="stop")])])
+
+    class BaseTranslator:
+        model = "primary"
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+        def prompt(self, text: str) -> list[dict[str, str]]:
+            return [{"role": "user", "content": text}]
+
+    translator = build_safe_openai_translator_class(BaseTranslator, fallback_model="backup")()
+    assert translator.do_translate("source") == "译文"
+    assert sleeps == [pytest.approx(9.0)]

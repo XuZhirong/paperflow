@@ -10,7 +10,7 @@ import random
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
@@ -19,6 +19,8 @@ import httpx
 from ..config import DEFAULT_LLM_CONCURRENCY
 from ..credentials import redact_secret_text
 from ..schemas import ModelInfo, ModelStage, Settings
+from .babel_worker import should_trust_env
+from .provenance import normalize_llm_usage, record_llm_usage
 from .provider import (
     FALLBACK_SERVER_ERRORS,
     FALLBACK_TRANSIENT_RETRIES,
@@ -142,6 +144,10 @@ class _StreamResponseError(LLMRequestError):
     """An in-band provider error, which is terminal unless its status is retryable."""
 
 
+class _PrematureStreamEOF(httpx.RemoteProtocolError):
+    """The provider closed a stream before signaling completion."""
+
+
 def _is_retryable_status(status: int | None, *, in_band: bool = False) -> bool:
     return status in _RETRYABLE_STATUS_CODES or (
         in_band and (status is None or (500 <= status < 600 and status not in {501, 505}))
@@ -152,6 +158,7 @@ class LLMResult(tuple[str, str]):
     """2-tuple `(content, model_used)` preserving `finish_reason` metadata for truncation checks."""
 
     finish_reason: str | None
+    usage: dict[str, int]
 
     def __new__(
         cls,
@@ -159,9 +166,11 @@ class LLMResult(tuple[str, str]):
         model_used: str,
         *,
         finish_reason: str | None = None,
+        usage: dict[str, int] | None = None,
     ) -> LLMResult:
         obj = super().__new__(cls, (content, model_used))
         obj.finish_reason = finish_reason
+        obj.usage = usage or {}
         return obj
 
     @property
@@ -173,11 +182,17 @@ class LLMResult(tuple[str, str]):
         return self[1]
 
 
+def require_complete(result: tuple[str, str]) -> tuple[str, str]:
+    if getattr(result, "finish_reason", None) == "length":
+        raise LLMRequestError("The model truncated its response (finish_reason=length)")
+    return result
+
+
 class _AdaptiveConcurrencyLimiter:
     """Dynamic concurrency gate synced with `settings.llm_concurrency` plus 429 adaptive throttling."""
 
     def __init__(self, initial_limit: int = DEFAULT_LLM_CONCURRENCY) -> None:
-        self._waiters: dict[asyncio.Future[None], int | LLMPriority] = {}
+        self._waiters: dict[asyncio.Future[None], tuple[int | LLMPriority, float]] = {}
         self._configured_limit = max(1, int(initial_limit))
         self._throttle_cap: int | None = None
         self._in_flight = 0
@@ -204,13 +219,17 @@ class _AdaptiveConcurrencyLimiter:
 
     def _wake_waiters(self) -> None:
         # These mutations never await, so granting and returning a slot are atomic on the loop.
+        now = time.monotonic()
+
+        def effective_lane(waiter: asyncio.Future[None]) -> int:
+            priority, queued_at = self._waiters[waiter]
+            lane = priority.lane if isinstance(priority, LLMPriority) else priority
+            return min(lane, 1) if now - queued_at >= 5.0 else lane
+
         while self._waiters and self._in_flight < self.effective_limit:
             # Resolve lanes at grant time so existing waiters see promotions.
             # Dict insertion order preserves FIFO when two waiters have the same lane.
-            waiter = min(
-                self._waiters,
-                key=lambda w: lane.lane if isinstance(lane := self._waiters[w], LLMPriority) else lane,
-            )
+            waiter = min(self._waiters, key=effective_lane)
             del self._waiters[waiter]
             if not waiter.done():
                 self._in_flight += 1
@@ -224,7 +243,7 @@ class _AdaptiveConcurrencyLimiter:
     async def acquire(self, configured_limit: int, priority: int | LLMPriority = 1) -> AsyncIterator[None]:
         self._sync_limit(configured_limit)
         waiter = asyncio.get_running_loop().create_future()
-        self._waiters[waiter] = priority
+        self._waiters[waiter] = (priority, time.monotonic())
         self._wake_waiters()
         try:
             await waiter
@@ -386,7 +405,10 @@ def _extract_finish_reason(payload: dict[str, Any]) -> str | None:
 
 def _parse_json_completion(response: httpx.Response, model: str) -> LLMResult:
     data = response.json()
-    return LLMResult(_extract_completion_text(data), model, finish_reason=_extract_finish_reason(data))
+    return LLMResult(
+        _extract_completion_text(data), model, finish_reason=_extract_finish_reason(data),
+        usage=normalize_llm_usage(data.get("usage") if isinstance(data, dict) else None),
+    )
 
 
 class LLMClient:
@@ -409,15 +431,19 @@ class LLMClient:
         self._max_backoff_sec = max(self._base_backoff_sec, float(max_backoff_sec))
         self._limiter = _AdaptiveConcurrencyLimiter(DEFAULT_LLM_CONCURRENCY)
         self._external_client = client
-        self._owned_client: httpx.AsyncClient | None = None
+        self._owned_clients: dict[bool, httpx.AsyncClient] = {}
         self._discovered_model_cache: dict[tuple[str, str], tuple[float, str]] = {}
+        self._stream_usage_supported: dict[tuple[str, str], bool] = {}
+        self._stream_usage_probes: dict[tuple[str, str], asyncio.Lock] = {}
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self, base_url: str = "") -> httpx.AsyncClient:
         if self._external_client is not None:
             return self._external_client
-        if self._owned_client is None or self._owned_client.is_closed:
-            self._owned_client = httpx.AsyncClient(
-                trust_env=False,
+        trust_env = should_trust_env(base_url)
+        client = self._owned_clients.get(trust_env)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                trust_env=trust_env,
                 timeout=httpx.Timeout(
                     connect=15.0,
                     read=self._timeout_sec,
@@ -426,12 +452,15 @@ class LLMClient:
                 ),
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
             )
-        return self._owned_client
+            self._owned_clients[trust_env] = client
+        return client
 
     async def aclose(self) -> None:
-        if self._owned_client is not None and not self._owned_client.is_closed:
-            await self._owned_client.aclose()
-            self._owned_client = None
+        clients = list(self._owned_clients.values())
+        self._owned_clients.clear()
+        for client in clients:
+            if not client.is_closed:
+                await client.aclose()
 
     @staticmethod
     def _build_headers(settings: Settings) -> dict[str, str]:
@@ -505,7 +534,7 @@ class LLMClient:
         concurrency_limit: int,
         priority: int | LLMPriority,
     ) -> LLMResult:
-        client = self._get_client()
+        client = self._get_client(url)
         async with self._limiter.acquire(concurrency_limit, priority):
             response = await client.post(url, headers=headers, json=payload)
         if response.is_error:
@@ -520,18 +549,40 @@ class LLMClient:
         payload: dict[str, Any],
         concurrency_limit: int,
         priority: int | LLMPriority,
+        stream_usage_key: tuple[str, str],
     ) -> LLMResult:
         model = payload["model"]
         parts: list[str] = []
         finish_reason: str | None = None
         saw_done = False
-        client = self._get_client()
+        usage: dict[str, int] = {}
+        client = self._get_client(url)
         async with (
-            self._limiter.acquire(concurrency_limit, priority),
-            client.stream(
-                "POST", url, headers={**headers, "Accept": "text/event-stream"}, json={**payload, "stream": True}
-            ) as response,
+            AsyncExitStack() as probe,
+            AsyncExitStack() as request,
         ):
+            await request.enter_async_context(self._limiter.acquire(concurrency_limit, priority))
+            if stream_usage_key not in self._stream_usage_supported:
+                lock = self._stream_usage_probes.setdefault(stream_usage_key, asyncio.Lock())
+                await probe.enter_async_context(lock)
+            include_usage = self._stream_usage_supported.get(stream_usage_key, True)
+            stream_payload = {**payload, "stream": True}
+            if include_usage:
+                stream_payload["stream_options"] = {"include_usage": True}
+            response = await request.enter_async_context(client.stream(
+                "POST", url, headers={**headers, "Accept": "text/event-stream"}, json=stream_payload,
+            ))
+            if include_usage and response.status_code in {400, 422}:
+                await response.aread()
+                response = await request.enter_async_context(client.stream(
+                    "POST", url, headers={**headers, "Accept": "text/event-stream"},
+                    json={**payload, "stream": True},
+                ))
+                if not response.is_error:
+                    self._stream_usage_supported[stream_usage_key] = False
+            elif not response.is_error:
+                self._stream_usage_supported.setdefault(stream_usage_key, include_usage)
+            await probe.aclose()
             if response.is_error:
                 await response.aread()
                 response.raise_for_status()
@@ -558,6 +609,7 @@ class LLMClient:
                     raise error
                 if not isinstance(data, dict):
                     raise LLMRequestError("Malformed chunk in LLM stream")
+                usage = normalize_llm_usage(data.get("usage")) or usage
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                     continue
@@ -566,13 +618,14 @@ class LLMClient:
                     parts.append(_extract_content_text(content))
                 finish_reason = _extract_finish_reason(data) or finish_reason
         if not saw_done and finish_reason is None:
-            raise LLMRequestError("LLM stream ended prematurely before completion")
-        return LLMResult("".join(parts), model, finish_reason=finish_reason)
+            raise _PrematureStreamEOF("LLM stream ended prematurely before completion")
+        return LLMResult("".join(parts), model, finish_reason=finish_reason, usage=usage)
 
     async def _complete_with_model(
         self,
         *,
         settings: Settings,
+        stage: str,
         base_url: str,
         model: str,
         messages: ChatMessages,
@@ -606,15 +659,24 @@ class LLMClient:
         )
 
         while True:
+            started = time.perf_counter()
+            result = None
             try:
-                request = self._complete_via_stream if use_stream else self._request_chat_once
-                result = await request(
-                    url=url,
-                    headers=headers,
-                    payload=payload,
-                    concurrency_limit=settings.llm_concurrency,
-                    priority=priority,
-                )
+                try:
+                    request = self._complete_via_stream if use_stream else self._request_chat_once
+                    result = await request(
+                        url=url,
+                        headers=headers,
+                        payload=payload,
+                        concurrency_limit=settings.llm_concurrency,
+                        priority=priority,
+                        **({"stream_usage_key": (base_url, model)} if use_stream else {}),
+                    )
+                finally:
+                    record_llm_usage(
+                        stage, result.usage if result is not None else None,
+                        (time.perf_counter() - started) * 1000,
+                    )
             except (httpx.HTTPStatusError, _StreamResponseError) as exc:
                 response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
                 status = response.status_code if response is not None else exc.status_code
@@ -691,8 +753,7 @@ class LLMClient:
                 last_error = LLMRequestError(
                     f"Transient transport error calling {model} at {url}: {detail}"
                 )
-                if isinstance(exc, httpx.TimeoutException):
-                    transient_failures += 1
+                transient_failures += 1
                 if attempt < max_retries and (
                     transient_max_retries is None or transient_failures <= transient_max_retries
                 ):
@@ -801,6 +862,7 @@ class LLMClient:
         try:
             return await self._complete_with_model(
                 settings=settings,
+                stage=stage,
                 base_url=base_url,
                 model=primary_model,
                 messages=req_messages,
@@ -823,6 +885,7 @@ class LLMClient:
             try:
                 return await self._complete_with_model(
                     settings=settings,
+                    stage=stage,
                     base_url=base_url,
                     model=fallback_model,
                     messages=req_messages,
@@ -845,12 +908,12 @@ class LLMClient:
             raise
 
     async def list_models(self, settings: Settings | None = None) -> list[ModelInfo]:
-        """Query `{base_url}/models` using `trust_env=False` and optional Bearer auth."""
+        """Query `{base_url}/models` honoring proxy env for remote APIs and optional Bearer auth."""
         active_settings = settings or await self._settings_getter()
         base_url = self._normalize_base_url(active_settings)
         url = f"{base_url}/models"
         headers = self._build_headers(active_settings)
-        client = self._get_client()
+        client = self._get_client(base_url)
 
         try:
             response = await client.get(url, headers=headers, timeout=20.0)

@@ -1091,3 +1091,76 @@ async def test_empty_glossary_categories_preserved_not_coerced_to_all(db: Databa
     )
 
 
+@pytest.mark.parametrize("peer", [
+    "198.18.0.1",
+    "198.18.16.46",
+    "198.19.255.254",
+    "::ffff:198.18.16.46",
+])
+async def test_check_direct_connection_allows_tun_fake_ip_for_public_fqdn(peer: str) -> None:
+    trace = _check_direct_connection(httpx.URL("https://arxiv.org/abs/2501.00001"))
+    stream = SimpleNamespace(get_extra_info=lambda _: (peer, 443), aclose=AsyncMock())
+    await trace("connection.connect_tcp.started", {"host": "arxiv.org", "port": 443})
+    await trace("connection.connect_tcp.complete", {"return_value": stream})
+    stream.aclose.assert_not_awaited()
+
+
+@pytest.mark.parametrize("peer", [
+    "127.0.0.1",
+    "127.0.1.5",
+    "::1",
+    "::ffff:127.0.0.1",
+    "10.0.0.1",
+    "172.16.0.5",
+    "192.168.1.10",
+    "169.254.169.254",
+    "fe80::1",
+    "fc00::1",
+    "0.0.0.0",
+    "224.0.0.1",
+    "100.64.0.1",
+])
+async def test_check_direct_connection_still_blocks_private_loopback_and_link_local(peer: str) -> None:
+    trace = _check_direct_connection(httpx.URL("https://arxiv.org/abs/2501.00001"))
+    stream = SimpleNamespace(get_extra_info=lambda _: (peer, 443), aclose=AsyncMock())
+    await trace("connection.connect_tcp.started", {"host": "arxiv.org", "port": 443})
+    with pytest.raises(SSRFBlockedError):
+        await trace("connection.connect_tcp.complete", {"return_value": stream})
+    stream.aclose.assert_awaited_once()
+
+
+async def test_check_direct_connection_blocks_tun_fake_ip_for_ip_literal_or_strict_mode() -> None:
+    for url, kwargs in (
+        ("http://198.18.16.46/direct", {}),
+        ("https://arxiv.org/abs/2501.00001", {"allow_tun_fake_ip": False}),
+    ):
+        parsed = httpx.URL(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        trace = _check_direct_connection(parsed, **kwargs)
+        stream = SimpleNamespace(get_extra_info=lambda _: ("198.18.16.46", port), aclose=AsyncMock())
+        await trace("connection.connect_tcp.started", {"host": parsed.host, "port": port})
+        with pytest.raises(SSRFBlockedError):
+            await trace("connection.connect_tcp.complete", {"return_value": stream})
+        stream.aclose.assert_awaited_once()
+
+
+async def test_safe_fetch_end_to_end_permits_tun_fake_ip_peer_and_enforces_https_only() -> None:
+    resolve = AsyncMock(return_value=["198.18.16.46"])
+    stream = SimpleNamespace(get_extra_info=lambda _: ("198.18.16.47", 443), aclose=AsyncMock())
+
+    async def request(req: httpx.Request) -> httpx.Response:
+        trace = req.extensions["trace"]
+        await trace("connection.connect_tcp.started", {"host": "tun.example.org", "port": 443})
+        await trace("connection.connect_tcp.complete", {"return_value": stream})
+        return httpx.Response(200, text="tun-ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as client:
+        res = await safe_fetch("https://tun.example.org/paper", client=client, resolver=resolve, https_only=True)
+        assert res.content == b"tun-ok"
+        stream.aclose.assert_not_awaited()
+
+        with pytest.raises(SSRFBlockedError):
+            await safe_fetch("http://tun.example.org/paper", client=client, resolver=resolve, https_only=True)
+
+
+

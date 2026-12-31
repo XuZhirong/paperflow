@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import re
 import tempfile
@@ -31,7 +30,9 @@ from ..db import (
     render_plain_with_placeholders,
     utc_now_iso,
 )
-from ..llm_protocol import normalize_starter_questions
+from ..exporter import render_block_markdown_with_latex
+from ..insight import passthrough_text
+from ..llm_protocol import normalize_starter_questions, try_parse_json_payload
 from ..paper_domains import (
     PAPER_DOMAIN_LABELS,
     normalize_paper_tags,
@@ -47,7 +48,6 @@ from ..schemas import (
     SSEEventType,
     TranslationBrief,
 )
-from ..sources.citations import repair_citations
 from ..sources.dom_extractor import (
     early_abstract_blocks,
     ensure_abstract_block,
@@ -82,6 +82,8 @@ from ..sources.pdf_visuals import (
 )
 from ..sources.resolver import read_pdf_front_matter
 from ..sources.visual_audit import audit_html_visuals, is_suspect_svg_block
+from ..storage_cleanup import collect_referenced_assets, prune_unreferenced_paper_assets
+from ..sources.citations import repair_citations
 from .llm_client import (
     LLMAuthError,
     LLMClient,
@@ -90,12 +92,11 @@ from .llm_client import (
     llm_priority,
     with_cancel_event,
 )
-from .provenance import record_translation_model
+from .provenance import record_translation_model, track_stage
 from .qa import (
     BlockQAResult,
     parse_single_block_response,
     parse_xml_blocks_strict,
-    strip_placeholders,
     validate_block_translation,
 )
 
@@ -104,8 +105,6 @@ logger = logging.getLogger(__name__)
 HTMLProgressSink = Callable[[float, str, str, int, int, int], Awaitable[None]]
 
 _CANONICAL_DOMAINS = tuple(PAPER_DOMAIN_LABELS)
-_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
-_TEX_SECTION_RE = re.compile(r"\\(?:sub)*section\*?\{([^}]{1,160})\}")
 
 
 @dataclass(slots=True)
@@ -123,6 +122,7 @@ class _TranslationChunk:
     section_title: str
     blocks: list[PaperBlock]
     preceding_block_ids: list[str]
+    following_block_ids: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ JSON 结构必须精确包含以下字段：
   "ai_rating_reason": "一句中文说明阅读推荐等级的依据",
   "brief": {
     "one_line_summary_zh": "一句话中文概括本文解决什么问题、提出什么核心方法及关键效果（<=70字）",
-    "summary_zh": "供逐段翻译参考的紧凑摘要（严格 <=550 字），写清研究问题、核心方法、基准结果与关键符号约定",
+    "summary_zh": "供逐段翻译参考的紧凑摘要（严格 <=1200 字），写清研究问题、核心方法、基准结果与关键符号约定",
     "suggested_questions": ["恰好 4 条有正文依据、针对本文具体机制或实验的中文问题"],
     "style_notes": ["2-4 条针对本文的翻译风格或指代注意事项"],
     "keep_terms": [
@@ -182,7 +182,7 @@ JSON 结构必须精确包含以下字段：
 }
 
 要求：
-1. `brief.summary_zh` 必须紧凑且不超过 550 个汉字。
+1. `brief.summary_zh` 必须紧凑且不超过 1200 个字符。
 2. `keep_terms` 重点收录本文特有的模型名、数据集名、系统名与不应硬译的工程术语（10-25 条以内）。
 3. `fixed_translations` 重点收录容易前后译法不一的核心概念（5-15 条以内）。
 4. `overview.core_method` 保持为字符串。若机制包含多个步骤，用 JSON 换行转义（\\n）分隔，每行写一个简短步骤或要点，不要把多个编号塞进一个长段落。
@@ -190,6 +190,12 @@ JSON 结构必须精确包含以下字段：
 6. 只返回合法 JSON，不要附加注释或额外文本。
 
 """ + CARD_META_GUIDANCE
+
+
+_SOURCE_FIDELITY = """保留英文作者/贡献者人名、机构名、代码标识、模型与基准名原文，严禁音译人名。
+原文用 **粗体** 或 *斜体* 标出的内容，译文用相同 Markdown 标记保留对应的强调。
+全篇简报、style_notes、目录与相邻段落只用于术语统一、消歧和衔接。严禁把它们的背景事实、数字、
+解释或括注写入当前译句。每一处信息都须在当前英文原句中有依据。"""
 
 
 _STAGE3_SYSTEM_PROMPT = """你是面向 LLM / Agent / Infra / 搜广推领域科研与工程人员的顶级学术论文英译中专家。
@@ -204,7 +210,7 @@ _STAGE3_SYSTEM_PROMPT = """你是面向 LLM / Agent / Infra / 搜广推领域科
 7. **出版级中文排版规范**：保留有意义的强调语义；规范中英文及数字间的排版空格（如 `284B 参数`、`14 项测试`、`KV Cache 命中`）；图注与表注统一采用清晰中文学术格式（如 `图 4：...`、`表 1：...`）。
 8. **严格输出协议**：仅输出与每个输入 block 一一对应的 XML 标签：
 <block id="b_0001">完整精准的中文译文，保留 <ph id="0"/>。</block>
-禁止输出任何开场白、解释、Markdown 代码块围栏或额外的 HTML 标签。"""
+禁止输出任何开场白、解释、Markdown 代码块围栏或额外的 HTML 标签。""" + "\n\n" + _SOURCE_FIDELITY
 
 
 _STAGE4_SYSTEM_PROMPT = """你是顶级学术论文中文终审与技术润色专家（面向 LLM / Agent / Infra / 搜广推领域）。
@@ -215,7 +221,7 @@ _STAGE4_SYSTEM_PROMPT = """你是顶级学术论文中文终审与技术润色�
 3. **工程化润色且零信息损耗**：顺滑中文语序、消除残余翻译腔，使句式凝练利落，但**绝不允许为了文字简短而删除任何技术细节、限定词、条件或数值**。
 4. **绝对保护占位符**：原文中的所有 `<ph id="..."/>` 必须一个不漏、完全原样保留，禁止篡改、删减、重复或展开。
 5. **出版级中文排版规范**：保留有意义的强调语义；规范中英文及数字间空格（如 `284B 参数`、`14 项测试`、`KV Cache 命中`）；图注与表注统一格式为 `图 N：...`、`表 N：...`。
-6. **严格输出协议**：仅输出与每个输入 block 一一对应的 `<block id="...">终审中文译文</block>`，不要输出任何额外说明或 Markdown 围栏。"""
+6. **严格输出协议**：仅输出与每个输入 block 一一对应的 `<block id="...">终审中文译文</block>`，不要输出任何额外说明或 Markdown 围栏。""" + "\n\n" + _SOURCE_FIDELITY
 
 
 # ---------------------------------------------------------------------------
@@ -233,29 +239,13 @@ def _truncate_clean(text: str, max_chars: int) -> str:
         idx = clipped.rfind(sep)
         if idx >= int(max_chars * 0.72):
             return clipped[: idx + 1].strip()
-    return clipped.rstrip() + "…"
+    return clipped[:max_chars - 1].rstrip() + "…" if max_chars > 0 else ""
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = (raw_text or "").strip()
-    fence = _JSON_FENCE_RE.match(text)
-    if fence:
-        text = fence.group(1).strip()
-
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start >= 0 and end > start:
-        candidate = text[start : end + 1]
-        obj = json.loads(candidate)
-        if isinstance(obj, dict):
-            return obj
+    parsed = try_parse_json_payload(raw_text)
+    if isinstance(parsed, dict):
+        return parsed
     raise ValueError("Could not parse a JSON object from prescan LLM response")
 
 
@@ -314,116 +304,39 @@ def build_prescan_input(
 
     prefix = "\n\n".join(header_parts)
     suffix = "\n\n".join(aux_parts)
-    overhead = len(prefix) + len(suffix) + 64
-    body_budget = max(4_000, max_chars - overhead)
-
-    body = ""
-    if tex_text and tex_text.strip():
-        raw_tex = tex_text.strip()
-        if len(raw_tex) <= body_budget:
-            body = raw_tex
+    overhead = len(prefix) + len(suffix) + 24
+    body_budget = max(0, max_chars - overhead)
+    entries: list[tuple[str, str]] = []
+    for block in blocks:
+        if block.kind == "passthrough":
+            content = passthrough_text(block)
+        elif block.translatable:
+            content = render_block_markdown_with_latex(block.en_text, block.placeholders).strip()
         else:
-            # Hierarchical TeX excerpt: lead + section headings & lead snippets + conclusion tail
-            lead_budget = min(12_000, int(body_budget * 0.32))
-            tail_budget = min(6_000, int(body_budget * 0.16))
-            mid_budget = max(1_000, body_budget - lead_budget - tail_budget - 120)
+            continue
+        if content:
+            entries.append((f"[{block.kind}] ", content))
 
-            lead = raw_tex[:lead_budget]
-            tail = raw_tex[-tail_budget:] if tail_budget > 0 else ""
-            middle = raw_tex[lead_budget : len(raw_tex) - tail_budget]
+    tex = (tex_text or "").strip()
+    if not entries and tex:
+        entries = [("", part.strip()) for part in re.split(r"(?=\\(?:sub)*section\*?\{)", tex) if part.strip()]
 
-            matches = list(_TEX_SECTION_RE.finditer(middle))
-            mid_chunks: list[str] = []
-            if matches:
-                per_sec = max(280, min(1_100, mid_budget // max(1, len(matches))))
-                used = 0
-                for idx, m in enumerate(matches):
-                    sec_start = m.start()
-                    sec_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(middle)
-                    snippet = middle[sec_start : min(sec_end, sec_start + per_sec)].strip()
-                    if used + len(snippet) + 2 > mid_budget:
-                        break
-                    mid_chunks.append(snippet)
-                    used += len(snippet) + 2
-            else:
-                mid_chunks.append(middle[:mid_budget])
-
-            body = (
-                lead
-                + "\n\n[... Hierarchical Section Excerpts ...]\n\n"
-                + "\n\n".join(mid_chunks)
-                + "\n\n[... Paper Tail / Conclusion ...]\n\n"
-                + tail
+    body = "\n\n".join(label + content for label, content in entries)
+    if tex and entries and entries[0][0] and len(body) + len(tex) + 32 <= body_budget:
+        body += "\n\n# Supplementary TeX Source\n" + tex
+    if len(body) > body_budget:
+        # Preserve the document's coverage and leave headroom for instructions and metadata.
+        target = max(0, body_budget - min(20_000, body_budget // 10))
+        available = target - sum(len(label) + 2 for label, _ in entries)
+        source_chars = sum(len(content) for _, content in entries)
+        if available > 0 and source_chars:
+            body = "\n\n".join(
+                label + _truncate_clean(content, budget)
+                for label, content in entries
+                if (budget := available * len(content) // source_chars) > 0
             )
-    else:
-        # Build hierarchical excerpt from paper_blocks
-        translatable = [b for b in blocks if b.translatable]
-        outline_lines: list[str] = []
-        sections: list[tuple[str, list[PaperBlock]]] = []
-        sec_map: dict[str, list[PaperBlock]] = {}
-
-        for blk in translatable:
-            sec_key = blk.section_id or blk.section_title or "__root__"
-            if sec_key not in sec_map:
-                sec_list: list[PaperBlock] = []
-                sec_map[sec_key] = sec_list
-                sections.append((blk.section_title or sec_key, sec_list))
-            sec_map[sec_key].append(blk)
-            if blk.kind == "heading":
-                heading_txt = strip_placeholders(blk.en_text).strip()
-                if heading_txt:
-                    outline_lines.append(f"- {heading_txt}")
-
-        full_plain_parts = [
-            f"[{b.kind}] {strip_placeholders(b.en_text).strip()}"
-            for b in translatable
-            if strip_placeholders(b.en_text).strip()
-        ]
-        full_joined = "\n\n".join(full_plain_parts)
-        if len(full_joined) <= body_budget:
-            body = full_joined
         else:
-            out: list[str] = []
-            used = 0
-            if outline_lines:
-                toc_block = "# Section Outline\n" + "\n".join(outline_lines[:100])
-                out.append(toc_block)
-                used += len(toc_block) + 2
-
-            # Always include title & abstract blocks first
-            for blk in translatable:
-                if blk.kind in ("title", "abstract"):
-                    txt = strip_placeholders(blk.en_text).strip()
-                    if txt and used + len(txt) + 12 <= body_budget:
-                        entry = f"[{blk.kind}] {txt}"
-                        out.append(entry)
-                        used += len(entry) + 2
-
-            # Lead 2 + tail 1 blocks of every section
-            for sec_title, sec_blocks in sections:
-                non_meta = [b for b in sec_blocks if b.kind not in ("title", "abstract")]
-                if not non_meta:
-                    continue
-                chosen: list[PaperBlock] = []
-                if len(non_meta) <= 3:
-                    chosen = non_meta
-                else:
-                    chosen = [non_meta[0], non_meta[1], non_meta[-1]]
-                sec_lines = [f"## {sec_title}"]
-                for b in chosen:
-                    t = _truncate_clean(strip_placeholders(b.en_text), 700)
-                    if t:
-                        sec_lines.append(t)
-                sec_blob = "\n".join(sec_lines)
-                if used + len(sec_blob) + 2 > body_budget:
-                    remaining = body_budget - used - 2
-                    if remaining > 200:
-                        out.append(_truncate_clean(sec_blob, remaining))
-                    break
-                out.append(sec_blob)
-                used += len(sec_blob) + 2
-
-            body = "\n\n".join(out)
+            body = body[:target]
 
     combined_parts = [p for p in (prefix, f"# Paper Content\n{body}" if body else "", suffix) if p]
     combined = "\n\n".join(combined_parts)
@@ -472,7 +385,16 @@ def _merge_glossary_terms(
                 note=gt.note.strip(),
             )
 
-    return sorted(merged.values(), key=lambda t: (-len(t.source), t.source.lower()))
+    paper_keys = {term.source.strip().lower() for term in brief.terms} if brief else set()
+    custom_keys = {term.source.strip().lower() for term in db_terms if term.enabled and not term.is_builtin}
+
+    def priority(term: _MergedTerm) -> tuple[bool, bool, bool, int, str]:
+        key = term.source.lower()
+        acronym = len(term.source) <= 8 and bool(re.fullmatch(r"[A-Z][A-Za-z0-9]*[A-Z0-9][A-Za-z0-9]*", term.source))
+        rank = (key not in paper_keys, not acronym, key not in custom_keys)
+        return (*rank, -len(key), key)
+
+    return sorted(merged.values(), key=priority)
 
 
 def _match_terms_for_text(
@@ -529,22 +451,34 @@ def _format_brief_prompt(brief: TranslationBrief | None) -> str:
     if brief.style_notes:
         notes = "; ".join(n.strip() for n in brief.style_notes[:8] if n.strip())
         if notes:
-            parts.append(f"风格注意: {_truncate_clean(notes, 600)}")
+            parts.append(f"风格注意（仅供术语和指代消歧）: {_truncate_clean(notes, 1200)}")
     return "\n".join(parts)
 
 
 def _paper_prompt_prefix(
-    blocks: list[PaperBlock], brief: TranslationBrief | None, merged_terms: list[_MergedTerm],
+    paper: PaperDetail, blocks: list[PaperBlock], merged_terms: list[_MergedTerm],
 ) -> str:
     full_paper_en = "\n".join(
         " ".join([block.en_text or block.en_plain, *(ph.summary for ph in block.placeholders)])
         for block in blocks
     )
     glossary = _format_glossary_prompt(_match_terms_for_text(full_paper_en, merged_terms, max_terms=150))
-    return "\n\n".join(filter(None, (_format_brief_prompt(brief), glossary)))
+    context = [f"[论文标题]\n{paper.title}"]
+    if paper.abstract_en:
+        context.append(f"[摘要原文]\n{paper.abstract_en}")
+    if overview := paper.overview:
+        context.append(
+            "[导读，仅供理解]\n" + "\n".join(filter(None, (
+                overview.problem_statement, overview.core_method, *overview.key_results,
+            )))
+        )
+    if paper.toc:
+        outline = "\n".join(f'{"  " * max(0, item.level - 1)}- {item.title_en}' for item in paper.toc)
+        context.append(f"[目录]\n{outline}")
+    return "\n\n".join(filter(None, (*context, _format_brief_prompt(paper.brief), glossary)))
 
 
-PLACEHOLDER_REF_MAX_CHARS: int = 8_000
+PLACEHOLDER_REF_MAX_CHARS: int = 24_000
 POLISH_CHUNK_TARGET_CHARS: int = 18_000
 POLISH_CHUNK_MAX_CHARS: int = 24_000
 POLISH_CHUNK_MAX_BLOCKS: int = 60
@@ -565,8 +499,8 @@ def _format_placeholder_reference(
     if budget <= 40:
         return header[:max_chars]
 
-    # Tighten per-placeholder summary length when a math-heavy chunk has many placeholders
-    per_ph_limit = 100 if total_placeholders <= 15 else (64 if total_placeholders <= 35 else 36)
+    overhead = total_placeholders * 32 + sum(len(block.block_id) + 4 for block in blocks if block.placeholders)
+    per_ph_limit = max(64, min(400, (budget - len(trunc_note) - overhead) // total_placeholders))
 
     lines: list[str] = []
     used = 0
@@ -577,7 +511,7 @@ def _format_placeholder_reference(
             continue
         entries: list[str] = []
         for ph in blk.placeholders:
-            hint = (ph.summary or ph.latex or "").strip()
+            hint = (ph.latex or ph.summary or "").strip()
             hint = re.sub(r"\s+", " ", hint)
             if len(hint) > per_ph_limit:
                 hint = hint[: max(8, per_ph_limit - 3)] + "..."
@@ -617,31 +551,20 @@ def _format_sliding_window(
     preceding_ids: list[str],
     translated_by_id: dict[str, str],
     blocks_by_id: dict[str, PaperBlock],
+    following_ids: tuple[str, ...] = (),
 ) -> str:
-    if not preceding_ids:
-        return ""
     snippets: list[str] = []
-    used = 0
-    for bid in preceding_ids[-SLIDING_WINDOW_BLOCKS:]:
-        text = translated_by_id.get(bid)
-        label = "前文已译"
-        if not text:
-            blk = blocks_by_id.get(bid)
-            if blk:
-                text = blk.en_text
-                label = "前文原文"
-        if not text:
-            continue
-        clean = re.sub(r"\s+", " ", text).strip()
-        remaining = SLIDING_WINDOW_CHARS - used
-        if remaining <= 60:
-            break
-        piece = _truncate_clean(clean, min(remaining, SLIDING_WINDOW_CHARS // SLIDING_WINDOW_BLOCKS + 100))
-        snippets.append(f"({label} {bid}) {piece}")
-        used += len(piece)
+    for label, block_ids in (("前文", preceding_ids), ("后文", following_ids)):
+        for block_id in block_ids:
+            translation = translated_by_id.get(block_id)
+            source = blocks_by_id.get(block_id)
+            text = translation or (source.en_text if source else "")
+            if text:
+                clean = _truncate_clean(" ".join(text.split()), SLIDING_WINDOW_CHARS // SLIDING_WINDOW_BLOCKS)
+                snippets.append(f"({label}{'已译' if translation else '原文'} {block_id}) {clean}")
     if not snippets:
         return ""
-    return "[上文滑动窗口（仅供上下文连贯参考，勿重复输出）]\n" + "\n".join(snippets)
+    return "[相邻段落（仅供术语与衔接参考，勿重复输出）]\n" + "\n".join(snippets)
 
 
 # ---------------------------------------------------------------------------
@@ -677,7 +600,6 @@ def build_anti_oom_chunks(
     chunks: list[_TranslationChunk] = []
     cur_blocks: list[PaperBlock] = []
     cur_chars = 0
-    cur_section: str | None = None
 
     def _block_char_cost(b: PaperBlock) -> int:
         cost = len(b.en_text) + 40
@@ -686,12 +608,14 @@ def build_anti_oom_chunks(
         return cost
 
     def _flush() -> None:
-        nonlocal cur_blocks, cur_chars, cur_section
+        nonlocal cur_blocks, cur_chars
         if not cur_blocks:
             return
         first_pos = order_pos.get(cur_blocks[0].block_id, 0)
         prev_start = max(0, first_pos - SLIDING_WINDOW_BLOCKS)
         prev_ids = [b.block_id for b in all_translatable_ordered[prev_start:first_pos]]
+        last_pos = order_pos[cur_blocks[-1].block_id]
+        following_ids = tuple(b.block_id for b in all_translatable_ordered[last_pos + 1:last_pos + 3])
         chunks.append(
             _TranslationChunk(
                 chunk_index=len(chunks),
@@ -699,20 +623,19 @@ def build_anti_oom_chunks(
                 section_title=cur_blocks[0].section_title or "",
                 blocks=list(cur_blocks),
                 preceding_block_ids=prev_ids,
+                following_block_ids=following_ids,
             )
         )
         cur_blocks = []
         cur_chars = 0
-        cur_section = None
 
     for blk in sorted_targets:
         blk_cost = _block_char_cost(blk)
-        blk_sec = blk.section_id or blk.section_title or ""
 
         if cur_blocks:
             front_matter = cur_blocks[0].kind in ("title", "abstract")
             next_front_matter = blk.kind in ("title", "abstract")
-            section_changed = blk_sec != cur_section and not (front_matter and next_front_matter)
+            section_changed = blk.kind == "heading" and blk.section_level == 1
             exceeds_count = len(cur_blocks) >= max_blocks
             exceeds_max = cur_chars + blk_cost > max_chars
             exceeds_target = cur_chars >= target_chars
@@ -724,7 +647,6 @@ def build_anti_oom_chunks(
 
         cur_blocks.append(blk)
         cur_chars += blk_cost
-        cur_section = blk_sec
 
         # If a single block alone already hits target/max budget, flush immediately
         if cur_chars >= target_chars or len(cur_blocks) >= max_blocks:
@@ -739,6 +661,9 @@ def build_anti_oom_chunks(
 # ---------------------------------------------------------------------------
 
 
+_STAGED_VISUAL_SUFFIXES: frozenset[str] = frozenset({".webp", ".png", ".jpg", ".jpeg", ".svg"})
+
+
 def _stage_structure_visuals(
     paper_id: str, blocks: list[PaperBlock], pdf_path: Path, data_dir: Path | None, target_block_ids: set[str],
 ) -> tuple[list[PaperBlock], dict[str, bytes], VisualAlignmentReport]:
@@ -750,9 +675,17 @@ def _stage_structure_visuals(
             existing_assets_dir=get_paper_assets_dir(paper_id, data_dir=data_dir),
             target_block_ids=target_block_ids,
         )
-        return aligned, {
-            path.name: path.read_bytes() for path in get_paper_assets_dir(paper_id, data_dir=stage).glob("*.png")
-        }, report
+        staged_dir = get_paper_assets_dir(paper_id, data_dir=stage)
+        staged_assets = (
+            {
+                path.name: path.read_bytes()
+                for path in staged_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in _STAGED_VISUAL_SUFFIXES
+            }
+            if staged_dir.is_dir()
+            else {}
+        )
+        return aligned, staged_assets, report
 
 
 async def refresh_pdf_visual_blocks(
@@ -796,6 +729,22 @@ async def refresh_pdf_visual_blocks(
         if committed is None:
             raise PaperStructureChangedError(paper.id)
 
+    if aligned and aligned != blocks:
+        extra_texts: tuple[str | None, ...] = ()
+        if hasattr(db, "get_paper_diagram"):
+            try:
+                diagram = await db.get_paper_diagram(paper.id)
+                if diagram and diagram.visual_html:
+                    extra_texts = (diagram.visual_html,)
+            except Exception:
+                extra_texts = ()
+        referenced = collect_referenced_assets(committed, aligned, extra_texts=extra_texts)
+        await asyncio.to_thread(
+            prune_unreferenced_paper_assets,
+            get_paper_dir(paper.id, data_dir=data_dir),
+            referenced,
+        )
+
     changed_ids = [
         block.block_id for block in aligned if (prev := original.get(block.block_id)) is None
         or block != prev.model_copy(update={"order_index": block.order_index})
@@ -813,7 +762,7 @@ class TranslationPipeline:
         emit_event: Callable[[SSEEvent], Awaitable[None]] | None = None,
         *,
         data_dir: Path | None = None,
-        recovery_delays: tuple[float, ...] = (5.0, 12.0),
+        recovery_delays: tuple[float, ...] = (0.5, 1.5),
     ) -> None:
         self.db = db
         self.llm = llm
@@ -961,68 +910,79 @@ class TranslationPipeline:
             blocks = await asyncio.to_thread(repair_stored_block_markup, original, annotated_ids=annotated_ids)
             if blocks:
                 blocks = order_pre_section_abstract(ensure_abstract_block(paper.id, blocks, abstract_en))
-            review = FrontMatterReview(front_matter=paper.front_matter)
-            if force or paper.front_matter is None or (
-                pdf_path and not any(block.dom_attrs.get("front_matter_pdf_verified") for block in blocks)
-            ):
-                review = await verify_front_matter(
-                    self.llm, paper.model_copy(update={"abstract_en": abstract_en}), blocks,
-                    pdf_path=pdf_path, data_dir=self.data_dir, force=force,
-                )
+            async def front_matter() -> FrontMatterReview:
+                if force or paper.front_matter is None or (
+                    pdf_path and not any(block.dom_attrs.get("front_matter_pdf_verified") for block in blocks)
+                ):
+                    with track_stage("front_matter"):
+                        return await verify_front_matter(
+                            self.llm, paper.model_copy(update={"abstract_en": abstract_en}), blocks,
+                            pdf_path=pdf_path, data_dir=self.data_dir, force=force,
+                        )
+                return FrontMatterReview(front_matter=paper.front_matter)
+
+            async def visual_review(source_blocks: list[PaperBlock]) -> tuple[list[PaperBlock], dict[str, bytes]]:
+                blocks = source_blocks
+                assets: dict[str, bytes] = {}
+                with track_stage("visual_audit"):
+                    if pdf_path:
+                        broken_tables = {
+                            block.block_id for block in blocks
+                            if (audit_visuals or block.dom_attrs.get(BROKEN_TABLE_AUDITED) != "true")
+                            and is_broken_table_shell(block)
+                        }
+                        targets = set(broken_tables)
+                        if audit_visuals:
+                            targets.update(
+                                block.block_id for block in blocks
+                                if not block.dom_attrs.get(PDF_VISUAL_UNRESOLVED)
+                                and not block.dom_attrs.get(VISUAL_AUDITED) and is_suspect_svg_block(block)
+                            )
+                        unresolved = []
+                        if targets:
+                            try:
+                                blocks, cropped, alignment = await asyncio.to_thread(
+                                    _stage_structure_visuals, paper.id, blocks, pdf_path, self.data_dir, targets,
+                                )
+                                assets.update(cropped)
+                                unresolved = alignment.unresolved_targets
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                logger.debug("PDF alignment unavailable during structure refresh %s: %s", paper.id, exc)
+                        if audit_visuals:
+                            blocks, recovered = await audit_html_visuals(
+                                self.llm, paper.id, renumber(blocks), pdf_path, unresolved_targets=unresolved,
+                            )
+                            assets.update(recovered)
+                        elif broken_tables and callable(getattr(self.llm, "complete", None)):
+                            unaudited = {
+                                block.block_id for block in blocks
+                                if block.block_id in broken_tables and is_broken_table_shell(block)
+                            }
+                            if unaudited:
+                                try:
+                                    blocks, recovered = await audit_html_visuals(
+                                        self.llm, paper.id, renumber(blocks), pdf_path, broken_table_ids=unaudited,
+                                    )
+                                    assets.update(recovered)
+                                except (LLMAuthError, LLMConfigError) as exc:
+                                    logger.debug("Broken table audit unavailable during structure refresh %s: %s",
+                                                 paper.id, type(exc).__name__)
+                return blocks, assets
+
+            review, visual_result = await gather_cancellable(front_matter(), visual_review(blocks))
+            blocks, assets = visual_result
             review.drop.difference_update(annotated_ids)
             blocks = apply_front_matter_cleanup(blocks, review, annotated_ids=annotated_ids)
-            assets: dict[str, bytes] = {}
             if blocks:
-                blocks, assets = await asyncio.to_thread(
+                blocks, hero_assets = await asyncio.to_thread(
                     recover_hero, paper.id, blocks, pdf_path, review.hero_bbox, abstract_en=abstract_en,
                 )
+                assets.update(hero_assets)
                 if review.pdf_verified and not blocks[0].dom_attrs.get("front_matter_pdf_verified"):
                     first = blocks[0]
                     blocks = [first.model_copy(update={
                         "dom_attrs": {**first.dom_attrs, "front_matter_pdf_verified": "true"},
                     }), *blocks[1:]]
-                if pdf_path:
-                    broken_tables = {
-                        block.block_id for block in blocks
-                        if (audit_visuals or block.dom_attrs.get(BROKEN_TABLE_AUDITED) != "true")
-                        and is_broken_table_shell(block)
-                    }
-                    targets = set(broken_tables)
-                    if audit_visuals:
-                        targets.update(
-                            block.block_id for block in blocks
-                            if not block.dom_attrs.get(PDF_VISUAL_UNRESOLVED)
-                            and not block.dom_attrs.get(VISUAL_AUDITED) and is_suspect_svg_block(block)
-                        )
-                    unresolved = []
-                    if targets:
-                        try:
-                            blocks, cropped, alignment = await asyncio.to_thread(
-                                _stage_structure_visuals, paper.id, blocks, pdf_path, self.data_dir, targets,
-                            )
-                            assets.update(cropped)
-                            unresolved = alignment.unresolved_targets
-                        except (OSError, RuntimeError, ValueError) as exc:
-                            logger.debug("PDF alignment unavailable during structure refresh %s: %s", paper.id, exc)
-                    if audit_visuals:
-                        blocks, recovered = await audit_html_visuals(
-                            self.llm, paper.id, renumber(blocks), pdf_path, unresolved_targets=unresolved,
-                        )
-                        assets.update(recovered)
-                    elif broken_tables and callable(getattr(self.llm, "complete", None)):
-                        unaudited = {
-                            block.block_id for block in blocks
-                            if block.block_id in broken_tables and is_broken_table_shell(block)
-                        }
-                        if unaudited:
-                            try:
-                                blocks, recovered = await audit_html_visuals(
-                                    self.llm, paper.id, renumber(blocks), pdf_path, broken_table_ids=unaudited,
-                                )
-                                assets.update(recovered)
-                            except (LLMAuthError, LLMConfigError) as exc:
-                                logger.debug("Broken table audit unavailable during structure refresh %s: %s",
-                                             paper.id, type(exc).__name__)
                 tex_paths = [get_paper_dir(paper.id, data_dir=self.data_dir) / "source.tar.gz"]
                 if paper.tex_source_path:
                     tex_paths.insert(0, Path(paper.tex_source_path))
@@ -1073,6 +1033,21 @@ class TranslationPipeline:
             )
             if updated is None:
                 return None
+            if blocks and (blocks_changed or assets):
+                extra_texts = ()
+                if hasattr(self.db, "get_paper_diagram"):
+                    try:
+                        diagram = await self.db.get_paper_diagram(paper.id)
+                        if diagram and diagram.visual_html:
+                            extra_texts = (diagram.visual_html,)
+                    except Exception:
+                        extra_texts = ()
+                referenced = collect_referenced_assets(updated, blocks, extra_texts=extra_texts)
+                await asyncio.to_thread(
+                    prune_unreferenced_paper_assets,
+                    get_paper_dir(paper.id, data_dir=self.data_dir),
+                    referenced,
+                )
         if blocks_changed or fields or force:
             reason = "structure_refreshed" if force else "front_matter_prepared"
             await self._emit("resync", paper.id, {"reason": reason})
@@ -1116,29 +1091,33 @@ class TranslationPipeline:
         if hints := await format_known_org_hints(self.db, evidence=prescan_input, exclude_paper_id=paper_id):
             user_prompt = f"# 论文库已有机构参考\n{hints}\n\n{user_prompt}"
 
-        raw_json_str, _ = await self.llm.complete(
+        result = await self.llm.complete(
             stage="prescan",
             system_prompt=_PRESCAN_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             temperature=0.1,
         )
 
-        parsed: dict[str, Any]
+        raw_json_str = result[0]
         try:
+            if getattr(result, "finish_reason", None) == "length":
+                raise ValueError("Prescan completion was truncated")
             parsed = _extract_json_object(raw_json_str)
-        except Exception as exc:
+        except ValueError as exc:
             logger.warning("Prescan JSON parse failed on first attempt (%s); retrying with repair prompt", exc)
             repair_prompt = (
-                "上一次输出未能被解析为合法 JSON。请将下面内容修复并仅输出一个严格合法的 JSON 对象：\n\n"
-                + raw_json_str[:12_000]
+                user_prompt + "\n\n上一次 JSON 输出不完整或无法解析。重新核对论文，输出完整合法的 JSON 对象。"
+                "\n\n[上一次输出]\n" + raw_json_str
             )
-            repaired_str, _ = await self.llm.complete(
+            repaired = await self.llm.complete(
                 stage="prescan",
                 system_prompt=_PRESCAN_SYSTEM_PROMPT,
                 user_prompt=repair_prompt,
                 temperature=0.0,
             )
-            parsed = _extract_json_object(repaired_str)
+            if getattr(repaired, "finish_reason", None) == "length":
+                raise ValueError("Prescan JSON repair was truncated")
+            parsed = _extract_json_object(repaired[0])
 
         brief, overview, metadata_updates = self._build_prescan_models(
             parsed,
@@ -1235,7 +1214,7 @@ class TranslationPipeline:
 
         summary_zh = _truncate_clean(
             str(raw_brief.get("summary_zh") or one_line or ""),
-            BRIEF_MAX_CHARS,
+            1200,
         )
 
         style_notes = [
@@ -1251,7 +1230,8 @@ class TranslationPipeline:
             ),
             summary_zh=summary_zh,
             style_notes=style_notes,
-            terms=brief_terms[:40],
+            terms=brief_terms,
+            organization_reviewed="primary_org" in parsed and "org_domain" in parsed,
             tex_macros=dict(list(tex_macros.items())[:80]),
             suggested_tags=all_suggested_tags,
             suggested_questions=normalize_starter_questions(raw_brief.get("suggested_questions"))
@@ -1315,11 +1295,10 @@ class TranslationPipeline:
         self,
         chunk: _TranslationChunk,
         *,
-        prompt_prefix: str,
         translated_by_id: dict[str, str],
         blocks_by_id: dict[str, PaperBlock],
     ) -> str:
-        sections = [prompt_prefix] if prompt_prefix else []
+        sections: list[str] = []
 
         if chunk.section_title:
             sections.append(f"[当前章节]\n{chunk.section_title}")
@@ -1328,6 +1307,7 @@ class TranslationPipeline:
             chunk.preceding_block_ids,
             translated_by_id,
             blocks_by_id,
+            chunk.following_block_ids[:1],
         )
         if window_str:
             sections.append(window_str)
@@ -1349,14 +1329,13 @@ class TranslationPipeline:
         self,
         block: PaperBlock,
         *,
-        prompt_prefix: str,
         previous_attempt: str | None,
         diagnostic: str,
         user_hint: str | None = None,
         previous_context: str = "",
         is_polish: bool = False,
     ) -> str:
-        parts = [prompt_prefix] if prompt_prefix else []
+        parts: list[str] = []
         if block.section_title:
             parts.append(f"[当前章节]\n{block.section_title}")
         if previous_context:
@@ -1381,6 +1360,8 @@ class TranslationPipeline:
             )
 
         if user_hint and user_hint.strip():
+            if existing := block.active_zh_text():
+                parts.append(f"[当前译文（按用户要求改进）]\n{existing}")
             parts.append(f"[用户补充翻译指令]\n{user_hint.strip()}")
 
         parts.append(f'仅输出单个 XML 块：<block id="{block.block_id}">...</block>')
@@ -1422,8 +1403,6 @@ class TranslationPipeline:
         qa = initial_qa if initial_qa is not None else validate_block_translation(
             block, initial_zh, keep_terms=keep_terms,
         )
-        best_zh: str | None = initial_zh.strip() if (initial_zh and not qa.has_hard_errors) else None
-        best_qa: BlockQAResult = qa
         retries_used = 0
 
         if qa.passed:
@@ -1450,7 +1429,6 @@ class TranslationPipeline:
             retries_used += 1
             retry_prompt = self._build_single_block_retry_prompt(
                 block,
-                prompt_prefix=prompt_prefix,
                 previous_attempt=last_attempt,
                 diagnostic=last_qa.diagnostic,
                 user_hint=user_hint,
@@ -1462,7 +1440,7 @@ class TranslationPipeline:
                 retry_result = await self._complete_cancellable(
                     cancel_event=cancel_event,
                     stage=stage,
-                    system_prompt=sys_prompt,
+                    system_prompt="\n\n".join(filter(None, (sys_prompt, prompt_prefix))),
                     user_prompt=retry_prompt,
                     temperature=0.1 if attempt_idx == 0 else 0.15,
                     model_override=model_override,
@@ -1488,30 +1466,18 @@ class TranslationPipeline:
             if candidate_qa.passed:
                 return candidate_zh.strip(), candidate_qa, retries_used
 
-            # Advisory fluency heuristics MUST NOT overwrite a clean deterministic candidate
-            # solely because a retry produced more CJK characters.
-            if not candidate_qa.has_hard_errors:
-                should_take = best_zh is None or (
-                    candidate_qa.severe_compression, len(candidate_qa.flags)
-                ) < (best_qa.severe_compression, len(best_qa.flags))
-                if should_take:
-                    best_zh = candidate_zh.strip()
-                    best_qa = candidate_qa
-
             last_attempt = candidate_zh
             last_qa = candidate_qa
 
-        if best_zh is not None and not best_qa.has_hard_errors:
-            return best_zh, best_qa, retries_used
         return last_attempt, last_qa, retries_used
 
-    async def _sync_paper_toc_and_meta(self, paper_id: str) -> None:
+    async def _sync_paper_toc_and_meta(self, paper_id: str) -> bool:
         paper = await self.db.get_paper(paper_id)
         if not paper:
-            return
+            return False
         blocks = await self.db.list_blocks(paper_id)
 
-        title_zh = render_plain_with_placeholders(paper.title_zh or "")
+        title_parts: list[str] = []
         abstract_blocks = [blk for blk in blocks if blk.kind == "abstract" and blk.translatable]
         if not abstract_blocks and paper.abstract_en:
             abstract_blocks = early_abstract_blocks(blocks, paper.abstract_en)
@@ -1520,10 +1486,15 @@ class TranslationPipeline:
             if not blk.translatable:
                 continue
             active_zh = blk.active_zh_text()
-            if blk.kind == "title" and active_zh:
-                title_zh = render_plain_with_placeholders(active_zh, blk.placeholders) or title_zh
+            if blk.kind == "title" and active_zh and (plain := render_plain_with_placeholders(active_zh, blk.placeholders)):
+                title_parts.append(plain)
+        title_zh = " ".join(title_parts)
         abstract_parts = [
-            render_plain_with_placeholders(blk.active_zh_text() or "", blk.placeholders) for blk in abstract_blocks
+            "\n\n".join(filter(None, (
+                render_plain_with_placeholders(paragraph, blk.placeholders)
+                for paragraph in re.split(r"\n[ \t]*\n", blk.active_zh_text() or "")
+            )))
+            for blk in abstract_blocks
         ]
 
         updates: dict[str, Any] = {}
@@ -1542,6 +1513,8 @@ class TranslationPipeline:
         if updates:
             await self.db.update_paper(paper_id, **updates)
 
+        return "title_zh" in updates or "abstract_zh" in updates
+
     async def run_translate_html(
         self,
         paper_id: str,
@@ -1551,6 +1524,7 @@ class TranslationPipeline:
         progress_range: tuple[float, float] = (0.0, 1.0),
         failed_block_ids: set[str] | None = None,
         progress_sink: HTMLProgressSink | None = None,
+        on_draft_chunk: Callable[[set[str]], None] | None = None,
     ) -> dict[str, int]:
         """Stage 3: front-section priority streaming translation with checkpoint resume and targeted retries."""
         paper = await self.db.get_paper(paper_id)
@@ -1580,7 +1554,16 @@ class TranslationPipeline:
         already_done: list[PaperBlock] = []
         pending_blocks: list[PaperBlock] = []
         translated_by_id: dict[str, str] = {}
-        blocks_by_id: dict[str, PaperBlock] = {b.block_id: b for b in translatable}
+        blocks_by_id = {b.block_id: b for b in translatable}
+        positions = {b.block_id: idx for idx, b in enumerate(translatable)}
+
+        def retry_context(block_id: str) -> str:
+            index = positions[block_id]
+            return _format_sliding_window(
+                [b.block_id for b in translatable[max(0, index - 2):index]],
+                translated_by_id, blocks_by_id,
+                tuple(b.block_id for b in translatable[index + 1:index + 3]),
+            )
 
         for blk in translatable:
             if blk.status in ("draft", "polished") and blk.draft_zh and blk.draft_zh_html:
@@ -1600,7 +1583,7 @@ class TranslationPipeline:
             }
 
         merged_terms = await self._load_merged_glossary(paper.brief)
-        prompt_prefix = _paper_prompt_prefix(all_blocks, paper.brief, merged_terms)
+        prompt_prefix = _paper_prompt_prefix(paper, all_blocks, merged_terms)
         keep_terms = [t.source for t in merged_terms if t.keep_english]
 
         chunks = build_anti_oom_chunks(
@@ -1672,12 +1655,9 @@ class TranslationPipeline:
 
         async def _translate_chunk_map(
             sub_chunk: _TranslationChunk,
-            *,
-            allow_split: bool = True,
         ) -> dict[str, str]:
             user_prompt = self._build_stage3_chunk_prompt(
                 sub_chunk,
-                prompt_prefix=prompt_prefix,
                 translated_by_id=translated_by_id,
                 blocks_by_id=blocks_by_id,
             )
@@ -1686,7 +1666,7 @@ class TranslationPipeline:
                 llm_res = await self._complete_cancellable(
                     cancel_event=cancel_event,
                     stage="translate",
-                    system_prompt=_STAGE3_SYSTEM_PROMPT,
+                    system_prompt=f"{_STAGE3_SYSTEM_PROMPT}\n\n{prompt_prefix}",
                     user_prompt=user_prompt,
                     temperature=0.15,
                 )
@@ -1711,28 +1691,14 @@ class TranslationPipeline:
                     len(sub_chunk.blocks),
                     paper_id,
                 )
-                if allow_split and len(sub_chunk.blocks) > 1:
+                if len(sub_chunk.blocks) > 2:
                     mid = len(sub_chunk.blocks) // 2
-                    left_chunk = _TranslationChunk(
-                        chunk_index=sub_chunk.chunk_index,
-                        section_id=sub_chunk.section_id,
-                        section_title=sub_chunk.section_title,
-                        blocks=sub_chunk.blocks[:mid],
-                        preceding_block_ids=sub_chunk.preceding_block_ids,
-                    )
-                    right_prev = [
-                        b.block_id for b in sub_chunk.blocks[max(0, mid - SLIDING_WINDOW_BLOCKS) : mid]
-                    ]
-                    right_chunk = _TranslationChunk(
-                        chunk_index=sub_chunk.chunk_index,
-                        section_id=sub_chunk.section_id,
-                        section_title=sub_chunk.section_title,
-                        blocks=sub_chunk.blocks[mid:],
-                        preceding_block_ids=right_prev or sub_chunk.preceding_block_ids,
-                    )
+                    left, right = sub_chunk.blocks[:mid], sub_chunk.blocks[mid:]
+                    left_chunk = replace(sub_chunk, blocks=left, following_block_ids=(right[0].block_id,))
+                    preceding = sub_chunk.preceding_block_ids + [b.block_id for b in left]
+                    right_chunk = replace(sub_chunk, blocks=right, preceding_block_ids=preceding[-SLIDING_WINDOW_BLOCKS:])
                     left_map, right_map = await gather_cancellable(
-                        _translate_chunk_map(left_chunk, allow_split=False),
-                        _translate_chunk_map(right_chunk, allow_split=False),
+                        _translate_chunk_map(left_chunk), _translate_chunk_map(right_chunk),
                     )
                     return {**left_map, **right_map}
                 return {}
@@ -1760,13 +1726,7 @@ class TranslationPipeline:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Stage 3 translation cancelled")
 
-            parsed_map = await _translate_chunk_map(chunk, allow_split=True)
-
-            prev_ctx = _format_sliding_window(
-                chunk.preceding_block_ids,
-                translated_by_id,
-                blocks_by_id,
-            )
+            parsed_map = await _translate_chunk_map(chunk)
 
             async def _persist(items: list[tuple[str, str, str, list[str]]]) -> None:
                 nonlocal newly_translated
@@ -1810,7 +1770,7 @@ class TranslationPipeline:
                         keep_terms=keep_terms,
                         stage="translate",
                         max_retries=QA_MAX_BLOCK_RETRIES,
-                        previous_context=prev_ctx,
+                        previous_context=retry_context(blk.block_id),
                         cancel_event=cancel_event,
                     )
                 except (LLMAuthError, LLMConfigError):
@@ -1831,7 +1791,6 @@ class TranslationPipeline:
                 if (
                     final_zh is not None and final_qa.rendered_html is not None
                     and not final_qa.has_hard_errors
-                    and not final_qa.severe_compression
                 ):
                     recovered.append((blk.block_id, final_zh, final_qa.rendered_html, final_qa.flags))
                 else:
@@ -1876,6 +1835,8 @@ class TranslationPipeline:
                 boost = chunk.chunk_index == 0 and failed_block_ids is None
                 with llm_priority(0) if boost else contextlib.nullcontext():
                     await _process_chunk(chunk)
+                if on_draft_chunk is not None:
+                    on_draft_chunk({block.block_id for block in chunk.blocks if block.block_id in translated_by_id})
 
         await gather_cancellable(*(_worker() for _ in range(worker_count)))
 
@@ -1893,11 +1854,17 @@ class TranslationPipeline:
                         await asyncio.wait_for(cancel_event.wait(), timeout=delay)
                     if cancel_event.is_set():
                         raise asyncio.CancelledError("Stage 3 recovery cancelled")
-                # Reuse the original prompt context without resubmitting any accepted block.
-                for chunk in chunks:
-                    remaining = [blk for blk in chunk.blocks if blk.block_id in failures_by_id]
-                    if remaining:
-                        await _process_chunk(replace(chunk, blocks=remaining))
+                # The client already handles provider backoff. Recover only rejected blocks.
+                async def recover(chunk: _TranslationChunk, remaining: list[PaperBlock]) -> None:
+                    await _process_chunk(replace(chunk, blocks=remaining))
+                    if on_draft_chunk is not None:
+                        on_draft_chunk({block.block_id for block in remaining if block.block_id in translated_by_id})
+
+                await gather_cancellable(*(
+                    recover(chunk, remaining)
+                    for chunk in chunks
+                    if (remaining := [block for block in chunk.blocks if block.block_id in failures_by_id])
+                ))
 
         await self._sync_paper_toc_and_meta(paper_id)
         return {
@@ -1916,12 +1883,15 @@ class TranslationPipeline:
         self,
         chunk: _TranslationChunk,
         *,
-        prompt_prefix: str,
+        neighbor_context: str,
     ) -> str:
-        sections = [prompt_prefix] if prompt_prefix else []
+        sections = []
 
         if chunk.section_title:
             sections.append(f"[当前章节]\n{chunk.section_title}")
+
+        if neighbor_context:
+            sections.append(neighbor_context)
 
         ph_ref = _format_placeholder_reference(chunk.blocks)
         if ph_ref:
@@ -1959,6 +1929,13 @@ class TranslationPipeline:
         all_blocks = await self.db.list_blocks(paper_id)
         translatable = [b for b in all_blocks if b.translatable]
         total_translatable = len(translatable)
+        blocks_by_id = {block.block_id: block for block in translatable}
+        drafts = {block.block_id: block.draft_zh for block in translatable if block.draft_zh}
+
+        def neighbor_context(chunk: _TranslationChunk) -> str:
+            return _format_sliding_window(
+                chunk.preceding_block_ids[-2:], drafts, blocks_by_id, chunk.following_block_ids,
+            )
 
         already_polished: list[PaperBlock] = []
         candidates: list[PaperBlock] = []
@@ -1971,14 +1948,6 @@ class TranslationPipeline:
                 candidates.append(blk)
 
         if not candidates:
-            if block_ids is None and already_polished and not paper.polish_ready and not (cancel_event and cancel_event.is_set()):
-                await self.db.update_paper(paper_id, polish_ready=True)
-                await self._emit(
-                    "polish_ready",
-                    paper_id,
-                    {"polished_blocks": len(already_polished), "total_blocks": total_translatable},
-                    job_id=job_id,
-                )
             return {
                 "total": total_translatable,
                 "polished": 0,
@@ -2000,7 +1969,7 @@ class TranslationPipeline:
             )
 
         merged_terms = await self._load_merged_glossary(paper.brief)
-        prompt_prefix = _paper_prompt_prefix(all_blocks, paper.brief, merged_terms)
+        prompt_prefix = _paper_prompt_prefix(paper, all_blocks, merged_terms)
         keep_terms = [t.source for t in merged_terms if t.keep_english]
 
         # Polish chunks include both EN and Draft ZH; use generous section-scale windows
@@ -2076,14 +2045,14 @@ class TranslationPipeline:
         ) -> dict[str, str] | None:
             user_prompt = self._build_stage4_chunk_prompt(
                 sub_chunk,
-                prompt_prefix=prompt_prefix,
+                neighbor_context=neighbor_context(sub_chunk),
             )
             expected_ids = [b.block_id for b in sub_chunk.blocks]
             try:
                 llm_res = await self._complete_cancellable(
                     cancel_event=cancel_event,
                     stage="polish",
-                    system_prompt=_STAGE4_SYSTEM_PROMPT,
+                    system_prompt=f"{_STAGE4_SYSTEM_PROMPT}\n\n{prompt_prefix}",
                     user_prompt=user_prompt,
                     temperature=0.1,
                 )
@@ -2109,23 +2078,15 @@ class TranslationPipeline:
                 )
                 if allow_split and len(sub_chunk.blocks) > 1:
                     mid = len(sub_chunk.blocks) // 2
-                    left_chunk = _TranslationChunk(
-                        chunk_index=sub_chunk.chunk_index,
-                        section_id=sub_chunk.section_id,
-                        section_title=sub_chunk.section_title,
-                        blocks=sub_chunk.blocks[:mid],
-                        preceding_block_ids=sub_chunk.preceding_block_ids,
+                    left, right = sub_chunk.blocks[:mid], sub_chunk.blocks[mid:]
+                    left_chunk = replace(
+                        sub_chunk, blocks=left, following_block_ids=tuple(b.block_id for b in right[:2]),
                     )
-                    right_chunk = _TranslationChunk(
-                        chunk_index=sub_chunk.chunk_index,
-                        section_id=sub_chunk.section_id,
-                        section_title=sub_chunk.section_title,
-                        blocks=sub_chunk.blocks[mid:],
-                        preceding_block_ids=sub_chunk.preceding_block_ids,
-                    )
+                    preceding = sub_chunk.preceding_block_ids + [b.block_id for b in left]
+                    right_chunk = replace(sub_chunk, blocks=right, preceding_block_ids=preceding[-2:])
                     left_map, right_map = await gather_cancellable(
-                        _polish_chunk_map(left_chunk, allow_split=False),
-                        _polish_chunk_map(right_chunk, allow_split=False),
+                        _polish_chunk_map(left_chunk, allow_split=len(left) > 1),
+                        _polish_chunk_map(right_chunk, allow_split=len(right) > 1),
                     )
                     return {**(left_map or {}), **(right_map or {})}
                 return {}
@@ -2199,6 +2160,7 @@ class TranslationPipeline:
                         keep_terms=keep_terms,
                         stage="polish",
                         max_retries=1,
+                        previous_context=neighbor_context(chunk),
                         is_polish=True,
                         cancel_event=cancel_event,
                         record_retry_in_db=False,
@@ -2245,16 +2207,6 @@ class TranslationPipeline:
                     await _process_polish_chunk(chunk)
 
         await gather_cancellable(*(_worker() for _ in range(worker_count)))
-
-        total_polished = len(already_polished) + polished_now
-        if total_polished > 0 and block_ids is None and not (cancel_event and cancel_event.is_set()):
-            await self.db.update_paper(paper_id, polish_ready=True)
-            await self._emit(
-                "polish_ready",
-                paper_id,
-                {"polished_blocks": total_polished, "total_blocks": total_translatable},
-                job_id=job_id,
-            )
 
         return {
             "total": total_translatable,
@@ -2303,12 +2255,11 @@ class TranslationPipeline:
         prev_ctx = _format_sliding_window(prev_ids, translated_by_id, blocks_by_id)
 
         merged_terms = await self._load_merged_glossary(paper.brief)
-        prompt_prefix = _paper_prompt_prefix(all_blocks, paper.brief, merged_terms)
+        prompt_prefix = _paper_prompt_prefix(paper, all_blocks, merged_terms)
         keep_terms = [t.source for t in merged_terms if t.keep_english]
 
         prompt = self._build_single_block_retry_prompt(
             block,
-            prompt_prefix=prompt_prefix,
             previous_attempt=None,
             diagnostic="",
             user_hint=hint,
@@ -2333,7 +2284,7 @@ class TranslationPipeline:
         try:
             result = await self.llm.complete(
                 stage="translate",
-                system_prompt=_STAGE3_SYSTEM_PROMPT,
+                system_prompt=f"{_STAGE3_SYSTEM_PROMPT}\n\n{prompt_prefix}",
                 user_prompt=prompt,
                 temperature=0.15,
                 model_override=model_override,
@@ -2359,7 +2310,7 @@ class TranslationPipeline:
 
             if (
                 final_zh is None or final_qa.rendered_html is None
-                or final_qa.has_hard_errors or final_qa.severe_compression
+                or final_qa.has_hard_errors
             ):
                 # Keep prior verified draft/polished state intact; NEVER leave stuck at `translating`!
                 current = await self.db.update_block_status(

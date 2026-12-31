@@ -19,12 +19,16 @@ import {
   Sun,
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api } from "../lib/api";
+import { useCommunityHits } from "../hooks/useCommunityHits";
+import { api, PAPER_INGEST_LIMIT } from "../lib/api";
 import { citationExcerpt, inlineCitationBlock, renderAnswerCitations, sectionCitationLabel } from "../lib/answerCitations";
+import { communityVersion, type CommunityImported } from "../lib/community";
 import { SEARCH_FIELD_LABELS } from "../lib/labels";
+import { formatIngestError } from "../lib/llmErrors";
 import { renderInlineMathText, renderMarkdownWithMath } from "../lib/markdown";
 import { classifyOmniInput, indexPaperInputs, ingestPaperLinks, matchPaperInput } from "../lib/paperOmni";
 import type { AskLibraryResponse, InlineTurn, LibraryCitation, PaperIngestResultItem, PaperSummary, SearchHit } from "../types/api";
+import type { CommunityCheckItem } from "../types/community";
 import type { ReaderViewMode } from "../types/ui";
 import {
   IconModeInterleaved,
@@ -51,6 +55,8 @@ interface CommandPaletteProps {
   onToggleFocus: () => void;
   onOpenInterpretation: () => void;
   onOpenBatchIngest: () => void;
+  checkCommunityEnabled?: boolean;
+  onCommunityImported?: CommunityImported;
   onIngested: (items: PaperIngestResultItem[]) => Promise<void>;
   onToast: (kind: "info" | "success" | "error", text: string) => void;
   onOpenSettings: (tab: "settings" | "glossary") => void;
@@ -103,6 +109,8 @@ function CommandPaletteDialog({
   onToggleFocus,
   onOpenInterpretation,
   onOpenBatchIngest,
+  checkCommunityEnabled = false,
+  onCommunityImported,
   onIngested,
   onToast,
   onOpenSettings,
@@ -129,8 +137,25 @@ function CommandPaletteDialog({
   omniHistoryRef.current = omniHistory;
   const [importing, setImporting] = useState(false);
   const importPending = useRef(false);
+  const [communityImporting, setCommunityImporting] = useState(false);
+  const communityImportPending = useRef(false);
   const intent = useMemo(() => classifyOmniInput(query), [query]);
   const inputIndex = useMemo(() => indexPaperInputs(papers), [papers]);
+  const lookupInputs = useMemo(
+    () => (!isPublicMode() && intent.kind === "import"
+      ? intent.inputs.filter((value) => !matchPaperInput(value, inputIndex))
+      : []),
+    [intent, inputIndex],
+  );
+  const community = useCommunityHits(
+    lookupInputs,
+    Boolean(!isPublicMode() && checkCommunityEnabled && onCommunityImported && lookupInputs.length <= PAPER_INGEST_LIMIT),
+  );
+  const communityHits = useMemo(
+    () => community.items.filter((item): item is CommunityCheckItem & { slug: string } =>
+      item.status === "community_hit" && Boolean(item.slug)),
+    [community.items],
+  );
 
   const paperTitleMap = useMemo(() => {
     const m = new Map<string, string>();
@@ -226,7 +251,7 @@ function CommandPaletteDialog({
     if (!isPublicMode() && present && initialQuestion) void runOmniAsk(initialQuestion, true);
   }, [present, initialQuestion, runOmniAsk]);
 
-  const importLinks = useCallback(async (inputs: readonly string[]) => {
+  const importLinks = useCallback(async (inputs: readonly string[], closeOnSuccess = true) => {
     if (importPending.current) return;
     importPending.current = true;
     setImporting(true);
@@ -235,16 +260,63 @@ function CommandPaletteDialog({
       const failures = results.filter((item) => item.status === "error" || !item.paper_id);
       if (failures.length) {
         setQuery([...new Set(failures.map(({ input_raw }) => input_raw))].join("\n"));
-        onToast("error", `${failures.length} 篇导入失败：${failures[0]?.error || "请检查输入后重试"}`);
-      } else onClose();
+        const firstError = formatIngestError(failures[0]?.error).message;
+        onToast("error", `${failures.length} 篇导入失败：${firstError}`);
+      } else if (closeOnSuccess) onClose();
       await onIngested(results);
     } catch (error) {
-      onToast("error", error instanceof Error ? error.message : "导入失败，请稍后重试");
+      const msg = formatIngestError(error instanceof Error ? error.message : null).message;
+      onToast("error", msg);
     } finally {
       importPending.current = false;
       setImporting(false);
     }
   }, [inputIndex, onClose, onIngested, onToast]);
+
+  const importCommunityHits = useCallback(async (
+    hits: ReadonlyArray<CommunityCheckItem & { slug: string }>,
+    allInputs: readonly string[],
+  ) => {
+    if (!onCommunityImported || communityImportPending.current || importPending.current || !hits.length) return;
+    communityImportPending.current = true;
+    setCommunityImporting(true);
+    const hitInputSet = new Set(hits.map((hit) => hit.input));
+    const remainingInputs = allInputs.filter((value) => !hitInputSet.has(value));
+    const failedInputs: string[] = [];
+    let firstError = "";
+    try {
+      const openSingle = allInputs.length === 1 && hits.length === 1;
+      for (const hit of hits) {
+        try {
+          const result = await api.importCommunity(hit.slug);
+          await onCommunityImported(result, openSingle);
+        } catch (err) {
+          failedInputs.push(hit.input);
+          if (!firstError) firstError = err instanceof Error ? err.message : "社区导入失败";
+        }
+      }
+      if (failedInputs.length) {
+        onToast("error", `${failedInputs.length} 篇社区精读导入失败：${firstError}`);
+      }
+      if (remainingInputs.length > 0) {
+        communityImportPending.current = false;
+        setCommunityImporting(false);
+        await importLinks(remainingInputs, failedInputs.length === 0);
+        if (failedInputs.length) {
+          setQuery((prev) => [...new Set([...failedInputs, ...prev.split(/\r?\n/).filter(Boolean)])].join("\n"));
+        }
+        return;
+      }
+      if (failedInputs.length) {
+        setQuery(failedInputs.join("\n"));
+      } else {
+        onClose();
+      }
+    } finally {
+      communityImportPending.current = false;
+      setCommunityImporting(false);
+    }
+  }, [importLinks, onClose, onCommunityImported, onToast]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const trimmed = query.trim();
@@ -260,15 +332,56 @@ function CommandPaletteDialog({
     if (!isPublicMode() && intent.kind === "import") {
       const { inputs } = intent;
       const existing = inputs.length === 1 ? matchPaperInput(inputs[0]!, inputIndex) : null;
+      if (!existing && communityHits.length > 0 && onCommunityImported) {
+        const hitInputSet = new Set(communityHits.map((hit) => hit.input));
+        const remainingCount = inputs.filter((value) => !hitInputSet.has(value)).length;
+        const primaryHit = communityHits[0]!;
+        const hitDetails = [
+          communityVersion(primaryHit.arxiv_version),
+          primaryHit.contributor ? `@${primaryHit.contributor}` : "匿名提交",
+        ].filter(Boolean).join(" · ");
+        return [
+          {
+            id: "quick-community-import",
+            group: "社区精读",
+            title: communityImporting
+              ? "正在导入社区精读…"
+              : inputs.length === 1
+                ? "1 秒免费导入社区精读版"
+                : `1 秒导入 ${communityHits.length} 篇社区精读${remainingCount ? `（其余 ${remainingCount} 篇自行解析）` : ""}`,
+            subtitle: inputs.length === 1
+              ? `社区已有精读版${hitDetails ? `（${hitDetails}）` : ""}，无需重新翻译`
+              : "优先使用社区已有精读版，省去重复解析",
+            icon: <Sparkles size={14} color="var(--pf-accent)" />,
+            keepOpen: true,
+            run: () => void importCommunityHits(communityHits, inputs),
+          },
+          {
+            id: "quick-import",
+            group: "导入",
+            title: importing ? "正在导入…" : inputs.length === 1 ? "仍要自行解析翻译" : `全部自行解析（${inputs.length} 篇）`,
+            subtitle: "不使用社区版本，由本地模型从头解析",
+            icon: <FileUp size={14} />,
+            keepOpen: true,
+            run: () => void importLinks(inputs),
+          },
+          batchImport,
+        ];
+      }
       return [{
         id: "quick-import",
         group: "导入",
         title: existing ? "已在书库 · 打开" : importing ? "正在导入…" :
+          community.checking ? "正在查找社区精读…" :
           inputs.length === 1 ? "开始导入" : `导入 ${inputs.length} 篇`,
-        subtitle: existing ? paperTitleMap.get(existing.id) : undefined,
+        subtitle: existing ? paperTitleMap.get(existing.id) :
+          community.checking ? "命中社区精读可直接 1 秒免费导入" : undefined,
         icon: <FileUp size={14} />,
         keepOpen: !existing,
-        run: () => existing ? onSelectPaper(existing.id) : void importLinks(inputs),
+        run: () => {
+          if (existing) onSelectPaper(existing.id);
+          else if (!community.checking) void importLinks(inputs);
+        },
       }, batchImport];
     }
 
@@ -424,7 +537,12 @@ function CommandPaletteDialog({
     intent,
     inputIndex,
     importing,
+    communityImporting,
+    community.checking,
+    communityHits,
     importLinks,
+    importCommunityHits,
+    onCommunityImported,
     paperTitleMap,
     discoverMode,
     hasDiscoverPreview,
@@ -718,7 +836,7 @@ function CommandPaletteDialog({
               <textarea
                 ref={inputRef}
                 rows={1}
-                readOnly={importing}
+                readOnly={importing || communityImporting}
                 className="pf-cmdk-input"
                 placeholder={isPublicMode() ? "搜索论文、正文或笔记" : "搜索论文、提问或粘贴链接导入"}
                 aria-label={isPublicMode() ? "搜索论文、正文或笔记" : "搜索论文、提问或粘贴链接导入"}

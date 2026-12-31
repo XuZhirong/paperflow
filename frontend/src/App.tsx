@@ -61,6 +61,7 @@ import {
 } from "./lib/api";
 import { isEditableTarget, triggerDownload } from "./lib/domUtils";
 import { isActiveJob, isLibraryPaperProcessing, isPaperReady, isPipelineRunning, isPrimaryProcessing, splitSectionLabel } from "./lib/labels";
+import { isLlmUnconfigured } from "./lib/llmErrors";
 import { clearPrimaryProgressKey } from "./lib/progressEta";
 import { deletedPaperIds, forgetDeletedPaper } from "./lib/readerMemory";
 import { compareLastOpened, paperTimestamp } from "./lib/libraryOrder";
@@ -103,7 +104,8 @@ import type {
 
 const DEFAULT_SETTINGS: Settings = {
   base_url: "",
-  api_key: "",
+  api_key_configured: false,
+  api_key_preview: null,
   default_model: "",
   prescan_model: "",
   translate_model: "",
@@ -190,6 +192,10 @@ export function App() {
   // Bootstrap & Core Domain State
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [bootRetrying, setBootRetrying] = useState(false);
+  const bootRetryingRef = useRef(false);
+  const bookmarkletHandledRef = useRef(false);
+  const mountedRef = useRef(true);
   const [clientToken, setClientToken] = useState("");
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [papers, setPapers] = useState<PaperSummary[]>([]);
@@ -1032,9 +1038,77 @@ export function App() {
 
   // Bootstrap + Browser Shortcut Security Handler
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runBootstrap = useCallback(
+    async (isCancelled: () => boolean) => {
+      const { openUrl, urlToken, openTitle } = initialBookmarklet;
+      const boot = await api.bootstrap();
+      if (isCancelled()) return;
+      setClientToken(boot.client_token);
+      setSettings(boot.settings);
+      setViewMode("interleaved");
+
+      const listedPapers = await api.listPapers({ sort: sortRef.current });
+      if (isCancelled()) return;
+      const paperList = listedPapers.filter((item) => !deletedPaperIds.has(item.id));
+      librarySnapshotRef.current = new Map(paperList.map((item) => [item.id, item.pipeline_state]));
+      papersRef.current = paperList;
+      libraryReadyRef.current = true;
+      setPapers(paperList);
+
+      const location = beforeBootstrapLocation.current;
+      if (publicMode && getPreviewParams() && paperList[0]) navigatePaper(paperList[0].id, "replace");
+      else await restorePaperLocation(location.paperId, location.homeTab, paperList);
+      if (isCancelled()) return;
+
+      setBootError(null);
+
+      if (!publicMode && !boot.settings.base_url.trim() && !paperList.length && !openUrl &&
+          !readLocalValue("pf_onboarding_dismissed")) setOnboardingOpen(true);
+      if (openUrl && !bookmarkletHandledRef.current) {
+        bookmarkletHandledRef.current = true;
+        if (urlToken && urlToken === boot.client_token) {
+          try {
+            const res = await api.submitBookmarklet({
+              url: openUrl,
+              title: openTitle,
+              token: urlToken,
+              auto_start: true,
+            });
+            if (isCancelled()) return;
+            if (res.status === "error" || !res.paper_id) {
+              throw new Error(res.error || "请稍后重试");
+            }
+            navigatePaper(res.paper_id, "replace");
+            await refreshLibrary();
+            if (isCancelled()) return;
+            pushToast(
+              "success",
+              res.deduplicated ? "已在论文库中，已为你打开" : "已添加，正在准备",
+            );
+          } catch (err) {
+            if (isCancelled()) return;
+            pushToast(
+              "error",
+              `添加失败：${err instanceof Error ? err.message : "请稍后重试"}`,
+            );
+          }
+        } else {
+          setBookmarkletConfirm({ url: openUrl, title: openTitle, submitting: false });
+        }
+      }
+    },
+    [initialBookmarklet, navigatePaper, publicMode, pushToast, refreshLibrary, restorePaperLocation],
+  );
+
+  useEffect(() => {
     let cancelled = false;
 
-    const { openUrl, urlToken, openTitle } = initialBookmarklet;
     const url = new URL(window.location.href);
     if (!publicMode && ["open", "token", "title"].some((param) => url.searchParams.has(param))) {
       for (const param of ["open", "token", "title"]) url.searchParams.delete(param);
@@ -1043,58 +1117,7 @@ export function App() {
 
     const init = async () => {
       try {
-        const boot = await api.bootstrap();
-        if (cancelled) return;
-        setClientToken(boot.client_token);
-        setSettings(boot.settings);
-        setViewMode("interleaved");
-
-        const listedPapers = await api.listPapers({ sort: sortRef.current });
-        if (cancelled) return;
-        const paperList = listedPapers.filter((item) => !deletedPaperIds.has(item.id));
-        librarySnapshotRef.current = new Map(paperList.map((item) => [item.id, item.pipeline_state]));
-        papersRef.current = paperList;
-        libraryReadyRef.current = true;
-        setPapers(paperList);
-
-        const location = beforeBootstrapLocation.current;
-        if (publicMode && getPreviewParams() && paperList[0]) navigatePaper(paperList[0].id, "replace");
-        else await restorePaperLocation(location.paperId, location.homeTab, paperList);
-        if (cancelled) return;
-
-        if (!publicMode && !boot.settings.base_url.trim() && !paperList.length && !openUrl &&
-            !readLocalValue("pf_onboarding_dismissed")) setOnboardingOpen(true);
-        if (openUrl) {
-          if (urlToken && urlToken === boot.client_token) {
-            try {
-              const res = await api.submitBookmarklet({
-                url: openUrl,
-                title: openTitle,
-                token: urlToken,
-                auto_start: true,
-              });
-              if (cancelled) return;
-              if (res.status === "error" || !res.paper_id) {
-                throw new Error(res.error || "请稍后重试");
-              }
-              navigatePaper(res.paper_id, "replace");
-              await refreshLibrary();
-              if (cancelled) return;
-              pushToast(
-                "success",
-                res.deduplicated ? "已在论文库中，已为你打开" : "已添加，正在准备",
-              );
-            } catch (err) {
-              if (cancelled) return;
-              pushToast(
-                "error",
-                `添加失败：${err instanceof Error ? err.message : "请稍后重试"}`,
-              );
-            }
-          } else {
-            setBookmarkletConfirm({ url: openUrl, title: openTitle, submitting: false });
-          }
-        }
+        await runBootstrap(() => cancelled);
       } catch (err) {
         if (!cancelled) {
           setBootError(err instanceof Error ? err.message : "无法连接到本地 PaperFlow 服务");
@@ -1108,7 +1131,23 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [initialBookmarklet, navigatePaper, publicMode, pushToast, refreshLibrary, restorePaperLocation]);
+  }, [publicMode, runBootstrap]);
+
+  const handleRetryBoot = useCallback(async () => {
+    if (bootRetryingRef.current) return;
+    bootRetryingRef.current = true;
+    setBootRetrying(true);
+    try {
+      await runBootstrap(() => !mountedRef.current);
+    } catch (err) {
+      if (mountedRef.current) {
+        setBootError(err instanceof Error ? err.message : "无法连接到本地 PaperFlow 服务");
+      }
+    } finally {
+      bootRetryingRef.current = false;
+      if (mountedRef.current) setBootRetrying(false);
+    }
+  }, [runBootstrap]);
 
   const cardMetaPaperId = !publicMode && paper && paper.source_origin !== "community" && (paper.pipeline_state === "completed" || paper.pipeline_state === "partial") &&
     (paper.ai_rating == null || !paper.primary_org || !paper.icon_url) ? paper.id : null;
@@ -2684,6 +2723,22 @@ export function App() {
     );
   }
 
+  const handleRetryPublicBoot = async () => {
+    if (bootRetryingRef.current) return;
+    bootRetryingRef.current = true;
+    setBootRetrying(true);
+    try {
+      await handlePublicSourceChanged();
+    } catch (err) {
+      if (mountedRef.current) {
+        setBootError(err instanceof Error ? err.message : "社区数据暂不可用，请稍后重试");
+      }
+    } finally {
+      bootRetryingRef.current = false;
+      if (mountedRef.current) setBootRetrying(false);
+    }
+  };
+
   if (bootError && !publicMode) {
     return (
       <div
@@ -2699,13 +2754,18 @@ export function App() {
       >
         <BrandMark size={40} />
         <h2 style={{ margin: 0, fontSize: 17, fontWeight: 620 }}>无法连接到 PaperFlow 服务</h2>
-        <div style={{ color: "var(--pf-text-secondary)", fontSize: 13 }}>{bootError}</div>
+        <div role="alert" style={{ color: "var(--pf-text-secondary)", fontSize: 13, textAlign: "center", maxWidth: 420 }}>
+          {bootError}
+        </div>
         <button
           type="button"
           className="pf-btn pf-btn-primary"
-          onClick={() => window.location.reload()}
+          disabled={bootRetrying}
+          aria-busy={bootRetrying}
+          onClick={() => void handleRetryBoot()}
         >
-          重试连接
+          {bootRetrying && <Loader2 size={14} className="pf-spin" aria-hidden="true" />}
+          <span>{bootRetrying ? "正在重试连接…" : "重试连接"}</span>
         </button>
       </div>
     );
@@ -2854,8 +2914,15 @@ export function App() {
         ) : isHome && bootError ? (
           <div className="pf-reader-waiting">
             <p role="alert">{bootError}</p>
-            <button type="button" className="pf-btn pf-btn-soft" onClick={() => void handlePublicSourceChanged().catch(() => undefined)}>
-              重试
+            <button
+              type="button"
+              className="pf-btn pf-btn-soft"
+              disabled={bootRetrying}
+              aria-busy={bootRetrying}
+              onClick={() => void handleRetryPublicBoot()}
+            >
+              {bootRetrying && <Loader2 size={14} className="pf-spin" aria-hidden="true" />}
+              <span>{bootRetrying ? "正在重试…" : "重试"}</span>
             </button>
           </div>
         ) : isHome ? (
@@ -3090,6 +3157,8 @@ export function App() {
       <CommandPalette
         open={cmdkOpen}
         initialQuestion={commandPalette?.question}
+        checkCommunityEnabled={!publicMode && Boolean(settings.community_source_url)}
+        onCommunityImported={handleCommunityImported}
         onIngested={handleOmniIngested}
         onToast={pushToast}
         discoverMode={isDiscover}
@@ -3120,6 +3189,15 @@ export function App() {
       {!publicMode && <BatchIngestModal
         open={ingestOpen}
         checkCommunityEnabled={Boolean(settings.community_source_url)}
+        llmUnconfigured={isLlmUnconfigured(settings)}
+        onOpenSettings={() => {
+          setIngestOpen(false);
+          setSettingsModal({ open: true, tab: "settings" });
+        }}
+        onOpenOnboarding={() => {
+          setIngestOpen(false);
+          setOnboardingOpen(true);
+        }}
         onCommunityImported={handleCommunityImported}
         onClose={() => setIngestOpen(false)}
         onIngested={(items, tagsRequested) => handleIngestedBatch(items, { stayInLibrary: isHome && !isDiscover, tagsRequested })}

@@ -295,15 +295,18 @@ describe("DiscoverCanvas", () => {
     expect(list().children).toHaveLength(2);
   });
 
-  it("shows a loading state and retries an unreachable community catalog", async () => {
+  it("shows a loading state, error details, settings action, and retries an unreachable community catalog", async () => {
     let failCatalog!: (error: Error) => void;
     const getCatalog = vi.spyOn(api, "getCommunityCatalog")
       .mockImplementationOnce(() => new Promise((_, reject) => { failCatalog = reject; }))
       .mockResolvedValueOnce(catalogResponse([communityEdition]));
     await render({ channel: "community" });
     expect(host.querySelector('[aria-label="正在读取社区书库"]')).not.toBeNull();
-    await act(async () => failCatalog(new Error("unreachable")));
+    await act(async () => failCatalog(new Error("社区源 DNS 解析失败")));
     expect(host.textContent).toContain("暂时无法连接社区书库");
+    expect(host.querySelector('.pf-discover-empty-desc[role="alert"]')?.textContent).toBe("社区源 DNS 解析失败");
+    await act(async () => button("前往设置").click());
+    expect(onOpenCommunitySettings).toHaveBeenCalledOnce();
     await act(async () => button("重试").click());
     expect(getCatalog).toHaveBeenLastCalledWith(true);
     expect(list().children).toHaveLength(1);

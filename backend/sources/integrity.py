@@ -2,29 +2,31 @@
 
 from __future__ import annotations
 
+import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import pymupdf
 from bs4 import BeautifulSoup
 
 from backend.config import get_paper_assets_dir
 from backend.schemas import PaperBlock, QualityIssue, QualitySeverity
 from backend.security import PAPER_ASSET_PATH_RE, RASTER_DATA_URL_RE
 
-from .dom_extractor import _has_visual_body, _svg_image_href
+from .dom_extractor import _has_visual_body, _plain_without_annotations, _svg_image_href
 from .pdf_visuals import (
     _classify_visual_block,
-    _extract_page_text_blocks,
     _find_orphan_captions,
     _is_caption_like_block,
     _parse_caption_identity,
-    _PdfTextBlock,
+    _rect_containment,
+    _scan_pdf,
     _visual_block_kind,
 )
-from .pymupdf_lock import PYMUPDF_LOCK, open_pdf
+from .pymupdf_lock import open_pdf
 from .tex_engine import extract_tex_structure
 
 _ROMAN_NUMBERS = {
@@ -101,15 +103,7 @@ def _is_complete_pdf_scan(scan: dict[str, Any]) -> bool:
 
 def _read_pdf_scan(path: Path) -> dict[str, Any]:
     with open_pdf(path) as pdf:
-        with PYMUPDF_LOCK:
-            page_count = len(pdf)
-            outline = pdf.get_toc(simple=True)
-        page_text_blocks: dict[int, list[_PdfTextBlock]] = {}
-        for index in range(page_count):
-            with PYMUPDF_LOCK:
-                page = pdf[index]
-            page_text_blocks[index + 1], _ = _extract_page_text_blocks(page)
-    return {"page_count": page_count, "page_text_blocks": page_text_blocks, "outline": outline}
+        return _scan_pdf(pdf)
 
 
 def verify_cross_source_integrity(
@@ -133,6 +127,8 @@ def verify_cross_source_integrity(
     valid_html: Counter[str] = Counter()
     numbered_html: set[tuple[str, str]] = set()
     html_chars = 0
+    html_chars_without_math = 0
+    figure_crops: dict[int, list[pymupdf.Rect]] = defaultdict(list)
     missing_blocks: list[str] = []
     broken_images: list[str] = []
     anchor_ids: set[str] = set()
@@ -163,9 +159,28 @@ def verify_cross_source_integrity(
             block.dom_attrs.get("data-missing-visual")
             or dom.find(attrs={"data-missing-visual": True})
         )
-        if not marked_missing:
-            html_chars += len(" ".join(block.en_plain.split()))
         missing = marked_missing or bool(kind and (invalid_images or not _has_visual_body(dom)))
+        raster_figure = False
+        if kind == "figure" and not missing and block.dom_attrs.get("visual_source") == "vlm_crop":
+            if crop := block.dom_attrs.get("pdf_crop_rect"):
+                try:
+                    page_no = int(block.dom_attrs.get("pdf_page", ""))
+                    rect = pymupdf.Rect(json.loads(crop))
+                    if page_no > 0 and rect.is_valid and not (rect.is_empty or rect.is_infinite):
+                        figure_crops[page_no].append(rect)
+                        raster_figure = True
+                except (TypeError, ValueError):
+                    pass
+        if not (marked_missing or raster_figure):
+            text_chars = len(" ".join(block.en_plain.split()))
+            html_chars += text_chars
+            math_nodes = dom.select("math, .pf-math")
+            if math_nodes:
+                for math in math_nodes:
+                    if not math.decomposed:
+                        math.decompose()
+                text_chars = min(text_chars, len(" ".join(_plain_without_annotations(dom).split())))
+            html_chars_without_math += text_chars
         if missing:
             missing_blocks.append(block.block_id)
         if not kind:
@@ -225,11 +240,19 @@ def verify_cross_source_integrity(
                 pdf_scan = _read_pdf_scan(origin_pdf_path)
             page_count = pdf_scan["page_count"]
             outline = pdf_scan["outline"]
-            for page_blocks in pdf_scan["page_text_blocks"].values():
+            for page_no, page_blocks in pdf_scan["page_text_blocks"].items():
+                crops = figure_crops.get(page_no, ())
                 for text_block in page_blocks:
-                    pdf_chars += len(text_block.text)
                     if _is_caption_like_block(text_block) and (identity := _parse_caption_identity(text_block.text, pdf=True)):
                         pdf_visuals.add((identity[0], _normalize_visual_number(identity[1])))
+                    if crops and text_block.line_rects:
+                        text = " ".join(
+                            line for line, rect in zip(text_block.lines, text_block.line_rects, strict=True)
+                            if not any(_rect_containment(rect, crop) >= 0.85 for crop in crops)
+                        )
+                        pdf_chars += len(" ".join(text.split()))
+                    else:
+                        pdf_chars += len(text_block.text)
         except Exception:
             add("pdf_integrity_unavailable", "warn", "Original PDF could not be read for integrity checks")
         else:
@@ -255,8 +278,9 @@ def verify_cross_source_integrity(
                 if html_chars * 100 < pdf_chars * 50:
                     add("pdf_text_truncation", "fail",
                         f"HTML has only {html_chars:,} text characters ({html_chars / pdf_chars:.0%} of {pdf_chars:,} PDF characters)")
-                elif html_chars * 100 > pdf_chars * 175:
+                elif html_chars_without_math * 100 > pdf_chars * 175:
                     add("pdf_text_divergence", "fail",
-                        f"HTML has {html_chars:,} text characters ({html_chars / pdf_chars:.0%} of {pdf_chars:,} PDF characters)")
+                        f"HTML has {html_chars_without_math:,} text characters outside formulas "
+                        f"({html_chars_without_math / pdf_chars:.0%} of {pdf_chars:,} PDF characters)")
 
     return issues

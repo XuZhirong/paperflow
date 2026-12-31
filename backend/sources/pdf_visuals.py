@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import html
+import io
 import logging
 import os
 import re
@@ -26,6 +27,7 @@ import unicodedata
 import uuid
 from bisect import bisect_right
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -34,6 +36,7 @@ from typing import Any, Literal, TypedDict
 import numpy as np
 import pymupdf
 from bs4 import BeautifulSoup
+from PIL import Image
 
 from backend.config import get_paper_assets_dir
 from backend.schemas import PaperBlock
@@ -73,7 +76,7 @@ DOCLAYOUT_DEFAULT_NAMES: dict[int, str] = {
 }
 
 RENDER_SCALE_DPI: float = 3.0
-MAX_RENDER_DIM_PX: int = 3600
+MAX_RENDER_DIM_PX: int = 2400
 TRIM_WHITE_THRESHOLD: int = 248
 TRIM_PAD_PX: int = 16
 MIN_CROP_SIDE_PX: int = 60
@@ -331,7 +334,8 @@ class _VisualSeed:
 # ---------------------------------------------------------------------------
 
 _YOLO_LOCK = threading.Lock()
-_YOLO_CONCURRENCY_SEM = threading.Semaphore(2)
+_YOLO_CONCURRENCY = 2
+_YOLO_CONCURRENCY_SEM = threading.Semaphore(_YOLO_CONCURRENCY)
 _YOLO_CACHE: dict[str, tuple[Any, dict[int, str], str, int]] = {}
 
 
@@ -556,7 +560,7 @@ def _table_body_tokens(block: PaperBlock, caption: str) -> Counter[str]:
 
 def _pdf_table_tokens(page: pymupdf.Page, rect: pymupdf.Rect) -> Counter[str]:
     with PYMUPDF_LOCK:
-        return Counter(_table_text_tokens(page.get_text(clip=rect, flags=_TABLE_TEXT_FLAGS)))
+        return Counter(_table_text_tokens(page.get_text(clip=rect * page.derotation_matrix, flags=_TABLE_TEXT_FLAGS)))
 
 
 def _table_crop_coverage(
@@ -1238,6 +1242,21 @@ def _peek_raster_dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _encode_rgb_webp(padded: np.ndarray) -> bytes:
+    """Encode an RGB uint8 array as WebP (`quality=90`, `method=4`; lossless if smaller on <=100k px)."""
+    image = Image.fromarray(padded, mode="RGB")
+    lossy_buf = io.BytesIO()
+    image.save(lossy_buf, format="WEBP", quality=90, method=4)
+    lossy_bytes = lossy_buf.getvalue()
+    if image.width * image.height <= 100_000:
+        lossless_buf = io.BytesIO()
+        image.save(lossless_buf, format="WEBP", lossless=True, method=4)
+        lossless_bytes = lossless_buf.getvalue()
+        if len(lossless_bytes) < len(lossy_bytes):
+            return lossless_bytes
+    return lossy_bytes
+
+
 def _trim_and_pad_rgb(
     arr: np.ndarray,
     *,
@@ -1245,13 +1264,14 @@ def _trim_and_pad_rgb(
     white_threshold: int = TRIM_WHITE_THRESHOLD,
     pad_px: int = TRIM_PAD_PX,
     has_visual_content: bool = False,
+    image_format: Literal["png", "webp"] = "png",
 ) -> tuple[bytes, float, int, int] | None:
-    """Trim excess near-white outer border, validate non-degeneracy, add white padding, encode PNG.
+    """Trim excess near-white outer border, validate non-degeneracy, add white padding, encode image.
 
     When `has_visual_content=True` (PDF vector drawings or raster images verified inside the crop),
     thin/wide vector diagrams (e.g., sparklines, pipeline strips, legends) are preserved cleanly
     instead of being rejected by rigid 60px/20:1 cutoffs.
-    Returns `(png_bytes, trimmed_width_pt, out_w_px, out_h_px)` or None if degenerate.
+    Returns `(image_bytes, trimmed_width_pt, out_w_px, out_h_px)` or None if degenerate.
     """
     if arr.ndim != 3 or arr.shape[2] != 3 or arr.size == 0:
         return None
@@ -1292,6 +1312,10 @@ def _trim_and_pad_rgb(
     padded = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
     padded[pad_px : pad_px + trim_h, pad_px : pad_px + trim_w] = trimmed
 
+    trimmed_width_pt = trim_w / max(scale, 0.1)
+    if image_format == "webp":
+        return _encode_rgb_webp(padded), trimmed_width_pt, out_w, out_h
+
     raw_bytes = np.ascontiguousarray(padded).tobytes()
     with PYMUPDF_LOCK:
         pix = pymupdf.Pixmap(pymupdf.csRGB, out_w, out_h, raw_bytes, False)
@@ -1299,7 +1323,6 @@ def _trim_and_pad_rgb(
             png_bytes = pix.tobytes("png")
         finally:
             del pix
-    trimmed_width_pt = trim_w / max(scale, 0.1)
     return png_bytes, trimmed_width_pt, out_w, out_h
 
 
@@ -1330,12 +1353,13 @@ def _clip_has_pdf_visual_content(
     return False
 
 
-def _render_pdf_rect_to_png(
+def _render_pdf_rect(
     page: pymupdf.Page,
     clip_rect: pymupdf.Rect,
     *,
     has_visual_content: bool = False,
     scale: float = RENDER_SCALE_DPI,
+    image_format: Literal["png", "webp"] = "webp",
 ) -> tuple[bytes, float, int, int] | None:
     with PYMUPDF_LOCK:
         clipped = clip_rect & page.rect
@@ -1358,7 +1382,44 @@ def _render_pdf_rect_to_png(
             arr = _copy_pixmap_rgb(pix)
         finally:
             del pix
-    return _trim_and_pad_rgb(arr, scale=scale, has_visual_content=has_visual_content)
+    return _trim_and_pad_rgb(
+        arr,
+        scale=scale,
+        has_visual_content=has_visual_content,
+        image_format=image_format,
+    )
+
+
+def _render_pdf_rect_to_png(
+    page: pymupdf.Page,
+    clip_rect: pymupdf.Rect,
+    *,
+    has_visual_content: bool = False,
+    scale: float = RENDER_SCALE_DPI,
+) -> tuple[bytes, float, int, int] | None:
+    return _render_pdf_rect(
+        page,
+        clip_rect,
+        has_visual_content=has_visual_content,
+        scale=scale,
+        image_format="png",
+    )
+
+
+def _render_pdf_rect_to_webp(
+    page: pymupdf.Page,
+    clip_rect: pymupdf.Rect,
+    *,
+    has_visual_content: bool = False,
+    scale: float = RENDER_SCALE_DPI,
+) -> tuple[bytes, float, int, int] | None:
+    return _render_pdf_rect(
+        page,
+        clip_rect,
+        has_visual_content=has_visual_content,
+        scale=scale,
+        image_format="webp",
+    )
 
 
 def _safe_filename_stem(number: str, block_id: str, used_names: set[str], prefix: str) -> str:
@@ -1672,17 +1733,17 @@ def _materialize_tex_asset(
                     bounds = sub_page.rect
                     drawings = _visible_drawing_rects(sub_page)
                     images = _visible_image_rects(sub_page)
-                rendered = _render_pdf_rect_to_png(
+                rendered = _render_pdf_rect_to_webp(
                     sub_page,
                     bounds,
                     has_visual_content=_clip_has_pdf_visual_content(bounds, drawings, images),
                 )
                 if rendered is None:
                     return None
-                png_bytes, trimmed_w_pt, _, _ = rendered
-                filename = f"{stem}.png"
-                _atomic_write_bytes(assets_dir / filename, png_bytes)
-                sha8 = hashlib.sha256(png_bytes).hexdigest()[:8]
+                img_bytes, trimmed_w_pt, _, _ = rendered
+                filename = f"{stem}.webp"
+                _atomic_write_bytes(assets_dir / filename, img_bytes)
+                sha8 = hashlib.sha256(img_bytes).hexdigest()[:8]
                 return filename, _compute_optical_display_px(trimmed_w_pt), sha8
         except Exception as exc:
             logger.debug("Standalone TeX PDF asset render failed (%s): %s", asset.asset_path, exc)
@@ -1698,12 +1759,9 @@ def _materialize_tex_asset(
                 aspect = max(pw / max(1, ph), ph / max(1, pw))
                 if aspect > MAX_CROP_ASPECT_RATIO:
                     return None
-            with PYMUPDF_LOCK:
-                pix = pymupdf.Pixmap(asset.data)
-                try:
-                    w, h = int(pix.width), int(pix.height)
-                finally:
-                    del pix
+            with Image.open(io.BytesIO(asset.data)) as img:
+                w, h = int(img.width), int(img.height)
+                img.verify()
             if w < 300 or h < 60 or (w * h) > MAX_RASTER_PIXELS:
                 return None
             aspect = max(w / max(1, h), h / max(1, w))
@@ -1767,10 +1825,18 @@ def _split_pre_caption_lines(lines: list[dict[str, Any]]) -> list[list[dict[str,
     return [lines[start:end] for start, end in pairwise([*starts, len(lines)])]
 
 
-def _extract_page_text_blocks(page: pymupdf.Page) -> tuple[list[_PdfTextBlock], float]:
-    """Extract structured text blocks with average font size, boldness, and line counts."""
+def _extract_page_text_blocks(
+    page: pymupdf.Page, *, clip: pymupdf.Rect | None = None,
+) -> tuple[list[_PdfTextBlock], float]:
+    """Extract structured text blocks and line bounds in display coordinates."""
     with PYMUPDF_LOCK:
-        raw_dict = page.get_text("dict", flags=_TEXT_DICT_FLAGS)
+        rotation = page.rotation_matrix if page.rotation else None
+        native_clip = clip * page.derotation_matrix if clip is not None and rotation is not None else clip
+        raw_dict = page.get_text("dict", flags=_TEXT_DICT_FLAGS, clip=native_clip)
+    if rotation is not None:
+        for block in raw_dict.get("blocks", []):
+            for line in block.get("lines", []):
+                line["bbox"] = tuple(pymupdf.Rect(line["bbox"]) * rotation)
     blocks: list[_PdfTextBlock] = []
     size_weights: Counter[int] = Counter()
 
@@ -1831,6 +1897,28 @@ def _extract_page_text_blocks(page: pymupdf.Page) -> tuple[list[_PdfTextBlock], 
 
     body_font_size = (size_weights.most_common(1)[0][0] / 2.0) if size_weights else 10.0
     return blocks, body_font_size
+
+
+def _pdf_display_text(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> str:
+    with PYMUPDF_LOCK:
+        if not page.rotation:
+            return page.get_text(clip=clip, sort=True).strip()
+    # PyMuPDF's sorted text mode can normalize rotation by mutating the page.
+    blocks, _ = _extract_page_text_blocks(page, clip=clip)
+    lines = [(rect, line) for block in blocks for rect, line in zip(block.line_rects, block.lines, strict=True)]
+    lines.sort(key=lambda item: (item[0].y1, item[0].x0))
+    return "\n".join(line for _, line in lines)
+
+
+def _scan_pdf(doc: pymupdf.Document) -> dict[str, Any]:
+    with PYMUPDF_LOCK:
+        count, outline = len(doc), doc.get_toc(simple=True)
+    text, fonts = {}, {}
+    for index in range(count):
+        with PYMUPDF_LOCK:
+            page = doc[index]
+        text[index + 1], fonts[index + 1] = _extract_page_text_blocks(page)
+    return {"page_count": count, "page_text_blocks": text, "page_body_font": fonts, "outline": outline}
 
 
 def _probable_pdf_caption_head(text: str) -> tuple[re.Match[str], Literal["figure", "table"], bool] | None:
@@ -2740,6 +2828,7 @@ def _table_rules_precede_caption(
 
 def _visible_drawing_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
     pw, ph = float(page.rect.width), float(page.rect.height)
+    rotation = page.rotation_matrix
     rects: list[pymupdf.Rect] = []
     for d in page.get_drawings():
         if d.get("fill") is None and d.get("color") is None:
@@ -2762,7 +2851,7 @@ def _visible_drawing_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
         if (rx1 - rx0) < 1.5:
             mid_x = (rx0 + rx1) * 0.5
             rx0, rx1 = mid_x - 0.75, mid_x + 0.75
-        rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
+        rect = pymupdf.Rect(rx0, ry0, rx1, ry1) * rotation
         if rect.is_empty:
             continue
         # Skip page-wide background fills
@@ -2774,12 +2863,13 @@ def _visible_drawing_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
 
 def _visible_image_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
     pw, ph = float(page.rect.width), float(page.rect.height)
+    rotation = page.rotation_matrix
     rects: list[pymupdf.Rect] = []
     for info in page.get_image_info(xrefs=False):
         bbox = info.get("bbox")
         if not bbox:
             continue
-        rect = pymupdf.Rect(bbox)
+        rect = pymupdf.Rect(bbox) * rotation
         if rect.is_empty or rect.width < 4.0 or rect.height < 4.0:
             continue
         if rect.width > pw * 0.95 and rect.height > ph * 0.95:
@@ -3219,6 +3309,7 @@ def align_blocks_with_pdf_visuals(
     force: bool = False,
     use_yolo: bool = True,
     pdf_scan_out: dict[str, Any] | None = None,
+    pdf_scan_cache: dict[str, Any] | None = None,
     existing_assets_dir: Path | None = None,
     prefer_tex: bool = False,
     target_block_ids: set[str] | None = None,
@@ -3369,22 +3460,12 @@ def align_blocks_with_pdf_visuals(
     pruned_subcaptions: set[int] = set()
 
     with open_pdf(pdf_path) as doc:
-        with PYMUPDF_LOCK:
-            page_count = len(doc)
-            outline = doc.get_toc(simple=True) if pdf_scan_out is not None else []
-
-        # Step 2a: Extract text blocks across pages & match captions uniquely
-        page_text_blocks: dict[int, list[_PdfTextBlock]] = {}
-        page_body_font: dict[int, float] = {}
-        for p_idx in range(page_count):
-            p_no = p_idx + 1
-            with PYMUPDF_LOCK:
-                page = doc[p_idx]
-            p_blocks, b_font = _extract_page_text_blocks(page)
-            page_text_blocks[p_no] = p_blocks
-            page_body_font[p_no] = b_font
+        scan = pdf_scan_cache if pdf_scan_cache is not None and "page_body_font" in pdf_scan_cache else _scan_pdf(doc)
+        page_count = scan["page_count"]
+        page_text_blocks = scan["page_text_blocks"]
+        page_body_font = scan["page_body_font"]
         if pdf_scan_out is not None:
-            pdf_scan_out.update(page_count=page_count, page_text_blocks=page_text_blocks, outline=outline)
+            pdf_scan_out.update(scan)
         if page_count == 0:
             report.failed_count += len(remaining_targets)
             return out_blocks, report
@@ -3397,6 +3478,14 @@ def align_blocks_with_pdf_visuals(
             captions_by_page.setdefault(cap.page_no, []).append(cap)
 
         yolo_cache: dict[int, list[_YoloBox]] = {}
+        if model_path is not None and captions_by_page:
+            def detect(page_no: int) -> list[_YoloBox]:
+                with PYMUPDF_LOCK:
+                    page = doc[page_no - 1]
+                return _run_yolo_on_page(page, model_path)
+
+            with ThreadPoolExecutor(max_workers=_YOLO_CONCURRENCY) as executor:
+                yolo_cache.update(zip(captions_by_page, executor.map(detect, captions_by_page), strict=True))
         drawings_cache: dict[int, list[pymupdf.Rect]] = {}
         images_cache: dict[int, list[pymupdf.Rect]] = {}
         two_col_cache: dict[int, bool] = {}
@@ -3424,10 +3513,7 @@ def align_blocks_with_pdf_visuals(
             p_blocks = page_text_blocks[p_no]
             b_font = page_body_font[p_no]
 
-            if p_no not in yolo_cache:
-                yolo_cache[p_no] = (
-                    _run_yolo_on_page(page, model_path) if model_path is not None else []
-                )
+            if p_no not in drawings_cache:
                 with PYMUPDF_LOCK:
                     drawings_cache[p_no] = _visible_drawing_rects(page)
                     images_cache[p_no] = _visible_image_rects(page)
@@ -3448,7 +3534,7 @@ def align_blocks_with_pdf_visuals(
             )
             visual_seed = _nearby_visual_seed(
                 target.kind, cap_match.rect, page_rect, (col_x0, col_x1), caption_rects_cache[p_no],
-                yolo_cache[p_no], drawings_cache[p_no],
+                yolo_cache.get(p_no, []), drawings_cache[p_no],
             )
             table_tokens = _table_body_tokens(target.block, target.caption_text) if target.kind == "table" else Counter()
             if table_tokens and target.block.dom_attrs.get("visual_source") == "pdf_crop":
@@ -3467,7 +3553,7 @@ def align_blocks_with_pdf_visuals(
             barriers, barrier_bidxs = _collect_barriers(
                 page_rect=page_rect,
                 page_blocks=p_blocks,
-                yolo_boxes=yolo_cache[p_no],
+                yolo_boxes=yolo_cache.get(p_no, []),
                 own_caption=cap_match,
                 all_page_captions=captions_by_page.get(p_no, []),
                 col_x0=col_x0,
@@ -3513,7 +3599,7 @@ def align_blocks_with_pdf_visuals(
                     cap_rect=cap_match.rect,
                     direction=direction,
                     safe_zone=zone,
-                    yolo_boxes=yolo_cache[p_no],
+                    yolo_boxes=yolo_cache.get(p_no, []),
                     page_blocks=p_blocks,
                     barrier_bidxs=barrier_bidxs,
                     drawings=drawings_cache[p_no],
@@ -3543,7 +3629,7 @@ def align_blocks_with_pdf_visuals(
                 drawings_cache[p_no],
                 images_cache[p_no],
             )
-            rendered = _render_pdf_rect_to_png(
+            rendered = _render_pdf_rect_to_webp(
                 page,
                 crop_rect,
                 has_visual_content=has_visual,
@@ -3552,12 +3638,12 @@ def align_blocks_with_pdf_visuals(
                 record_failure(target.block_index, target.kind, "degenerate_crop", target.visual_label, p_no)
                 continue
 
-            png_bytes, trimmed_w_pt, out_w_px, out_h_px = rendered
+            img_bytes, trimmed_w_pt, out_w_px, out_h_px = rendered
             prefix = "pdf_fig" if target.kind == "figure" else "pdf_tbl"
             stem = _safe_filename_stem(target.number, target.block.block_id, used_stems, prefix)
-            filename = f"{stem}.png"
-            _atomic_write_bytes(assets_dir / filename, png_bytes)
-            sha8 = hashlib.sha256(png_bytes).hexdigest()[:8]
+            filename = f"{stem}.webp"
+            _atomic_write_bytes(assets_dir / filename, img_bytes)
+            sha8 = hashlib.sha256(img_bytes).hexdigest()[:8]
 
             display_px = _compute_optical_display_px(trimmed_w_pt)
             out_blocks[target.block_index] = _build_upgraded_block(

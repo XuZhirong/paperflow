@@ -254,8 +254,13 @@ export const api = {
   updateSettings: (patch: SettingsUpdate) =>
     isPublicMode() ? publicDataSource.updateSettings(patch) :
     request<Settings>("/api/settings", { method: "PATCH", body: patch }),
-  testModels: (payload: ModelTestRequest) =>
-    request<ModelInfo[]>("/api/models/test", { method: "POST", body: payload }),
+  testModels: (payload: ModelTestRequest) => {
+    const body: ModelTestRequest =
+      payload.api_key !== undefined
+        ? { base_url: payload.base_url, api_key: payload.api_key }
+        : { base_url: payload.base_url };
+    return request<ModelInfo[]>("/api/models/test", { method: "POST", body });
+  },
 
   // Papers & Jobs
   ingestPapers: (payload: PaperIngestRequest) =>

@@ -1245,5 +1245,46 @@ textarea.pf-cmdk-input {
 .pf-community-local-settings[open] > summary { margin-bottom: 12px; }
 .pf-onboarding-providers { overflow-x: auto; padding: 2px; }
 .pf-onboarding-providers .pf-liquid-seg-btn { white-space: nowrap; }
+.pf-onboarding-capability {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--pf-border-subtle);
+  background: var(--pf-bg-sheet);
+  color: var(--pf-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pf-onboarding-cap-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.6;
+  background: var(--pf-accent-soft);
+  color: var(--pf-accent-ink);
+}
+.pf-onboarding-capability[data-capability="text"] .pf-onboarding-cap-badge {
+  background: var(--pf-warn-soft);
+  color: var(--pf-warn-ink);
+}
+.pf-import-llm-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--pf-warn-soft);
+  color: var(--pf-warn-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.pf-import-llm-banner > svg { flex: none; }
+.pf-import-llm-banner > span { flex: 1; min-width: 0; }
+.pf-import-llm-banner > button { flex: none; }
 
 .pf-diagram-jumps { margin-block: 6px; }

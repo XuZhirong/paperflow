@@ -867,13 +867,30 @@ async def test_org_icon_tries_parent_after_exact_origins_and_accepts_a_small_dir
 
 
 @pytest.mark.parametrize("suffix", [
-    "github.io", "pages.dev", "netlify.app", "vercel.app", "edu.cn", "ac.cn", "org.cn", "com.cn", "gov.cn",
+    "github.io", "pages.dev", "netlify.app", "vercel.app", "hf.space", "readthedocs.io",
+    "notion.site", "streamlit.app", "workers.dev", "firebaseapp.com",
+    "edu.cn", "ac.cn", "org.cn", "com.cn", "gov.cn",
     "ac.uk", "co.uk", "ac.ae", "co.jp", "ne.jp", "or.jp", "edu.au", "edu.hk", "edu.sg",
 ])
 def test_icon_parent_skips_hosting_and_public_suffixes(suffix):
     assert paper_identity._parent_icon_domain(f"lab.{suffix}") is None
     assert paper_identity._parent_icon_domain(f"www.lab.{suffix}") is None
     assert paper_identity._parent_icon_domain("www.lab.anl.gov") == "anl.gov"
+
+
+async def test_org_icon_does_not_prepend_duplicate_www_on_parent_host(tmp_path, monkeypatch):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    calls: list[str] = []
+
+    async def fetch(url: str, **kwargs: Any) -> security.SafeFetchResult:
+        calls.append(url)
+        return security.SafeFetchResult(url, url, 404, {}, "", b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    assert await fetch_org_icon("pap_icon", "sub.www.example.org", data_dir=tmp_path) is None
+    assert not any("www.www." in url for url in calls)
+    assert any("https://www.example.org/" in url for url in calls)
 
 
 @pytest.mark.parametrize("source", ["google", "duckduckgo", "miss"])
@@ -1253,12 +1270,23 @@ def test_svg_icon_is_recognized_and_sanitized() -> None:
     assert _icon_image(b"<html><svg/></html>") is None
 
 
-@pytest.mark.parametrize("paint", [b'fill="red"', b'stroke="blue"', b'style="fill:green"'])
+@pytest.mark.parametrize("paint", [b'fill="red"', b'stroke="blue"', b'style="fill:green"', b'style="opacity:0.8; stroke:#123"'])
 def test_class_shapes_keep_safe_standalone_svg_paint(paint: bytes) -> None:
     assert _icon_image(_CLASS_ONLY_SVG) is None
     assert _icon_image(b'<svg><g class="a"><ellipse class="b"/></g></svg>') is None
     assert _icon_image(b'<svg><g class="a"><ellipse/></g></svg>') is not None
     assert _icon_image(_CLASS_ONLY_SVG.replace(b"<path ", b"<path " + paint + b" ")) is not None
+
+
+@pytest.mark.parametrize("non_paint", [
+    b'fill="none"',
+    b'stroke="none"',
+    b'fill="transparent"',
+    b'style="opacity: 0.8; stroke-width: 2px"',
+    b'style="fill: none; stroke: transparent !important"',
+])
+def test_class_shapes_reject_none_and_non_paint_inline_styles(non_paint: bytes) -> None:
+    assert _icon_image(_CLASS_ONLY_SVG.replace(b"<path ", b"<path " + non_paint + b" ")) is None
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])

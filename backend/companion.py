@@ -37,6 +37,7 @@ from .insight import (
     format_insight_as_markdown,
     normalize_block_ref,
     parse_insight_json,
+    passthrough_text,
 )
 from .llm_protocol import (
     RESEARCH_NOTES_STYLE_GUIDANCE,
@@ -59,7 +60,14 @@ from .schemas import (
     PaperSummary,
 )
 from .sources.resolver import parse_arxiv_url, parse_doi, parse_openreview_id
-from .translator.llm_client import LLMAuthError, LLMConfigError, LLMError, llm_priority
+from .translator.llm_client import (
+    LLMAuthError,
+    LLMConfigError,
+    LLMError,
+    llm_priority,
+    require_complete,
+)
+from .translator.provenance import track_stage
 
 logger = logging.getLogger(__name__)
 
@@ -389,22 +397,6 @@ def _extract_paper_link_clues(blocks: list[PaperBlock], *, pdf_excerpt: str = ""
     return clues
 
 
-def _passthrough_text(block: PaperBlock) -> str:
-    plain = block.en_plain.strip()
-    caption = block.dom_attrs.get("caption_text") or block.dom_attrs.get("data-caption-preview") or ""
-    if plain and "<table" in block.en_html.lower():
-        # Preserve which values belong to each row instead of flattening the table.
-        rows: list[str] = []
-        soup = BeautifulSoup(block.en_html, "lxml")
-        for row in soup.find_all("tr"):
-            cells = [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"], recursive=False)]
-            if any(cells):
-                rows.append(" | ".join(cells))
-        if rows:
-            plain = "\n".join(rows)
-    return "\n".join(dict.fromkeys(text for text in (caption.strip(), plain) if text))
-
-
 def _render_block_for_full_text(
     block: PaperBlock,
     *,
@@ -414,7 +406,7 @@ def _render_block_for_full_text(
 ) -> str:
     passthrough = include_passthrough and block.kind == "passthrough"
     en_md = (
-        _passthrough_text(block) if passthrough
+        passthrough_text(block) if passthrough
         else render_block_markdown_with_latex(block.en_text, block.placeholders).strip()
     )
     if not en_md:
@@ -442,7 +434,7 @@ def assemble_full_paper_text(
     *,
     max_tokens: int,
     anchor_block_id: str | None = None,
-    include_passthrough: bool = False,
+    include_passthrough: bool = True,
     bilingual: bool = True,
 ) -> tuple[str, bool, list[PaperBlock]]:
     """Assemble full ordered paper text within `max_tokens` (Full-Context-First).
@@ -454,7 +446,7 @@ def assemble_full_paper_text(
       single-language (EN with LaTeX, preserving a bilingual anchor) before declaring overflow.
       Callers can request the English pass directly with `bilingual=False`.
     - Skips bulky raw bibliography blocks automatically when they would crowd out main text.
-    - Optionally includes non-bibliography tables, figures and display math with plain text.
+    - Includes tables, algorithms, and display math with their original LaTeX when available.
     """
     if max_tokens <= 0 or not blocks:
         return "", True, []
@@ -465,21 +457,13 @@ def assemble_full_paper_text(
 
     for blk in ordered:
         is_anchor = bool(anchor_block_id and blk.block_id == anchor_block_id)
-        has_text = bool(
-            (blk.en_text and blk.en_text.strip())
-            or (blk.en_plain and blk.en_plain.strip())
-            or blk.active_zh_text()
-        )
-        if not has_text:
+        if not is_anchor and not blk.translatable and blk.kind == "footnote":
             continue
-        if blk.kind == "passthrough" and include_passthrough and not is_anchor:
-            if blk.en_plain.strip() and not _is_bibliography_block(blk):
-                main_blocks.append(blk)
-            continue
-        if not is_anchor and not blk.translatable and blk.kind in ("passthrough", "footnote"):
+        if not is_anchor and blk.kind == "passthrough" and not include_passthrough:
             continue
         if _is_bibliography_block(blk) and not is_anchor:
-            bib_blocks.append(blk)
+            if blk.kind != "passthrough":
+                bib_blocks.append(blk)
         else:
             main_blocks.append(blk)
 
@@ -548,7 +532,7 @@ def _format_block_excerpt(
     block: PaperBlock, *, max_tokens: int = 550, anchor: bool = False, bilingual: bool = True,
 ) -> str:
     en_md = (
-        _passthrough_text(block) if block.kind == "passthrough"
+        passthrough_text(block) if block.kind == "passthrough"
         else render_block_markdown_with_latex(block.en_text, block.placeholders) or block.en_plain
     )
     zh_raw = block.active_zh_text() if bilingual else None
@@ -788,7 +772,7 @@ class AICompanionService:
         question: str | None = None,
         total_token_budget: int = COMPARE_MAX_CONTEXT_TOKENS,
     ) -> tuple[str, list[ChatCitation]]:
-        per_paper_budget = max(2_000, total_token_budget // max(len(papers), 1))
+        per_paper_budget = max(0, (total_token_budget - 4 * len(papers)) // max(len(papers), 1))
         dossiers: list[str] = []
         citations: list[ChatCitation] = []
 
@@ -801,76 +785,53 @@ class AICompanionService:
             current_tokens = estimate_tokens("\n\n".join(sub_parts))
             remaining = per_paper_budget - current_tokens
 
-            # Full-Context-First: include full paper text whenever it fits in `per_paper_budget`
             blocks = await self.db.list_blocks(paper.id)
-            staged_citations: list[ChatCitation] = []
-            used_full = False
-            if blocks and remaining > 250:
-                full_text, fits_full, included_full_blocks = await asyncio.to_thread(
+            staged_blocks: dict[str, PaperBlock] = {}
+            if remaining > 250:
+                full_text, fits_full, included = await asyncio.to_thread(
                     assemble_full_paper_text, blocks, max_tokens=remaining - 40, bilingual=False,
                 )
-                if fits_full and full_text:
-                    sub_parts.append("=== 论文完整正文 ===\n" + full_text)
-                    used_full = True
-                    for blk in included_full_blocks:
-                        staged_citations.append(
-                            ChatCitation(
-                                paper_id=paper.id,
-                                block_id=blk.block_id,
-                                section_title=blk.section_title,
-                                excerpt=truncate_to_token_budget(blk.en_plain or blk.en_text, 50),
-                            )
-                        )
-
-            # Fallback to targeted FTS5 excerpts / lead blocks only if comparing huge papers that overflow
-            if not used_full and question and remaining > 250:
-                seen_bids: set[str] = set()
-                for q in _extract_search_queries(question)[:3]:
-                    try:
-                        res = await self.db.search(q, paper_id=paper.id, limit=4)
-                    except Exception:
-                        continue
-                    for hit in res.hits:
-                        if not hit.block_id or hit.block_id in seen_bids:
-                            continue
-                        blk = await self.db.get_block(paper.id, hit.block_id)
-                        if not blk:
-                            continue
-                        seen_bids.add(hit.block_id)
-                        ex = _format_block_excerpt(blk, max_tokens=min(600, remaining))
-                        if estimate_tokens(ex) <= remaining:
-                            sub_parts.append(ex)
-                            remaining -= estimate_tokens(ex)
-                            staged_citations.append(
-                                ChatCitation(
-                                    paper_id=paper.id,
-                                    block_id=blk.block_id,
-                                    section_title=blk.section_title,
-                                    excerpt=truncate_to_token_budget(blk.en_plain or blk.en_text, 50),
-                                )
-                            )
-                        if remaining <= 200 or len(seen_bids) >= 6:
-                            break
-            elif not used_full and not paper.overview and not paper.brief and remaining > 250:
-                for blk in blocks[:4]:
-                    ex = _format_block_excerpt(blk, max_tokens=min(450, remaining))
-                    if estimate_tokens(ex) <= remaining:
-                        sub_parts.append(ex)
-                        remaining -= estimate_tokens(ex)
-                        staged_citations.append(
-                            ChatCitation(
-                                paper_id=paper.id,
-                                block_id=blk.block_id,
-                                section_title=blk.section_title,
-                                excerpt=truncate_to_token_budget(blk.en_plain or blk.en_text, 50),
-                            )
-                        )
+                if not full_text:
+                    pdf_text = await _read_origin_pdf_excerpt(paper)
+                    if pdf_text:
+                        sub_parts.append("=== 原版 PDF 正文摘录（无块级 ID）===\n" +
+                                         truncate_to_token_budget(pdf_text, remaining - 40))
+                else:
+                    if not fits_full and question:
+                        search_budget = remaining // 4
+                        seen_ids: set[str] = set()
+                        for query in _extract_search_queries(question)[:3]:
+                            if search_budget < 200:
+                                break
+                            try:
+                                result = await self.db.search(query, paper_id=paper.id, limit=4)
+                            except Exception:
+                                continue
+                            by_id = {block.block_id: block for block in blocks}
+                            for hit in result.hits:
+                                block = by_id.get(hit.block_id or "")
+                                if block is None or block.block_id in seen_ids or search_budget < 200:
+                                    continue
+                                seen_ids.add(block.block_id)
+                                excerpt = _format_block_excerpt(block, max_tokens=min(600, search_budget), bilingual=False)
+                                cost = estimate_tokens(excerpt) + 2
+                                sub_parts.append(excerpt)
+                                staged_blocks[block.block_id] = block
+                                search_budget -= cost
+                                remaining -= cost
+                        full_text = truncate_to_token_budget(full_text, remaining - 40)
+                    label = "论文完整正文" if fits_full else "论文正文节选"
+                    sub_parts.append(f"=== {label} ===\n{full_text}")
+                    staged_blocks.update((block.block_id, block) for block in included)
 
             dossier = truncate_to_token_budget("\n\n".join(p for p in sub_parts if p), per_paper_budget)
             dossiers.append(dossier)
-            for sc in staged_citations:
-                if sc.block_id and _contains_block_id(dossier, sc.block_id):
-                    citations.append(sc)
+            for block in staged_blocks.values():
+                if _contains_block_id(dossier, block.block_id):
+                    citations.append(ChatCitation(
+                        paper_id=paper.id, block_id=block.block_id, section_title=block.section_title,
+                        excerpt=truncate_to_token_budget(block.en_plain or block.en_text, 50),
+                    ))
 
         return "\n\n---\n\n".join(dossiers), citations
 
@@ -962,11 +923,11 @@ class AICompanionService:
 
         user_prompt = f"## 论文参考上下文\n\n{context_text}\n\n## 当前用户问题\n\n{question}"
 
-        answer_md, model_used = await self.llm.complete(
+        answer_md, model_used = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=f"{system_prompt}\n{_CHAT_REVIEW_GUIDANCE}",
             user_prompt=user_prompt,
-        )
+        ))
 
         # Persist ONLY `[b_XXXX]` citations actually referenced in the assistant answer AND sent to the LLM
         eligible_by_bid: dict[str, list[ChatCitation]] = {}
@@ -1095,11 +1056,11 @@ class AICompanionService:
         )
         user_prompt = f"## 论文上下文\n\n{context_str}\n\n{dynamic_tail}"
 
-        raw_out, _ = await self.llm.complete(
+        raw_out, _ = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-        )
+        ))
 
         symbols: list[dict[str, str]] = []
         for m in _XML_SYMBOL_RE.finditer(raw_out):
@@ -1157,7 +1118,8 @@ class AICompanionService:
             known = paper.model_copy(update=changes)
             attempted = False
 
-            missing = missing_rating or not known.primary_org or not known.org_domain
+            organization_reviewed = bool(paper.brief and paper.brief.organization_reviewed)
+            missing = missing_rating or (not organization_reviewed and (not known.primary_org or not known.org_domain))
             if self.llm is not None and (force or (not recent and missing)):
                 front_text = await asyncio.to_thread(read_pdf_front_matter, paper, data_dir=self.data_dir)
                 pdf_text = await _read_origin_pdf_excerpt(paper) if not any(b.translatable for b in blocks) else ""
@@ -1168,8 +1130,8 @@ class AICompanionService:
                     if hints := await format_known_org_hints(self.db, evidence=context, exclude_paper_id=paper_id):
                         context = f"# 论文库已有机构参考\n{hints}\n\n{context}"
                     # Let the caller retry exceptions without setting the clean-miss cooldown.
-                    with llm_priority(2, if_unset=True):
-                        raw, _ = await self.llm.complete(
+                    with llm_priority(2, if_unset=True), track_stage("card_meta"):
+                        raw, _ = require_complete(await self.llm.complete(
                             stage="prescan",
                             system_prompt=(
                                 "基于论文证据评估阅读优先级和作者单位。只输出 JSON 对象，包含 "
@@ -1177,7 +1139,7 @@ class AICompanionService:
                             ),
                             user_prompt=context,
                             temperature=0.1,
-                        )
+                        ))
                     parsed = try_parse_json_payload(raw)
                     if isinstance(parsed, dict):
                         changes.update(card_assessment_updates(parsed, known, only_missing=not force))
@@ -1265,8 +1227,8 @@ class AICompanionService:
             ):
                 return cached
 
-            with llm_priority(2, if_unset=True):
-                raw, _ = await self.llm.complete(
+            with llm_priority(2, if_unset=True), track_stage("suggested_questions"):
+                raw, _ = require_complete(await self.llm.complete(
                     stage="companion",
                     system_prompt=(
                         f"{_PAPER_DATA_GUIDANCE}为这篇技术论文拟 4 条不同的简短中文开场问题。"
@@ -1278,7 +1240,7 @@ class AICompanionService:
                         '{"suggested_questions":["问题一","问题二","问题三","问题四"]}。'
                     ),
                     user_prompt=f"{header}\n\n## 论文正文\n{text}",
-                )
+                ))
             payload = try_parse_json_payload(raw)
             questions = normalize_starter_questions(
                 payload.get("suggested_questions") if isinstance(payload, dict) else payload
@@ -1301,7 +1263,7 @@ class AICompanionService:
     ) -> tuple[str, PaperInsight | None]:
         lock = self._blog_locks.setdefault(paper_id, asyncio.Lock())
         async with lock:
-            with llm_priority(2, if_unset=True):
+            with llm_priority(2, if_unset=True), track_stage("insight"):
                 return await self._generate_insight_impl(paper_id, force=force)
 
     async def _generate_insight_impl(
@@ -1389,10 +1351,11 @@ class AICompanionService:
                 parts.append("## 论文核心章节摘录\n\n" + "\n\n".join(excerpt_chunks))
 
         context_str = "\n\n".join(p for p in parts if p)
+        user_prompt = f"请基于以下论文资料生成 PaperInsight v3：\n\n{context_str}"
         result = await self.llm.complete(
             stage="companion",
             system_prompt=INSIGHT_SYSTEM_PROMPT,
-            user_prompt=f"请基于以下论文资料生成 PaperInsight v3：\n\n{context_str}",
+            user_prompt=user_prompt,
             prefer_stream=True,
         )
         raw, _ = result
@@ -1413,9 +1376,10 @@ class AICompanionService:
                     stage="companion",
                     system_prompt=INSIGHT_SYSTEM_PROMPT,
                     user_prompt=(
-                        "只修复下面这份输出为完整合法的 PaperInsight v3 JSON，不再生成新证据或新引用。"
-                        "截断的字段无法确认就留空。若原文不是 JSON，只迁移其中确实写出的内容。\n\n"
-                        + truncate_to_token_budget(raw, 8_000)
+                        user_prompt + "\n\n上一次响应被截断，请重新生成一份完整的 PaperInsight v3。"
+                        if getattr(result, "finish_reason", None) == "length"
+                        else "只修复下面这份输出为完整合法的 PaperInsight v3 JSON，不再生成新证据或新引用。"
+                        "若原文不是 JSON，只迁移其中确实写出的内容。\n\n" + raw
                     ),
                     temperature=0.0,
                 )
@@ -1561,11 +1525,11 @@ class AICompanionService:
             f"## 各篇论文精炼档案\n\n{dossiers_text}"
         )
 
-        raw_out, model_used = await self.llm.complete(
+        raw_out, model_used = require_complete(await self.llm.complete(
             stage="companion",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-        )
+        ))
         rows, summary_md = self._parse_compare_output(raw_out, unique_ids, dimensions)
 
         # Persist a multi-paper chat thread so the user can ask follow-up questions seamlessly

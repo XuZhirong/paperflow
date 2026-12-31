@@ -72,23 +72,26 @@ function validateFiles(value: unknown) {
   if (!Array.isArray(value) || value.length === 0 || value.length > 300) {
     throw new HttpError(400, "files must contain 1 to 300 entries");
   }
-  const paths = new Set<string>();
+  const lowerPaths = new Set<string>();
   const files: UploadFile[] = [];
   let totalBytes = 0;
   for (const file of value) {
     if (!record(file) || typeof file.path !== "string" || typeof file.size !== "number" ||
         typeof file.content_type !== "string" || typeof file.sha256 !== "string" ||
         fileType(file.path) !== file.content_type || !SHA256.test(file.sha256) ||
-        !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_FILE_BYTES ||
-        paths.has(file.path)) {
+        !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_FILE_BYTES) {
       throw new HttpError(400, "invalid or duplicate file entry");
     }
-    paths.add(file.path);
+    const lowerPath = file.path.toLowerCase();
+    if (lowerPaths.has(lowerPath)) {
+      throw new HttpError(400, "invalid or duplicate file entry");
+    }
+    lowerPaths.add(lowerPath);
     totalBytes += file.size;
     files.push({ path: file.path, size: file.size, sha256: file.sha256, content_type: file.content_type });
   }
   const [first, ...remaining] = files;
-  if (!first || !paths.has("bundle.json") || totalBytes > MAX_BUNDLE_BYTES) {
+  if (!first || !lowerPaths.has("bundle.json") || totalBytes > MAX_BUNDLE_BYTES) {
     throw new HttpError(400, "bundle.json is required and total size must be at most 250 MiB");
   }
   const validated: [UploadFile, ...UploadFile[]] = [first, ...remaining];
@@ -134,7 +137,8 @@ export function validatePreviewIndex(value: unknown): PreviewIndex {
     throw new HttpError(502, "invalid preview index");
   }
   const paths = Object.keys(value.files);
-  if (paths.length > 300 || paths.some((path) => !fileType(path))) {
+  const lowerPaths = new Set(paths.map((path) => path.toLowerCase()));
+  if (paths.length > 300 || lowerPaths.size !== paths.length || paths.some((path) => !fileType(path))) {
     throw new HttpError(502, "invalid preview file list");
   }
   return { head_sha: value.head_sha, slug: value.slug, staging_id: value.staging_id, files: value.files };

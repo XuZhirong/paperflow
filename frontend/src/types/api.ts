@@ -543,7 +543,8 @@ export interface Settings {
   community_source_url?: string;
   community_gateway_url?: string;
   base_url: string;
-  api_key: string;
+  api_key_configured: boolean;
+  api_key_preview?: string | null;
   default_model: string;
   prescan_model: string;
   translate_model: string;
@@ -556,7 +557,9 @@ export interface Settings {
   enabled_glossary_categories: GlossaryCategory[];
 }
 
-export type SettingsUpdate = Partial<Settings>;
+export type SettingsUpdate = Partial<Omit<Settings, "api_key_configured" | "api_key_preview">> & {
+  api_key?: string;
+};
 
 // ---------------------------------------------------------------------------
 // AI Companion Chat & Cross-Paper Comparison

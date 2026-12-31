@@ -3,10 +3,11 @@ import { HttpError, type Env } from "./types";
 import { configInteger, hex, record } from "./validation";
 
 const CHALLENGE_EXPIRY = 300;
+const MAX_POW_DIFFICULTY = 24;
 const encoder = new TextEncoder();
 
 function difficultyFor(env: Env) {
-  return configInteger(env.ANON_POW_DIFFICULTY, 18, 12);
+  return Math.min(MAX_POW_DIFFICULTY, configInteger(env.ANON_POW_DIFFICULTY, 18, 12));
 }
 
 export function requireAnonymous(env: Env) {

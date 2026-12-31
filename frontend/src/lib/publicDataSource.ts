@@ -47,7 +47,7 @@ let sessionTheme: Settings["theme"] | undefined;
 function settings(): Settings {
   const theme = sessionTheme ?? readLocalValue(THEME_KEY);
   return {
-    base_url: "", api_key: "", default_model: "", prescan_model: "", translate_model: "",
+    base_url: "", api_key_configured: false, api_key_preview: null, default_model: "", prescan_model: "", translate_model: "",
     polish_model: "", companion_model: "", fallback_model: "", paper_concurrency: 1,
     llm_concurrency: 1, theme: theme === "light" || theme === "dark" ? theme : "system",
     enabled_glossary_categories: [],

@@ -924,8 +924,11 @@ export function DiscoverCanvas({
     catalogRequestRef.current = request;
     setCatalogSnapshot((current) => ({ ...request, loading: true,
       response: current?.sourceUrl === communitySourceUrl ? current.response : undefined }));
-    const response = await api.getCommunityCatalog(refresh).catch((): CommunityCatalogResponse => ({
-      configured: Boolean(communitySourceUrl), reachable: false, items: [], error: null,
+    const response = await api.getCommunityCatalog(refresh).catch((err): CommunityCatalogResponse => ({
+      configured: Boolean(communitySourceUrl),
+      reachable: false,
+      items: [],
+      error: err instanceof Error && err.message ? err.message : null,
     }));
     if (!mountedRef.current || catalogRequestRef.current !== request) return;
     catalogRequestRef.current = null;
@@ -1697,11 +1700,16 @@ export function DiscoverCanvas({
             <div className="pf-discover-empty-title" role="status">
               {catalog?.configured ? "暂时无法连接社区书库" : "尚未连接社区精读库"}
             </div>
+            {catalog?.configured && catalog.error && (
+              <p className="pf-discover-empty-desc" role="alert">{catalog.error}</p>
+            )}
             <div className="pf-discover-empty-actions">
-              {catalog?.configured
-                ? <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" disabled={catalogLoading}
+              {catalog?.configured ? <>
+                <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" disabled={catalogLoading}
                   onClick={() => void loadCommunityCatalog(true)}>{catalogLoading ? "正在重试…" : "重试"}</button>
-                : <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" onClick={onOpenCommunitySettings}>前往设置</button>}
+                <button type="button" className="pf-btn pf-btn-ghost pf-btn-xs"
+                  onClick={onOpenCommunitySettings}>前往设置</button>
+              </> : <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" onClick={onOpenCommunitySettings}>前往设置</button>}
             </div>
           </div> : visibleCommunity.length === 0 ? <div className="pf-discover-empty">
             <Compass size={20} strokeWidth={1.5} aria-hidden="true" />

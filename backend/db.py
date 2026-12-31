@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import mimetypes
@@ -142,12 +143,35 @@ def _paper_title_key(value: str | None) -> str | None:
     return None
 
 
+_COVER_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".webp", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".svgz", ".avif", ".bmp", ".ico"}
+)
+
+
+def _encode_cache_payload(payload_json: str) -> bytes:
+    """Compress Discover feed cache payloads transparently with deterministic gzip."""
+    return gzip.compress(payload_json.encode("utf-8"), compresslevel=6, mtime=0)
+
+
+def _decode_cache_payload(raw: Any) -> str:
+    """Decode either gzipped bytes or legacy plain-UTF-8 text from `discover_feed_cache`."""
+    if isinstance(raw, memoryview):
+        raw = bytes(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        if raw[:2] == b"\x1f\x8b":
+            return gzip.decompress(raw).decode("utf-8")
+        return bytes(raw).decode("utf-8")
+    return str(raw)
+
+
 def _cover_asset_path(url: str, prefix: str) -> str | None:
     if not url.startswith(prefix) or re.search(r"[\x00-\x20\x7f\\]", url):
         return None
     path = unquote(urlsplit(url).path.removeprefix(prefix))
     if "\0" in path or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/")):
         return None
+    if Path(path).suffix.lower() in _COVER_IMAGE_SUFFIXES:
+        return path
     media_type, _ = mimetypes.guess_type(path)
     return path if media_type and media_type.startswith("image/") else None
 
@@ -745,13 +769,15 @@ class Database:
     def asset_data_dir(self) -> Path:
         return self._asset_data_dir
 
-    async def _open_connection(self) -> aiosqlite.Connection:
+    async def _open_connection(self, *, enable_incremental_vacuum: bool = False) -> aiosqlite.Connection:
         conn = await aiosqlite.connect(
             self.db_path,
             timeout=10.0,
             isolation_level=None,  # Explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK
         )
         conn.row_factory = aiosqlite.Row
+        if enable_incremental_vacuum:
+            await conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         await conn.execute("PRAGMA journal_mode=WAL")
         await conn.execute("PRAGMA synchronous=NORMAL")
         await conn.execute("PRAGMA busy_timeout=10000")
@@ -761,14 +787,24 @@ class Database:
         await conn.create_function("paper_title_key", 1, _paper_title_key, deterministic=True)
         return conn
 
+    async def _incremental_vacuum(self, pages: int = 2000) -> None:
+        """Reclaim freelist pages on databases configured with `auto_vacuum = INCREMENTAL`."""
+        async with self._write_lock:
+            conn = self._write_conn
+            if conn is None:
+                return
+            with suppress(sqlite3.OperationalError):
+                await conn.execute(f"PRAGMA incremental_vacuum({max(1, int(pages))})")
+
     async def init_db(self) -> None:
         """Create schema, set file permissions, and seed curated default glossary terms."""
         ensure_data_dirs(self.db_path.parent)
+        is_new_db = (not self.db_path.exists()) or self.db_path.stat().st_size == 0
         self.db_path.touch(mode=0o600, exist_ok=True)
         os.chmod(self.db_path, 0o600)
 
         if self._write_conn is None:
-            self._write_conn = await self._open_connection()
+            self._write_conn = await self._open_connection(enable_incremental_vacuum=is_new_db)
         if self._read_conn is None:
             self._read_conn = await self._open_connection()
 
@@ -839,12 +875,14 @@ class Database:
 
     async def close(self) -> None:
         async with self._write_lock:
-            if self._write_conn is not None:
-                await self._write_conn.close()
-                self._write_conn = None
             if self._read_conn is not None:
                 await self._read_conn.close()
                 self._read_conn = None
+            if self._write_conn is not None:
+                with suppress(Exception):
+                    await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                await self._write_conn.close()
+                self._write_conn = None
 
     def _require_write_conn(self) -> aiosqlite.Connection:
         if self._write_conn is None:
@@ -908,53 +946,92 @@ class Database:
     # -----------------------------------------------------------------------
 
     async def recover_interrupted_jobs(self) -> int:
-        """Mark stale `queued`/`running` jobs as `interrupted` at startup so deduplication never deadlocks."""
+        """Mark stale active jobs and orphaned in-flight papers as `interrupted` at startup."""
         now = utc_now_iso()
         async with self.write_tx() as conn:
             cursor = await conn.execute(
                 "SELECT id, paper_id FROM jobs WHERE status IN ('queued', 'running')"
             )
             stale_jobs = await cursor.fetchall()
-            if not stale_jobs:
+            orphan_cursor = await conn.execute(
+                """
+                SELECT id FROM papers
+                WHERE pipeline_state IN ('queued', 'resolving', 'prescanning', 'translating', 'polishing')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs
+                      WHERE jobs.paper_id = papers.id
+                        AND jobs.status IN ('queued', 'running')
+                  )
+                """
+            )
+            orphan_papers = await orphan_cursor.fetchall()
+            if not stale_jobs and not orphan_papers:
                 return 0
 
-            paper_ids = list({row["paper_id"] for row in stale_jobs})
-            await conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'interrupted',
-                    stage = 'interrupted',
-                    stage_label = '服务重启中断，可一键继续',
-                    finished_at = ?,
-                    updated_at = ?
-                WHERE status IN ('queued', 'running')
-                """,
-                (now, now),
-            )
-            placeholders = ",".join("?" for _ in paper_ids)
-            await conn.execute(
-                f"""
-                UPDATE papers
-                SET pipeline_state = 'interrupted',
-                    stage_label = '任务已中断，点击继续',
-                    updated_at = ?
-                WHERE id IN ({placeholders})
-                  AND pipeline_state IN ('queued', 'resolving', 'prescanning', 'translating', 'polishing')
-                """,
-                (now, *paper_ids),
-            )
-            # Reset mid-flight blocks so resume can pick up cleanly
-            await conn.execute(
-                f"""
-                UPDATE paper_blocks
-                SET status = CASE WHEN draft_zh IS NOT NULL THEN 'draft' ELSE 'pending' END,
-                    updated_at = ?
-                WHERE paper_id IN ({placeholders})
-                  AND status IN ('translating', 'polishing')
-                """,
-                (now, *paper_ids),
-            )
-            return len(stale_jobs)
+            if stale_jobs:
+                paper_ids = list({row["paper_id"] for row in stale_jobs})
+                await conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'interrupted',
+                        stage = 'interrupted',
+                        stage_label = '服务重启中断，可一键继续',
+                        finished_at = ?,
+                        updated_at = ?
+                    WHERE status IN ('queued', 'running')
+                    """,
+                    (now, now),
+                )
+                placeholders = ",".join("?" for _ in paper_ids)
+                await conn.execute(
+                    f"""
+                    UPDATE papers
+                    SET pipeline_state = 'interrupted',
+                        stage_label = '任务已中断，点击继续',
+                        updated_at = ?
+                    WHERE id IN ({placeholders})
+                      AND pipeline_state IN ('queued', 'resolving', 'prescanning', 'translating', 'polishing')
+                    """,
+                    (now, *paper_ids),
+                )
+                # Reset mid-flight blocks so resume can pick up cleanly
+                await conn.execute(
+                    f"""
+                    UPDATE paper_blocks
+                    SET status = CASE WHEN draft_zh IS NOT NULL THEN 'draft' ELSE 'pending' END,
+                        updated_at = ?
+                    WHERE paper_id IN ({placeholders})
+                      AND status IN ('translating', 'polishing')
+                    """,
+                    (now, *paper_ids),
+                )
+
+            if orphan_papers:
+                orphan_ids = [str(row["id"]) for row in orphan_papers]
+                orphan_placeholders = ",".join("?" for _ in orphan_ids)
+                await conn.execute(
+                    f"""
+                    UPDATE papers
+                    SET pipeline_state = 'interrupted',
+                        stage_label = '已中断，可点击重试',
+                        updated_at = ?
+                    WHERE id IN ({orphan_placeholders})
+                      AND pipeline_state IN ('queued', 'resolving', 'prescanning', 'translating', 'polishing')
+                    """,
+                    (now, *orphan_ids),
+                )
+                await conn.execute(
+                    f"""
+                    UPDATE paper_blocks
+                    SET status = CASE WHEN draft_zh IS NOT NULL THEN 'draft' ELSE 'pending' END,
+                        updated_at = ?
+                    WHERE paper_id IN ({orphan_placeholders})
+                      AND status IN ('translating', 'polishing')
+                    """,
+                    (now, *orphan_ids),
+                )
+
+            return len(stale_jobs) + len(orphan_papers)
 
     # -----------------------------------------------------------------------
     # Row Deserializers
@@ -1785,11 +1862,20 @@ class Database:
 
         return await self._read_paper_detail(self._require_read_conn(), updated_row)
 
+    async def list_paper_ids(self) -> set[str]:
+        """Return all known paper IDs currently persisted in SQLite."""
+        conn = self._require_read_conn()
+        cur = await conn.execute("SELECT id FROM papers")
+        return {str(row["id"]) for row in await cur.fetchall()}
+
     async def delete_paper(self, paper_id: str) -> bool:
         async with self.write_tx() as conn:
             await conn.execute("DELETE FROM paper_fts WHERE paper_id = ?", (paper_id,))
             cur = await conn.execute("DELETE FROM papers WHERE id = ?", (paper_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            await self._incremental_vacuum(2000)
+        return deleted
 
     async def write_paper_cache(
         self, paper_id: str, write: Callable[[], object], *, data_dir: Path | None = None
@@ -3116,8 +3202,19 @@ class Database:
 
     async def update_settings(self, patch: SettingsUpdate) -> Settings:
         current = await self.get_settings()
-        updates = patch.model_dump(exclude_none=True)
+        updates = {
+            k: v
+            for k, v in patch.model_dump(exclude_unset=True).items()
+            if v is not None
+        }
+        if "base_url" in updates and "api_key" not in updates:
+            old_base = current.base_url.strip().rstrip("/")
+            new_base = str(updates["base_url"]).strip().rstrip("/")
+            if old_base and new_base != old_base:
+                updates["api_key"] = ""
         merged = Settings.model_validate({**current.model_dump(), **updates})
+        if not updates:
+            return merged
         now = utc_now_iso()
         async with self.write_tx() as conn:
             await conn.executemany(
@@ -3574,7 +3671,7 @@ class Database:
         row = await cur.fetchone()
         if not row:
             return None
-        return str(row["payload_json"]), str(row["fetched_at"])
+        return _decode_cache_payload(row["payload_json"]), str(row["fetched_at"])
 
     async def discover_feed_cache_revision(self) -> int:
         """Detect writes from any other SQLite connection without rereading a large cache row."""
@@ -3599,6 +3696,8 @@ class Database:
         now = datetime.now(UTC)
         cutoff = (now - timedelta(days=max(1, prune_older_than_days))).isoformat(timespec="seconds")
         venue_cutoff = (now - timedelta(days=max(1, prune_venue_older_than_days))).isoformat(timespec="seconds")
+        encoded = _encode_cache_payload(payload_json)
+        pruned = False
         async with self.write_tx() as conn:
             await conn.execute(
                 """
@@ -3608,9 +3707,9 @@ class Database:
                     payload_json = excluded.payload_json,
                     fetched_at = excluded.fetched_at
                 """,
-                (cache_key, payload_json, ts),
+                (cache_key, encoded, ts),
             )
-            await conn.execute(
+            cur1 = await conn.execute(
                 """
                 DELETE FROM discover_feed_cache
                 WHERE (cache_key NOT LIKE 'feed:venue:%' AND fetched_at < ?)
@@ -3618,8 +3717,9 @@ class Database:
                 """,
                 (cutoff, venue_cutoff),
             )
+            pruned = cur1.rowcount > 0
             if max_rows > 0:
-                await conn.execute(
+                cur2 = await conn.execute(
                     """
                     DELETE FROM discover_feed_cache
                     WHERE cache_key NOT IN (
@@ -3630,21 +3730,32 @@ class Database:
                     """,
                     (max_rows,),
                 )
+                pruned = pruned or cur2.rowcount > 0
+        if pruned:
+            await self._incremental_vacuum(2000)
         return ts
 
     async def update_discover_feed_cache_payload(
         self, cache_key: str, payload_json: str, *, expected_payload: str, fetched_at: str
     ) -> bool:
         """Repair metadata only if a refresh has not replaced the original snapshot."""
+        encoded = _encode_cache_payload(payload_json)
         async with self.write_tx() as conn:
             cur = await conn.execute(
+                "SELECT payload_json FROM discover_feed_cache WHERE cache_key = ? AND fetched_at = ?",
+                (cache_key, fetched_at),
+            )
+            row = await cur.fetchone()
+            if row is None or _decode_cache_payload(row["payload_json"]) != expected_payload:
+                return False
+            upd = await conn.execute(
                 """
                 UPDATE discover_feed_cache SET payload_json = ?
-                WHERE cache_key = ? AND fetched_at = ? AND payload_json = ?
+                WHERE cache_key = ? AND fetched_at = ?
                 """,
-                (payload_json, cache_key, fetched_at, expected_payload),
+                (encoded, cache_key, fetched_at),
             )
-            return cur.rowcount > 0
+            return upd.rowcount > 0
 
     async def get_discover_enrichments(
         self, canonical_keys: list[str]
@@ -3762,8 +3873,9 @@ class Database:
                 """,
                 params,
             )
+            pruned_enrichments = False
             if max_rows > 0:
-                await conn.execute(
+                cur = await conn.execute(
                     """
                     DELETE FROM discover_enrichments
                     WHERE canonical_key NOT IN (
@@ -3774,6 +3886,9 @@ class Database:
                     """,
                     (max_rows,),
                 )
+                pruned_enrichments = cur.rowcount > 0
+        if pruned_enrichments:
+            await self._incremental_vacuum(2000)
 
     async def list_papers_for_discover_match(self) -> list[dict[str, Any]]:
         """Lightweight full-table projection of local papers + active job status for Discover matching."""

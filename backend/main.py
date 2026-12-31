@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -30,6 +31,7 @@ from .routes import (
 )
 from .scheduler import JobScheduler
 from .security import PaperFlowSecurityMiddleware, get_or_create_client_token
+from .storage_cleanup import cleanup_stale_storage
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +148,7 @@ _FALLBACK_HTML = """<!doctype html>
   <div class="card">
     <h1>PaperFlow 后端服务运行正常</h1>
     <p>前端构建产物 <code>frontend/dist</code> 尚未生成。请在项目根目录执行：</p>
-    <p><code>cd frontend &amp;&amp; npm install &amp;&amp; npm run build</code></p>
+    <p><code>cd frontend &amp;&amp; npm install &amp;&amp; VITE_APP_MODE=local npm run build</code></p>
     <p>构建完成后刷新此页面即可进入工作台。接口健康检查：<a href="/api/health">/api/health</a></p>
   </div>
 </body>
@@ -257,6 +259,17 @@ def create_app(
         recovered = await db.recover_interrupted_jobs()
         if recovered:
             logger.info("Recovered %d interrupted job(s) from prior run", recovered)
+        try:
+            known_paper_ids = await db.list_paper_ids()
+            cleaned = await asyncio.to_thread(
+                cleanup_stale_storage,
+                resolved_data_dir,
+                known_paper_ids,
+            )
+            if any(cleaned.values()):
+                logger.info("Startup storage cleanup summary: %s", cleaned)
+        except Exception as exc:
+            logger.warning("Startup storage cleanup skipped: %s", exc)
         if start_scheduler:
             await scheduler.start()
         try:

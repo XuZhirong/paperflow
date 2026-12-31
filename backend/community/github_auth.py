@@ -147,7 +147,7 @@ async def _github_request(
     try:
         return await security.safe_fetch(
             url, method="POST" if form else "GET", form_body=form, headers=headers,
-            max_redirects=0, strict_public=True, max_bytes=64 * 1024, timeout=10,
+            max_redirects=0, https_only=True, max_bytes=64 * 1024, timeout=10,
         )
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError, OSError):
         raise GitHubAuthError("GitHub authorization is temporarily unavailable") from None

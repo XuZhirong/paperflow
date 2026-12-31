@@ -24,8 +24,8 @@ from ..schemas import (
     GlossaryTermUpdate,
     HealthResponse,
     ModelInfo,
+    PublicSettings,
     SearchResponse,
-    Settings,
     SettingsUpdate,
 )
 from ._errors import raise_llm_http_error
@@ -67,24 +67,24 @@ async def bootstrap(request: Request) -> BootstrapResponse:
     return BootstrapResponse(
         client_token=request.app.state.client_token,
         version=__version__,
-        settings=settings,
+        settings=settings.to_public(),
     )
 
 
-@router.get("/settings", response_model=Settings)
-async def get_settings(request: Request) -> Settings:
+@router.get("/settings", response_model=PublicSettings)
+async def get_settings(request: Request) -> PublicSettings:
     db = _get_db(request)
-    return await db.get_settings()
+    return (await db.get_settings()).to_public()
 
 
-@router.patch("/settings", response_model=Settings)
-async def patch_settings(payload: SettingsUpdate, request: Request) -> Settings:
+@router.patch("/settings", response_model=PublicSettings)
+async def patch_settings(payload: SettingsUpdate, request: Request) -> PublicSettings:
     db = _get_db(request)
     updated = await db.update_settings(payload)
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
         scheduler.notify()
-    return updated
+    return updated.to_public()
 
 
 @router.get("/models", response_model=list[ModelInfo])

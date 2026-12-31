@@ -194,7 +194,7 @@ def test_refresh_structure_keeps_research_translation_and_emits_resync(
     assert translated.draft_zh == "我们在独立队列中重复测量。"
     assert translated.draft_zh_html == "<p>我们在独立队列中重复测量。</p>"
     assert translated.translatable and translated.status == "draft"
-    assert (get_paper_assets_dir(paper_id, data_dir=tmp_path) / "pdf_hero_p1.png").is_file()
+    assert (get_paper_assets_dir(paper_id, data_dir=tmp_path) / "pdf_hero_p1.webp").is_file()
     emit.assert_awaited_once()
     event = emit.await_args.args[0]
     assert (event.event, event.paper_id, event.data) == ("resync", paper_id, {"reason": "structure_refreshed"})
@@ -1672,3 +1672,90 @@ def test_bookmarklet_token_validation_and_asset_path_traversal(
         assert resp.status_code in {400, 403, 404}, f"Traversal {traversal!r} returned {resp.status_code}"
         assert "TOP_SECRET_DATA" not in resp.text
         assert token not in resp.text
+
+
+def test_settings_mask_api_key_and_model_test_key_isolation(
+    api_env: tuple[TestClient, str, Path],
+) -> None:
+    from backend.schemas import mask_api_key
+
+    assert mask_api_key("") is None
+    assert mask_api_key("   \t ") is None
+    assert mask_api_key("short") == "••••"
+    assert mask_api_key("123456789") == "••••"
+    assert mask_api_key("1234567890") == "123••••7890"
+    assert mask_api_key("sk-proj-secret-1234") == "sk-••••1234"
+
+    client, token, _ = api_env
+    headers = _auth_headers(token)
+    secret_key = "sk-super-secret-live-9876"
+    seen_settings: list[Any] = []
+
+    async def fake_list_models(settings: Any = None) -> list[Any]:
+        seen_settings.append(settings)
+        return []
+
+    client.app.state.llm_client.list_models = fake_list_models
+
+    # Default state: no plaintext key, unconfigured
+    boot0 = client.get("/api/bootstrap").json()
+    assert "api_key" not in boot0["settings"]
+    assert boot0["settings"]["api_key_configured"] is False
+    assert boot0["settings"]["api_key_preview"] is None
+
+    # Save real key -> PATCH, GET /api/settings, GET /api/bootstrap NEVER leak plaintext
+    patched = client.patch(
+        "/api/settings",
+        json={"base_url": "https://api.example.com/v1", "api_key": secret_key},
+        headers=headers,
+    )
+    assert patched.status_code == 200
+    for resp_json, raw_text in (
+        (patched.json(), patched.text),
+        (client.get("/api/settings").json(), client.get("/api/settings").text),
+        (client.get("/api/bootstrap").json()["settings"], client.get("/api/bootstrap").text),
+    ):
+        assert "api_key" not in resp_json
+        assert secret_key not in raw_text
+        assert resp_json["api_key_configured"] is True
+        assert resp_json["api_key_preview"] == "sk-••••9876"
+
+    # Short non-empty key masks to "••••"
+    short_patch = client.patch("/api/settings", json={"api_key": "tinykey"}, headers=headers)
+    assert short_patch.status_code == 200
+    assert short_patch.json()["api_key_configured"] is True
+    assert short_patch.json()["api_key_preview"] == "••••"
+    assert "tinykey" not in short_patch.text
+
+    # Restore full secret key for /api/models/test isolation checks
+    assert client.patch("/api/settings", json={"api_key": secret_key}, headers=headers).status_code == 200
+
+    # 1. Omitting api_key on matching base_url (even with trailing slash) uses stored key
+    res_same = client.post(
+        "/api/models/test",
+        json={"base_url": "https://api.example.com/v1/"},
+        headers=headers,
+    )
+    assert res_same.status_code == 200
+    assert seen_settings[-1].api_key == secret_key
+
+    # 2. Omitting api_key on a DIFFERENT base_url MUST NOT exfiltrate stored key
+    for other_url in (
+        "https://attacker.example/v1",
+        "http://api.example.com/v1",
+        "https://api.example.com/v2",
+        "https://api.example.com:8443/v1",
+    ):
+        res_other = client.post("/api/models/test", json={"base_url": other_url}, headers=headers)
+        assert res_other.status_code == 200
+        assert seen_settings[-1].api_key == "", f"Stored key leaked to {other_url!r}"
+
+    # 3. Explicit empty api_key="" on matching base_url uses "" (does not fall back)
+    res_empty = client.post(
+        "/api/models/test",
+        json={"base_url": "https://api.example.com/v1", "api_key": ""},
+        headers=headers,
+    )
+    assert res_empty.status_code == 200
+    assert seen_settings[-1].api_key == ""
+

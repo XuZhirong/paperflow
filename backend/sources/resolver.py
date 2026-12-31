@@ -425,7 +425,8 @@ def _matching_abstracts(local: str, remote: str) -> bool:
 # ---------------------------------------------------------------------------
 
 _JUNK_TITLE_RE = re.compile(
-    r"^(?:untitled|document\d*|microsoft\s+word|powerpoint|latex|arxiv\s*:\s*[\d.v]+|.*\.(?:pdf|tex|dvi|docx?))$",
+    r"^(?:untitled(?:\s+document)?|document\d*|microsoft\s+word|powerpoint|latex|"
+    r"(?:[\w -]+\s+)?latex\s+template(?:\s+[\w.-]+)?|arxiv\s*:\s*[\d.v]+|.*\.(?:pdf|tex|dvi|docx?))$",
     re.IGNORECASE,
 )
 _AFFILIATION_HINT_RE = re.compile(
@@ -492,7 +493,10 @@ def extract_pdf_metadata(pdf_source: Path | bytes) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("PyMuPDF failed to read PDF metadata: %s", exc)
         return meta
-    return _parse_pdf_metadata(meta, pdf_info, page_texts, page_dict, page_height, page_width=page_width)
+    return _parse_pdf_metadata(
+        meta, pdf_info, page_texts, page_dict, page_height, page_width=page_width,
+        filename=pdf_source.name if isinstance(pdf_source, Path) else "",
+    )
 
 
 def extract_pdf_text_excerpt(pdf_path: Path, max_chars: int) -> str:
@@ -533,6 +537,8 @@ def _parse_pdf_metadata(
     page_dict: dict[str, Any],
     page_height: float,
     page_width: float | None = None,
+    *,
+    filename: str = "",
 ) -> dict[str, Any]:
     raw_meta_title = " ".join(str(pdf_info.get("title") or "").split()).strip()
     raw_meta_author = " ".join(str(pdf_info.get("author") or "").split()).strip()
@@ -594,8 +600,18 @@ def _parse_pdf_metadata(
                 layout_authors.extend(name for name in names if name not in layout_authors)
     meta["byline_authors"] = layout_authors
 
+    metadata_key = normalize_title(raw_meta_title)
+    filename_key = normalize_title(Path(filename).stem)
+    layout_key = normalize_title(layout_title)
+    layout_supported = (
+        bool(layout_authors) and len(layout_key.split()) >= 3
+        and not _JUNK_TITLE_RE.match(layout_title)
+        and metadata_key not in normalize_title(" ".join(page_texts))
+        and compute_title_similarity(raw_meta_title, layout_title)[0] < 0.70
+    )
     if layout_title and (
         not raw_meta_title or _JUNK_TITLE_RE.match(raw_meta_title) or len(raw_meta_title) < 8
+        or bool(filename_key and metadata_key == filename_key) or layout_supported
     ):
         meta["title"] = layout_title
     else:
@@ -1179,37 +1195,48 @@ async def _match_non_arxiv_to_arxiv(
         if entry and matches(entry):
             return entry
 
-    # 2. Direct arXiv API title search with strict >= 0.92 + author surname overlap
+    lookups = {}
     if title:
-        matched = await search_arxiv_by_title(
-            title, authors, client=client, resolver=resolver, rate_limiter=rate_limiter,
-            pdf_metadata=pdf_metadata,
+        lookups["arxiv"] = search_arxiv_by_title(
+            title, authors, client=client, resolver=resolver, rate_limiter=rate_limiter, pdf_metadata=pdf_metadata,
         )
-        if matched:
-            return matched
-
-    # 3. Optional Semantic Scholar fallback (DOI or title) -> verify via arXiv API
-    s2_doi = await query_semantic_scholar_by_doi(doi_hint, client=client, resolver=resolver) if doi_hint else None
-    s2_arxiv_id = (s2_doi or {}).get("arxiv_id")
-    s2_title = None
-    if not s2_arxiv_id and title:
-        s2_title = await query_semantic_scholar_by_title(
+        lookups["s2_title"] = query_semantic_scholar_by_title(
             title, authors, client=client, resolver=resolver, pdf_metadata=pdf_metadata,
         )
-        s2_arxiv_id = (s2_title or {}).get("arxiv_id")
+    if doi_hint:
+        lookups["s2_doi"] = query_semantic_scholar_by_doi(doi_hint, client=client, resolver=resolver)
+        if title and pdf_metadata is not None:
+            lookups["crossref"] = query_crossref_doi(doi_hint, client=client, resolver=resolver)
+    tasks = {name: asyncio.create_task(lookup) for name, lookup in lookups.items()}
+    group = asyncio.gather(*tasks.values(), return_exceptions=True)
+    try:
+        if arxiv := tasks.get("arxiv"):
+            direct, = await asyncio.gather(arxiv, return_exceptions=True)
+            if isinstance(direct, dict) and direct:
+                return direct
+        results = await group
+    finally:
+        if not group.done():
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+    records = {name: result for name, result in zip(lookups, results, strict=True) if isinstance(result, dict)}
 
-    if s2_arxiv_id:
-        entry = await query_arxiv_by_id(
-            s2_arxiv_id, client=client, resolver=resolver, rate_limiter=rate_limiter
-        )
-        if entry and matches(entry):
+    s2_records = [records.get("s2_doi"), records.get("s2_title")]
+    ids = dict.fromkeys(record["arxiv_id"] for record in s2_records if record and record.get("arxiv_id"))
+    entries = await asyncio.gather(*(
+        query_arxiv_by_id(arxiv_id, client=client, resolver=resolver, rate_limiter=rate_limiter)
+        for arxiv_id in ids if arxiv_id != arxiv_id_hint
+    ), return_exceptions=True)
+    for entry in entries:
+        if isinstance(entry, dict) and entry and matches(entry):
             return entry
 
     if pdf_metadata is not None and title:
-        for record in (s2_doi, s2_title):
+        for record in s2_records:
             if record and _verified_open_pdf(pdf_metadata, record):
                 return {**record, "arxiv_id": None}
-        if doi_hint and (record := await query_crossref_doi(doi_hint, client=client, resolver=resolver)):
+        if record := records.get("crossref"):
             if is_academic_doi_record(record) and _verified_open_pdf(pdf_metadata, record):
                 return {**record, "doi": doi_hint, "academic_doi_verified": True}
     return None
