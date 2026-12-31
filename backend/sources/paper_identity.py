@@ -338,7 +338,9 @@ def _png_end(data: bytes) -> int | None:
 def _is_nonempty_svg_paint(value: str) -> bool:
     cleaned = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL).strip()
     cleaned = re.sub(r"\s*!important\s*$", "", cleaned, flags=re.IGNORECASE).strip().lower()
-    return cleaned not in _SVG_EMPTY_PAINTS
+    if cleaned in _SVG_EMPTY_PAINTS or "var(" in cleaned:
+        return False
+    return True
 
 
 def _element_has_svg_paint(element: etree._Element) -> bool:
@@ -354,14 +356,30 @@ def _element_has_svg_paint(element: etree._Element) -> bool:
     return False
 
 
+def _element_has_unresolved_var_paint(element: etree._Element) -> bool:
+    for attr in ("fill", "stroke"):
+        if (val := element.attrib.get(attr)) is not None and "var(" in val.lower():
+            return True
+    if style := element.attrib.get("style"):
+        cleaned_style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+        for decl in cleaned_style.split(";"):
+            prop, sep, val = decl.partition(":")
+            if sep and prop.strip().lower() in {"fill", "stroke"} and "var(" in val.lower():
+                return True
+    return False
+
+
 def _has_standalone_svg_paint(root: etree._Element) -> bool:
     class_shapes = 0
+    unresolved_vars = 0
     for element in root.iter(etree.Element):
         if _element_has_svg_paint(element):
             return True
+        if _element_has_unresolved_var_paint(element):
+            unresolved_vars += 1
         if "class" in element.attrib and etree.QName(element).localname in _SVG_CLASS_SHAPES:
             class_shapes += 1
-    return class_shapes < 2
+    return class_shapes < 2 and unresolved_vars == 0
 
 
 def _ico_as_png(data: bytes) -> bytes | None:

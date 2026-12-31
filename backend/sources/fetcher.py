@@ -353,6 +353,86 @@ _SVG_CSS_STRING_OR_COMMENT_RE = re.compile(
     r"""(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?P<comment>/\*.*?\*/)""",
     re.DOTALL,
 )
+_SVG_CSS_CUSTOM_PROP_RE = re.compile(
+    r"(--[A-Za-z0-9_-]{1,64})\s*:\s*([^;{}]{1,120})",
+)
+_SVG_SAFE_VAR_VALUE_RE = re.compile(
+    r"^(?:#[0-9a-fA-F]{3,8}|[A-Za-z]{1,32}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s/+-]{1,64}\)|[0-9.+-]{1,16}(?:px|em|rem|%)?)$",
+)
+_SVG_VAR_CALL_RE = re.compile(
+    r"var\(\s*(--[A-Za-z0-9_-]{1,64})\s*(?:,\s*([^()]{1,120}))?\)",
+    re.IGNORECASE,
+)
+
+
+def _strip_css_at_blocks(css: str) -> str:
+    """Drop nested @media/@supports/... blocks so only base default declarations remain."""
+    out: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        if css[i] == "@":
+            brace = css.find("{", i)
+            semi = css.find(";", i)
+            if semi != -1 and (brace == -1 or semi < brace):
+                i = semi + 1
+                continue
+            if brace != -1:
+                depth = 1
+                j = brace + 1
+                while j < n and depth > 0:
+                    if css[j] == "{":
+                        depth += 1
+                    elif css[j] == "}":
+                        depth -= 1
+                    j += 1
+                i = j
+                continue
+        out.append(css[i])
+        i += 1
+    return "".join(out)
+
+
+def _extract_svg_css_vars(root: etree._Element) -> dict[str, str]:
+    """Extract safe base custom property definitions from <style> blocks before stripping <style>."""
+    props: dict[str, str] = {}
+    for element in root.iter():
+        if not isinstance(element.tag, str):
+            continue
+        qname = etree.QName(element)
+        if qname.localname.lower() != "style" or qname.namespace not in {None, _SVG_NS}:
+            continue
+        raw_css = "".join(element.itertext())
+        cleaned = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.DOTALL)
+        base_css = _strip_css_at_blocks(cleaned)
+        for match in _SVG_CSS_CUSTOM_PROP_RE.finditer(base_css):
+            name = match.group(1).strip()
+            val = re.sub(r"\s*!important\s*$", "", match.group(2).strip(), flags=re.IGNORECASE).strip()
+            if _SVG_SAFE_VAR_VALUE_RE.fullmatch(val):
+                props[name] = val
+    return props
+
+
+def _inline_svg_css_vars(value: str, props: dict[str, str]) -> str:
+    if "var(" not in value.lower():
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        fallback = (match.group(2) or "").strip()
+        if name in props:
+            return props[name]
+        if fallback and _SVG_SAFE_VAR_VALUE_RE.fullmatch(fallback):
+            return fallback
+        return match.group(0)
+
+    resolved = value
+    for _ in range(3):
+        updated = _SVG_VAR_CALL_RE.sub(replace, resolved)
+        if updated == resolved:
+            break
+        resolved = updated
+    return resolved
 
 
 def _is_safe_svg_css(text: str) -> bool:
@@ -386,6 +466,8 @@ def _sanitize_svg_bytes(svg_bytes: bytes) -> bytes:
     if dtd is not None and dtd.entities():
         raise ValueError("SVG internal DTD entities are not allowed")
 
+    css_vars = _extract_svg_css_vars(root)
+
     for element in list(root.iter()):
         if not isinstance(element.tag, str):
             parent = element.getparent()
@@ -402,6 +484,11 @@ def _sanitize_svg_bytes(svg_bytes: bytes) -> bytes:
         for attr, value in list(element.attrib.items()):
             attr_qname = etree.QName(attr)
             local_attr = attr_qname.localname.lower()
+            if local_attr in _SVG_CSS_ATTRS or local_attr in {"color", "stop-color", "flood-color", "lighting-color"}:
+                resolved = _inline_svg_css_vars(value, css_vars)
+                if resolved != value:
+                    value = resolved
+                    element.attrib[attr] = resolved
             if (
                 local_attr.startswith("on")
                 or local_attr in _SVG_BLOCKED_ATTRS

@@ -985,6 +985,30 @@ def test_ico_uses_next_largest_frame_when_the_largest_is_invalid(damage):
         assert result.getpixel((12, 12)) == (0, 0, 128, 255)
 
 
+def test_icon_image_inlines_css_vars_and_rejects_unresolved_var_paints():
+    adaptive_svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" fill="none">
+      <style>
+        :root { --primary-fill: #fff; --secondary-fill: #000; }
+        @media (prefers-color-scheme: dark) {
+          :root { --primary-fill: #000; --secondary-fill: #fff; }
+        }
+      </style>
+      <rect width="180" height="180" fill="var(--primary-fill)" rx="90"/>
+      <path fill="var(--secondary-fill)" d="M10 10h20v20H10z"/>
+    </svg>"""
+    accepted = _icon_image(adaptive_svg)
+    assert accepted is not None and accepted[0] == "svg"
+    svg_text = accepted[1].decode("utf-8")
+    assert 'fill="#fff"' in svg_text and 'fill="#000"' in svg_text
+    assert "<style" not in svg_text.lower() and "var(" not in svg_text
+
+    unresolved_svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" fill="none">
+      <rect width="180" height="180" fill="var(--undefined-primary)"/>
+      <path fill="var(--undefined-secondary)" d="M10 10h20v20H10z"/>
+    </svg>"""
+    assert _icon_image(unresolved_svg) is None
+
+
 async def test_org_icon_tries_parent_after_exact_origins_and_accepts_a_small_direct_ico(tmp_path, monkeypatch):
     assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
     assets.mkdir(parents=True)

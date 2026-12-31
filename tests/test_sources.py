@@ -1643,6 +1643,31 @@ def test_sanitize_svg_bytes_lxml_allowlist_and_xxe_hardening() -> None:
         _sanitize_svg_bytes(b"<svg><unclosed></svg>")
 
 
+def test_sanitize_svg_bytes_inlines_safe_base_css_vars_before_stripping_style() -> None:
+    from backend.sources.fetcher import _sanitize_svg_bytes
+
+    adaptive_svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" fill="none">
+      <style>
+        :root { --primary-fill: #fff; --secondary-fill: #000; --bad: url(https://evil.example/x.png); }
+        @media (prefers-color-scheme: dark) {
+          :root { --primary-fill: #000; --secondary-fill: #fff; }
+        }
+      </style>
+      <rect width="180" height="180" fill="var(--primary-fill)" rx="90"/>
+      <path fill="var(--secondary-fill)" d="M0 0h10v10H0z"/>
+      <circle cx="5" cy="5" r="2" fill="var(--missing, #123456)"/>
+      <circle cx="5" cy="5" r="2" fill="var(--bad)"/>
+    </svg>"""
+    cleaned = _sanitize_svg_bytes(adaptive_svg).decode("utf-8")
+    assert "<style" not in cleaned.lower()
+    assert 'fill="#fff"' in cleaned
+    assert 'fill="#000"' in cleaned
+    assert 'fill="#123456"' in cleaned
+    assert "evil.example" not in cleaned
+    assert "var(--primary-fill)" not in cleaned
+    assert "var(--secondary-fill)" not in cleaned
+
+
 def test_dom_preserves_emphasis_links_and_media_across_nested_display_math() -> None:
     html = """
     <article><h1><strong>A paper title</strong></h1>
