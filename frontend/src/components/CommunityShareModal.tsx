@@ -1,4 +1,4 @@
-import { ArrowUpRight, CheckCircle2, Loader2, Lock } from "lucide-react";
+import { AlertCircle, ArrowUpRight, CheckCircle2, Loader2, Lock } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { communityVersion } from "../lib/community";
@@ -126,6 +126,10 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
   const customGateway = Boolean(validGateway && validGateway !== OFFICIAL_GATEWAY);
   const useGithub = attribution ?? Boolean(github?.connected);
   const busy = progress !== undefined;
+  const alreadyCovered = preview?.version_action === "same" || preview?.version_action === "downgrade";
+  const covered = preview?.eligible && alreadyCovered;
+  const eligible = !!preview?.eligible && !alreadyCovered && !!validGateway;
+  const pollingDualPdf = eligible && !submission && !busy && preview?.dual_pdf_status === "generating";
 
   useEffect(() => {
     let active = true;
@@ -136,6 +140,31 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
     });
     return () => { active = false; };
   }, [paper.id, attempt]);
+
+  useEffect(() => {
+    if (!pollingDualPdf) return;
+    let active = true;
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const next = await api.previewCommunityShare(paper.id);
+        if (!active) return;
+        setPreview(next);
+        if (next.dual_pdf_status === "generating") {
+          timer = window.setTimeout(() => void refresh(), 4000);
+        }
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) return;
+        timer = window.setTimeout(() => void refresh(), 4000);
+      }
+    };
+    timer = window.setTimeout(() => void refresh(), 4000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [pollingDualPdf, paper.id]);
 
   useEffect(() => {
     let active = true;
@@ -272,9 +301,6 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
 
   const prLink = submission && githubLink(submission.pr_url);
   const verificationLink = device && githubLink(device.verification_uri);
-  const alreadyCovered = preview?.version_action === "same" || preview?.version_action === "downgrade";
-  const covered = preview?.eligible && alreadyCovered;
-  const eligible = !!preview?.eligible && !alreadyCovered && !!validGateway;
   const awaitingGithub = useGithub && !github?.connected;
   const showCredit = eligible && github && (github.connected || github.oauth_configured !== false);
   const footer = submission || covered ? <>
@@ -311,6 +337,14 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
           : `社区书库已有更新版本（${communityVersion(preview.existing_community_version) || "更新版本"}），无需上传旧版本。`}
       </p>}
       {preview?.eligible && !alreadyCovered && !validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
+      {eligible && !busy && preview?.dual_pdf_status === "generating" && <p role="status" className="pf-share-notice" data-state="generating">
+        <Loader2 size={13} className="pf-spin" aria-hidden="true" />
+        <span>双语 PDF 正在后台生成，现在分享将不含双语 PDF；建议稍等片刻。</span>
+      </p>}
+      {eligible && !busy && preview?.dual_pdf_status === "missing" && <p role="status" className="pf-share-notice" data-state="missing">
+        <AlertCircle size={13} aria-hidden="true" />
+        <span>当前未生成双语 PDF，本次分享将仅包含精读与原版 PDF。</span>
+      </p>}
       {awaitingGithub && starting && <div className="pf-share-auth">
         <p role="status" className="pf-share-auth-loading">
           <Loader2 size={14} className="pf-spin" aria-hidden="true" />

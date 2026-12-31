@@ -686,6 +686,102 @@ async def test_startup_sweep_uses_actual_blocks_and_runs_pdf_only_when_idle(
     assert translated_ids == ready_ids - {no_focus_id}
 
 
+async def test_startup_sweep_recovers_missing_dual_pdf_beyond_recent_top_ten(
+    scheduler: JobScheduler,
+) -> None:
+    scheduler.llm_client = SimpleNamespace()
+    await scheduler.db.update_settings(SettingsUpdate(base_url="http://localhost:9999/v1"))
+    runtime = scheduler.data_dir / "babeldoc-python"
+    runtime.touch()
+
+    async def translate_pdf(*, output_dir: Path, **_: Any):
+        return _pdf_outputs(output_dir)
+
+    translate = AsyncMock(side_effect=translate_pdf)
+    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate)
+
+    # Two older local papers missing dual.pdf + one community paper missing dual.pdf.
+    missing_local_ids: set[str] = set()
+    for i in range(2):
+        paper = await _create_paper(scheduler, html=True, key=f"2611.{i:05}")
+        origin = scheduler.data_dir / f"origin-miss-{i}.pdf"
+        origin.touch()
+        await scheduler.db.update_paper(
+            paper.id, pipeline_state="completed", origin_pdf_path=str(origin),
+            available_modes=["html", "pdf_origin"],
+        )
+        missing_local_ids.add(paper.id)
+
+    # 11 newer papers that ALREADY have dual.pdf, pushing the older missing papers past LIMIT 10.
+    for i in range(11):
+        paper = await _create_paper(scheduler, html=True, key=f"2612.{i:05}")
+        origin = scheduler.data_dir / f"origin-done-{i}.pdf"
+        dual = scheduler.data_dir / f"dual-done-{i}.pdf"
+        origin.touch()
+        dual.touch()
+        await scheduler.db.update_paper(
+            paper.id, pipeline_state="completed", origin_pdf_path=str(origin),
+            dual_pdf_path=str(dual), available_modes=["html", "pdf_origin", "pdf_babeldoc"],
+        )
+
+    # A community-imported paper inside the top-10 most recent papers must NOT trigger LLM/PDF work.
+    comm_paper = await _create_paper(scheduler, html=True, key="2612.99999")
+    comm_origin = scheduler.data_dir / "origin-comm.pdf"
+    comm_origin.touch()
+    await scheduler.db.update_paper(
+        comm_paper.id, pipeline_state="completed", origin_pdf_path=str(comm_origin),
+        available_modes=["html", "pdf_origin"],
+    )
+    await scheduler.db._write_conn.execute(
+        "UPDATE papers SET source_origin = 'community' WHERE id = ?", (comm_paper.id,),
+    )
+    await scheduler.db._write_conn.commit()
+
+    await asyncio.wait_for(scheduler._startup_sweep(), 2)
+    if scheduler._auto_dual_pdf_tasks:
+        await asyncio.wait_for(asyncio.gather(*scheduler._auto_dual_pdf_tasks.values()), 2)
+    translated_ids = {call.kwargs["paper_id"] for call in translate.await_args_list}
+    assert translated_ids == missing_local_ids
+    assert comm_paper.id not in translated_ids
+    assert not scheduler._startup_dual_pdf_queue
+
+
+async def test_startup_sweep_aborts_missing_dual_pdf_backlog_on_auth_error(
+    scheduler: JobScheduler,
+) -> None:
+    scheduler.llm_client = SimpleNamespace()
+    await scheduler.db.update_settings(SettingsUpdate(base_url="http://localhost:9999/v1"))
+    runtime = scheduler.data_dir / "babeldoc-python"
+    runtime.touch()
+    translate = AsyncMock(side_effect=LLMAuthError("invalid key", status_code=401))
+    scheduler.babel_runner = SimpleNamespace(babeldoc_python=runtime, translate_pdf=translate)
+
+    # 3 older local papers missing dual.pdf behind 11 completed papers with dual.pdf.
+    for i in range(3):
+        paper = await _create_paper(scheduler, html=True, key=f"2610.{i:05}")
+        origin = scheduler.data_dir / f"origin-auth-{i}.pdf"
+        origin.touch()
+        await scheduler.db.update_paper(
+            paper.id, pipeline_state="completed", origin_pdf_path=str(origin),
+            available_modes=["html", "pdf_origin"],
+        )
+    for i in range(11):
+        paper = await _create_paper(scheduler, html=True, key=f"2613.{i:05}")
+        origin = scheduler.data_dir / f"origin-ok-{i}.pdf"
+        dual = scheduler.data_dir / f"dual-ok-{i}.pdf"
+        origin.touch()
+        dual.touch()
+        await scheduler.db.update_paper(
+            paper.id, pipeline_state="completed", origin_pdf_path=str(origin),
+            dual_pdf_path=str(dual), available_modes=["html", "pdf_origin", "pdf_babeldoc"],
+        )
+
+    await asyncio.wait_for(scheduler._startup_sweep(), 2)
+    # Stops immediately after the first auth error instead of attempting all 3 papers.
+    assert translate.await_count == 1
+    assert not scheduler._startup_dual_pdf_queue
+
+
 @pytest.mark.parametrize("configured", [False, True])
 async def test_startup_sweep_skips_empty_base_url_and_stops_inflight_heal(
     scheduler: JobScheduler, configured: bool,

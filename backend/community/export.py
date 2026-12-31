@@ -119,7 +119,7 @@ def _decode_columns(row: aiosqlite.Row) -> dict[str, Any]:
     }
 
 
-def _existing_pdf(raw: str | None, paper_dir: Path, filename: str) -> Path | None:
+def existing_pdf(raw: str | None, paper_dir: Path, filename: str) -> Path | None:
     # Only the PDF belonging to this paper may leave the local library.
     if not raw:
         return None
@@ -243,7 +243,7 @@ def _build_export(
     raw_size = 0
     for variant in ("origin", "dual"):
         name = f"{variant}.pdf"
-        source = _existing_pdf(paper[f"{variant}_pdf_path"], paper_dir, name)
+        source = existing_pdf(paper[f"{variant}_pdf_path"], paper_dir, name)
         paper[f"has_{variant}_pdf"] = source is not None
         if source:
             raw_size += source.stat().st_size

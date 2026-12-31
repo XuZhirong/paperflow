@@ -3558,3 +3558,29 @@ def test_babel_worker_retry_after_and_exponential_backoff(monkeypatch: pytest.Mo
     translator = build_safe_openai_translator_class(BaseTranslator, fallback_model="backup")()
     assert translator.do_translate("source") == "译文"
     assert sleeps == [pytest.approx(9.0)]
+
+
+def test_safe_openai_translator_parameterizes_both_rich_text_placeholders() -> None:
+    import re
+
+    class BaseTranslator:
+        def get_rich_text_left_placeholder(self, placeholder_id: int | str) -> tuple[str, str]:
+            return f"<style id='{placeholder_id}'>", rf"<\s*style\s*id\s*=\s*'\s*{placeholder_id}\s*'\s*>"
+
+        def get_rich_text_right_placeholder(self, placeholder_id: int | str) -> tuple[str, str]:
+            return "</style>", r"<\s*\/\s*style\s*>"
+
+    translator = build_safe_openai_translator_class(BaseTranslator)()
+    left_tag, left_pat = translator.get_rich_text_left_placeholder(1)
+    right_tag, right_pat = translator.get_rich_text_right_placeholder(1)
+    assert left_tag == "<b1>" and right_tag == "</b1>"
+    assert re.fullmatch(left_pat, "<b1>") and re.fullmatch(left_pat, "< b 1 >")
+    assert re.fullmatch(right_pat, "</b1>") and re.fullmatch(right_pat, "< / b 1 >")
+    assert not re.search(f"{left_pat}|{right_pat}", "<style>body{}</style>", re.IGNORECASE)
+    assert not re.search(f"{left_pat}|{right_pat}", "<b2>text</b2>", re.IGNORECASE)
+
+    # Generic wildcard pattern used by BabelDOC Rust engine before per-id checks.
+    _, wild_left = translator.get_rich_text_left_placeholder(r"\d+")
+    _, wild_right = translator.get_rich_text_right_placeholder(r"\d+")
+    assert re.search(wild_left, "<b42>") and re.search(wild_right, "</b42>")
+    assert not re.search(wild_right, "</style>")

@@ -1846,3 +1846,73 @@ async def test_export_strips_internal_brief_organization_reviewed(source_db: Dat
     raw = json.loads((out / "bundle.json").read_bytes())
     assert "organization_reviewed" not in raw["paper"]["brief"]
 
+
+async def test_community_preview_reports_dual_pdf_status(app_env):
+    app, client, db = app_env
+    paper, directory = await populate_paper(db)
+
+    with respx.mock as routes:
+        mock_catalog(routes)
+
+        # 1. Ready when dual.pdf exists and is recorded in DB.
+        ready = await client.post(f"/api/papers/{paper.id}/community-preview")
+        assert ready.status_code == 200 and ready.json()["dual_pdf_status"] == "ready"
+
+        # 2. Missing when dual.pdf is absent but origin.pdf exists and nothing is running.
+        (directory / "dual.pdf").unlink()
+        await db.update_paper(paper.id, dual_pdf_path=None)
+        missing = await client.post(f"/api/papers/{paper.id}/community-preview")
+        assert missing.status_code == 200 and missing.json()["dual_pdf_status"] == "missing"
+
+        # 3. Generating when an in-memory auto dual PDF task is active.
+        gate = asyncio.Event()
+        task = asyncio.create_task(gate.wait())
+        app.state.scheduler._auto_dual_pdf_tasks[paper.id] = task
+        try:
+            generating_auto = await client.post(f"/api/papers/{paper.id}/community-preview")
+            assert generating_auto.status_code == 200
+            assert generating_auto.json()["dual_pdf_status"] == "generating"
+        finally:
+            gate.set()
+            await task
+            app.state.scheduler._auto_dual_pdf_tasks.pop(paper.id, None)
+
+        # 4. Generating when an active fallback_babeldoc job is queued in DB.
+        job = await db.create_job(paper.id, job_type="fallback_babeldoc", stage_label="排队生成双语 PDF")
+        try:
+            generating_job = await client.post(f"/api/papers/{paper.id}/community-preview")
+            assert generating_job.status_code == 200
+            assert generating_job.json()["dual_pdf_status"] == "generating"
+        finally:
+            await db.update_job(job.id, status="cancelled", stage="cancelled")
+
+        # 5. Unavailable when neither dual.pdf nor origin.pdf exists.
+        (directory / "origin.pdf").unlink()
+        await db.update_paper(paper.id, origin_pdf_path=None)
+        unavailable = await client.post(f"/api/papers/{paper.id}/community-preview")
+        assert unavailable.status_code == 200 and unavailable.json()["dual_pdf_status"] == "unavailable"
+
+
+async def test_community_preview_avoids_toctou_when_dual_pdf_finishes_mid_request(app_env, monkeypatch):
+    from backend.routes import community as community_routes
+
+    app, client, db = app_env
+    paper, directory = await populate_paper(db)
+    dual_bytes = (directory / "dual.pdf").read_bytes()
+    (directory / "dual.pdf").unlink()
+    await db.update_paper(paper.id, dual_pdf_path=None)
+
+    orig_catalog_version = community_routes._catalog_version
+
+    async def finish_dual_during_catalog(request, p, key):
+        (directory / "dual.pdf").write_bytes(dual_bytes)
+        await db.update_paper(p.id, dual_pdf_path=str(directory / "dual.pdf"))
+        return await orig_catalog_version(request, p, key)
+
+    monkeypatch.setattr(community_routes, "_catalog_version", finish_dual_during_catalog)
+    with respx.mock as routes:
+        mock_catalog(routes)
+        resp = await client.post(f"/api/papers/{paper.id}/community-preview")
+    assert resp.status_code == 200
+    assert resp.json()["dual_pdf_status"] == "ready"
+

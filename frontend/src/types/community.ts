@@ -120,6 +120,8 @@ export interface CommunityDevicePoll {
   avatar_url: string | null;
 }
 
+export type DualPdfStatus = "ready" | "generating" | "missing" | "unavailable";
+
 export interface CommunitySharePreview {
   eligible: boolean;
   reason: string | null;
@@ -130,6 +132,7 @@ export interface CommunitySharePreview {
   version_action: "new" | "upgrade" | "same" | "downgrade";
   estimated_size_bytes: number;
   stripped_private_counts: { annotations: number; chats: number };
+  dual_pdf_status?: DualPdfStatus;
 }
 
 export interface CommunityShareResult {

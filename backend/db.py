@@ -2726,6 +2726,26 @@ class Database:
         cur = await conn.execute(
             """
             SELECT p.id FROM papers p WHERE p.pipeline_state IN ('completed', 'partial')
+              AND p.source_origin != 'community'
+              AND EXISTS (SELECT 1 FROM json_each(p.available_modes_json) WHERE value = 'html')
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j WHERE j.paper_id = p.id AND j.status IN ('queued', 'running')
+              )
+            ORDER BY p.updated_at DESC, p.rowid DESC LIMIT ?
+            """,
+            (limit,),
+        )
+        return [row["id"] for row in await cur.fetchall()]
+
+    async def list_idle_html_paper_ids_missing_dual_pdf(self, *, limit: int) -> list[str]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT p.id FROM papers p WHERE p.pipeline_state IN ('completed', 'partial')
+              AND p.translated_blocks > 0
+              AND p.source_origin != 'community'
+              AND (p.dual_pdf_path IS NULL OR p.dual_pdf_path = '')
+              AND p.origin_pdf_path IS NOT NULL AND p.origin_pdf_path != ''
               AND EXISTS (SELECT 1 FROM json_each(p.available_modes_json) WHERE value = 'html')
               AND NOT EXISTS (
                   SELECT 1 FROM jobs j WHERE j.paper_id = p.id AND j.status IN ('queued', 'running')

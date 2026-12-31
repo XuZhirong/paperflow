@@ -27,7 +27,7 @@ from ..community.bundle import (
     paper_keys,
     resolve_input,
 )
-from ..community.export import read_snapshot
+from ..community.export import existing_pdf, read_snapshot
 from ..community.github_auth import (
     DevicePoll,
     DeviceStart,
@@ -57,6 +57,7 @@ router = APIRouter(prefix="/api", tags=["community"])
 logger = logging.getLogger(__name__)
 CheckInput = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
 VersionAction = Literal["new", "upgrade", "same", "downgrade"]
+DualPdfStatus = Literal["ready", "generating", "missing", "unavailable"]
 
 
 class CheckRequest(BaseModel):
@@ -118,6 +119,7 @@ class SharePreview(BaseModel):
     version_action: VersionAction = "new"
     estimated_size_bytes: int = 0
     stripped_private_counts: PrivateCounts = Field(default_factory=PrivateCounts)
+    dual_pdf_status: DualPdfStatus = "unavailable"
 
 
 def _db(request: Request) -> Database:
@@ -262,6 +264,35 @@ def _rough_size(paper_dir: Path) -> int:
     return size
 
 
+def _probe_pdfs(paper_dir: Path, dual_path: str | None, origin_path: str | None) -> tuple[bool, bool]:
+    return (
+        existing_pdf(dual_path, paper_dir, "dual.pdf") is not None,
+        existing_pdf(origin_path, paper_dir, "origin.pdf") is not None,
+    )
+
+
+async def _dual_pdf_status(request: Request, db: Database, paper_id: str) -> DualPdfStatus:
+    # Check active generation before reading the latest DB row so a completion
+    # racing with `_catalog_version()` can never be misclassified as `"missing"`.
+    scheduler = getattr(request.app.state, "scheduler", None)
+    in_progress = bool(scheduler is not None and scheduler.is_dual_pdf_in_progress(paper_id))
+    if not in_progress:
+        active = await db.get_active_job_for_paper(paper_id)
+        in_progress = active is not None and active.job_type == "fallback_babeldoc"
+    fresh = await db.get_paper(paper_id)
+    if fresh is None:
+        return "unavailable"
+    paper_dir = get_paper_dir(paper_id, db.asset_data_dir)
+    has_dual, has_origin = await asyncio.to_thread(
+        _probe_pdfs, paper_dir, fresh.dual_pdf_path, fresh.origin_pdf_path,
+    )
+    if has_dual:
+        return "ready"
+    if in_progress:
+        return "generating"
+    return "missing" if has_origin else "unavailable"
+
+
 @router.post("/papers/{paper_id}/community-preview")
 async def community_preview(paper_id: str, request: Request) -> SharePreview:
     db = _db(request)
@@ -283,11 +314,13 @@ async def community_preview(paper_id: str, request: Request) -> SharePreview:
             """, (paper_id, paper_id, paper_id),
         )
     size = await asyncio.to_thread(_rough_size, get_paper_dir(paper_id, db.asset_data_dir))
+    dual_status = await _dual_pdf_status(request, db, paper_id)
     return SharePreview(
         eligible=True, canonical_key=key, slug=canonical_slug(key), arxiv_version=paper.arxiv_version,
         existing_community_version=hit.arxiv_version if hit else None,
         version_action=action, estimated_size_bytes=size + counts["html_size"],
         stripped_private_counts=PrivateCounts(annotations=counts["annotations"], chats=counts["chats"]),
+        dual_pdf_status=dual_status,
     )
 
 

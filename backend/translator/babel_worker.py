@@ -429,6 +429,15 @@ def build_safe_openai_translator_class(
             if cache_obj is not None and not isinstance(cache_obj, _BypassableCacheProxy):
                 self.cache = _BypassableCacheProxy(cache_obj, self._tls)
 
+        def get_rich_text_left_placeholder(self, placeholder_id: int | str) -> tuple[str, str]:
+            # Parameterize both opening and closing tags with `placeholder_id`.
+            # Upstream `OpenAITranslator` hardcodes `</style>` without the ID, which traps
+            # BabelDOC's collision-avoidance loop in an infinite spin on PDFs containing `</style>`.
+            return f"<b{placeholder_id}>", rf"<\s*b\s*{placeholder_id}\s*>"
+
+        def get_rich_text_right_placeholder(self, placeholder_id: int | str) -> tuple[str, str]:
+            return f"</b{placeholder_id}>", rf"<\s*/\s*b\s*{placeholder_id}\s*>"
+
         def get_translation_stats(self) -> dict[str, int]:
             with self._stats_lock:
                 return {

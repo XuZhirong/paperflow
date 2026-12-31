@@ -176,6 +176,7 @@ class JobScheduler:
         self._layout_tasks: dict[str, asyncio.Task[Any]] = {}
         self._prewarm_tasks: dict[str, asyncio.Task[Any]] = {}
         self._auto_dual_pdf_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._startup_dual_pdf_queue: set[str] = set()
         self._heal_tasks: dict[str, asyncio.Task[Any]] = {}
         self._dispatch_lock = asyncio.Lock()
         self._usage_write_lock = asyncio.Lock()
@@ -258,6 +259,7 @@ class JobScheduler:
         self._active_tasks.clear()
         self._cancel_events.clear()
         self._active_job_ids.clear()
+        self._startup_dual_pdf_queue.clear()
         for task_map in self._background_task_maps():
             task_map.clear()
 
@@ -407,7 +409,12 @@ class JobScheduler:
             job_id=active_job.id,
         )
 
+    def is_dual_pdf_in_progress(self, paper_id: str) -> bool:
+        pending = self._auto_dual_pdf_tasks.get(paper_id)
+        return (pending is not None and not pending.done()) or paper_id in self._startup_dual_pdf_queue
+
     async def cancel_pending_auto_dual_pdf(self, paper_id: str) -> None:
+        self._startup_dual_pdf_queue.discard(paper_id)
         pending = self._auto_dual_pdf_tasks.get(paper_id)
         if pending is not None and not pending.done():
             pending.cancel()
@@ -1292,15 +1299,26 @@ class JobScheduler:
     async def _startup_sweep(self) -> None:
         async def _repair(paper_id: str) -> None:
             paper = await self._healable_paper(paper_id, allow_supplemental=False)
-            # PDF-only imports have no HTML recovery to resume at startup.
-            if paper is None or "html" not in paper.available_modes:
+            # PDF-only and community-imported papers have no local HTML recovery to resume at startup.
+            if paper is None or paper.source_origin == "community" or "html" not in paper.available_modes:
                 return
             await self._heal_reading(paper, set(), priority=LLMPriority(2))
             self._schedule_auto_dual_pdf(paper_id, allow_download=False)
 
+        async def _repair_dual_pdf(paper_id: str) -> None:
+            paper = await self._healable_paper(paper_id, allow_supplemental=False)
+            if (
+                paper is None
+                or paper.source_origin == "community"
+                or not self._can_generate_dual_pdf(paper, allow_download=False)
+            ):
+                return
+            await self._run_import_dual_pdf(paper, None)
+
         try:
             if self.llm_client is None or not (await self.db.get_settings()).base_url.strip():
                 return
+            scheduled_pdf: set[str] = set()
             for paper_id in await self.db.list_recent_idle_html_paper_ids(limit=10):
                 if paper_id in self._heal_tasks or paper_id in self._prewarm_tasks:
                     continue
@@ -1310,6 +1328,8 @@ class JobScheduler:
                     return
                 try:
                     await asyncio.shield(task)
+                    if paper_id in self._auto_dual_pdf_tasks:
+                        scheduled_pdf.add(paper_id)
                 except asyncio.CancelledError:
                     if (current := asyncio.current_task()) is not None and current.cancelling():
                         if not task.cancelling():
@@ -1321,6 +1341,45 @@ class JobScheduler:
                     return
                 except Exception:
                     logger.debug("Startup heal failed for %s", paper_id, exc_info=True)
+
+            if self._has_babeldoc_runtime() and callable(getattr(self.babel_runner, "translate_pdf", None)):
+                missing_ids = [
+                    pid
+                    for pid in await self.db.list_idle_html_paper_ids_missing_dual_pdf(limit=50)
+                    if pid not in scheduled_pdf and pid not in self._auto_dual_pdf_tasks
+                ]
+                self._startup_dual_pdf_queue.update(missing_ids)
+                try:
+                    for paper_id in missing_ids:
+                        if self._stop_event.is_set():
+                            return
+                        if paper_id not in self._startup_dual_pdf_queue:
+                            continue
+                        if paper_id in self._heal_tasks or paper_id in self._prewarm_tasks or paper_id in self._auto_dual_pdf_tasks:
+                            self._startup_dual_pdf_queue.discard(paper_id)
+                            continue
+                        task = self._start_background_task(
+                            self._auto_dual_pdf_tasks, paper_id, _repair_dual_pdf(paper_id), name="startup-auto-pdf",
+                        )
+                        if task is None:
+                            return
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            if (current := asyncio.current_task()) is not None and current.cancelling():
+                                if not task.cancelling():
+                                    task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                                raise
+                        except (LLMAuthError, LLMConfigError) as exc:
+                            logger.debug("Startup dual PDF sweep stopped: %s", exc)
+                            return
+                        except Exception as exc:
+                            logger.warning("Startup dual PDF recovery failed for %s: %s", paper_id, exc)
+                        finally:
+                            self._startup_dual_pdf_queue.discard(paper_id)
+                finally:
+                    self._startup_dual_pdf_queue.clear()
         except Exception:
             logger.exception("Startup sweep failed")
 

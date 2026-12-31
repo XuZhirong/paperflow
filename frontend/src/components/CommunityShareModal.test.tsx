@@ -430,3 +430,58 @@ it.each([
   expect(onClose).toHaveBeenCalledOnce();
   expect(fetch).toHaveBeenCalledTimes(requestCount);
 });
+
+it("warns and polls while dual PDF is generating, then clears once ready", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let previewCalls = 0;
+  const fetch = vi.fn(async (path: string) => {
+    if (path === previewPath) {
+      previewCalls += 1;
+      return Response.json({
+        eligible: true, arxiv_version: "v1", version_action: "new",
+        estimated_size_bytes: (previewCalls === 1 ? 1.2 : 3.8) * 1024 ** 2,
+        stripped_private_counts: { annotations: 0, chats: 0 },
+        dual_pdf_status: previewCalls === 1 ? "generating" : "ready",
+      });
+    }
+    if (path === "/api/community/github/status") {
+      return Response.json({ connected: false, login: null, avatar_url: null, oauth_configured: true });
+    }
+    throw new Error(`Unexpected fetch: ${path}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  await mount();
+  expect(container.querySelector('.pf-share-notice[data-state="generating"]')?.textContent)
+    .toContain("双语 PDF 正在后台生成");
+  expect(card().querySelector(".pf-share-size")?.textContent).toBe("1.2 MB");
+  expect(primary().disabled).toBe(false);
+
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(previewCalls).toBe(2);
+  expect(container.querySelector(".pf-share-notice")).toBeNull();
+  expect(card().querySelector(".pf-share-size")?.textContent).toBe("3.8 MB");
+
+  // Stops polling once dual PDF is ready.
+  await act(async () => vi.advanceTimersByTimeAsync(8000));
+  expect(previewCalls).toBe(2);
+});
+
+it("shows a non-blocking notice without polling when dual PDF is missing", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const fetch = mockRequests({ preview: { dual_pdf_status: "missing" } });
+  await mount();
+  expect(container.querySelector('.pf-share-notice[data-state="missing"]')?.textContent)
+    .toContain("当前未生成双语 PDF");
+  expect(primary().disabled).toBe(false);
+  await act(async () => vi.advanceTimersByTimeAsync(8000));
+  expect(fetch.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(1);
+});
+
+it("hides dual PDF notices when the community edition already covers this version", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const fetch = mockRequests({ preview: { version_action: "same", dual_pdf_status: "generating" } });
+  await mount();
+  expect(container.querySelector(".pf-share-notice")).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(8000));
+  expect(fetch.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(1);
+});

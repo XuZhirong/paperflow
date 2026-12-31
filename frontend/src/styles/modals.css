@@ -1209,7 +1209,8 @@ textarea.pf-cmdk-input {
 }
 .pf-share-auth-loading svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
-  .pf-share-auth-loading .pf-spin { animation: none; }
+  .pf-share-auth-loading .pf-spin,
+  .pf-share-notice .pf-spin { animation: none; }
   .pf-share-progress-fill { transition: none; }
 }
 .pf-share-auth-controls {
@@ -1237,6 +1238,24 @@ textarea.pf-cmdk-input {
   color: var(--pf-success-ink);
   font-size: 12px;
 }
+.pf-share-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--pf-warn-soft);
+  color: var(--pf-warn-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.pf-share-notice svg { flex: none; margin-top: 2px; }
+.pf-share-notice[data-state="generating"] {
+  background: var(--pf-modal-inset);
+  border: 1px solid var(--pf-border-subtle);
+  color: var(--pf-text-secondary);
+}
+.pf-share-notice[data-state="generating"] svg { color: var(--pf-share-accent-ink); }
 
 .pf-community-list { list-style: none; margin: 0; padding: 0; }
 .pf-community-list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-block: 9px; }
