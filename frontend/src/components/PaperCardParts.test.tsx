@@ -27,10 +27,13 @@ it("uses significant organization words and preserves paper-title fallback", () 
   mount(<>
     <PaperOrgMark paper={paper({ primary_org: "University of Waterloo" })} />
     <PaperOrgMark paper={paper({ primary_org: "Center for the Information Age" })} />
+    <PaperOrgMark paper={paper({ primary_org: "University of California, Berkeley" })} />
+    <PaperOrgMark paper={paper({ primary_org: "The Lab" })} />
     <PaperOrgMark paper={paper({ primary_org: "of the" })} />
     <PaperOrgMark paper={paper({})} />
   </>);
-  expect([...container.querySelectorAll(".pf-library-org-mark")].map((mark) => mark.textContent)).toEqual(["UW", "CI", "OT", "TT"]);
+  expect([...container.querySelectorAll(".pf-library-org-mark")].map((mark) => mark.textContent))
+    .toEqual(["UW", "CI", "UC", "TL", "OT", "TT"]);
 });
 
 it("renders valid GitHub attribution and suppresses ambiguous handles", () => {

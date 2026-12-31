@@ -6,7 +6,9 @@ import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "../lib/api";
 import { displayDiscoverTitle } from "../lib/labels";
 import { FAN_MEDIA, STICKY_TOP } from "../lib/libraryFan";
-import type { DiscoverFeedResponse, DiscoverPaperItem } from "../types/api";
+import { bundle, data, edition, prefix } from "../testFixtures/communityEdition";
+import type { DiscoverFeedResponse, DiscoverPaperItem, PaperSummary } from "../types/api";
+import type { CommunityCatalogItem, CommunityCatalogResponse, CommunityImportResult } from "../types/community";
 import { DiscoverCanvas, DiscoverOrgMark } from "./DiscoverCanvas";
 
 it.each([
@@ -63,6 +65,13 @@ describe("DiscoverOrgMark", () => {
     expect(mark().classList.contains("has-img")).toBe(false);
     expect(mark().querySelector("img")).toBeNull();
   });
+
+  it.each([["University of California, Berkeley", "UC"], ["The Lab", "TL"]])(
+    "uses the correct organization initials for %s", (org, expected) => {
+      act(() => root.render(<DiscoverOrgMark org={org} iconUrl={null} />));
+      expect(mark().textContent).toBe(expected);
+    },
+  );
 });
 
 describe("DiscoverCanvas", () => {
@@ -90,6 +99,8 @@ describe("DiscoverCanvas", () => {
   const onImportItem = vi.fn();
   const onOpenPaper = vi.fn();
   const onScrollStateChange = vi.fn();
+  const onCommunityImported = vi.fn().mockResolvedValue(undefined);
+  const onOpenCommunitySettings = vi.fn();
   let host: HTMLDivElement;
   let root: Root;
   type Props = ComponentProps<typeof DiscoverCanvas>;
@@ -97,6 +108,7 @@ describe("DiscoverCanvas", () => {
     channel: "all", communitySubsource: "all", windowRange: "7d", venue: "ICLR", venueYear: 2026, tier: "all",
     venues: [], activeInterest: null, interests: [], profileHash: "test", llmAvailable: false,
     enrichmentByKey: {}, selectedPreviewKey: null, papers: [], processingByPaper: {},
+    communitySourceUrl: data, onCommunityImported, onOpenCommunitySettings,
     searchInputRef: { current: null }, onSearchVisibilityChange: vi.fn(),
     justCompletedPaperIds: new Set(), importingKeys: new Set(), importedKeyToPaperId: {}, deletedPaperIds: new Set(),
     savingInterests: false, onChannelChange: vi.fn(), onActiveInterestChange: vi.fn(),
@@ -117,6 +129,30 @@ describe("DiscoverCanvas", () => {
   const scroll = (top: number) => act(() => emitScroll(top));
   const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
   const folio = (index: number) => list().querySelectorAll<HTMLElement>(".pf-discover-row")[index]!;
+  const button = (label: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>("button:not([inert])")]
+    .find((candidate) => candidate.textContent?.trim() === label)!;
+  const search = () => host.querySelector<HTMLInputElement>(".pf-discover-search-input")!;
+  const changeSearch = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search(), value);
+    search().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const communityEdition: CommunityCatalogItem = { ...edition, published_prefix: prefix, icon_kind: "org",
+    primary_org: "Example Lab", year: 2026, tags: ["reasoning_rl", "Transformer"],
+    ai_rating: 4.5, one_line_summary: "用局部开窗改进长上下文注意力。", venue: "ICLR 2026", doi: "10.1234/attention" };
+  const anotherEdition: CommunityCatalogItem = { ...communityEdition,
+    canonical_key: "arxiv:2601.54321", arxiv_id: "2601.54321", slug: "arxiv_2601.54321",
+    published_prefix: `arxiv_2601.54321/${edition.revision}`, icon_kind: "emblem", title: "Multimodal benchmarks",
+    title_zh: "多模态评测", primary_org: "Another Lab", authors: ["Bob Reviewer"], contributor: null,
+    tags: ["multimodal"], ai_rating: null, one_line_summary: "多模态任务评估。", venue: null, doi: null };
+  const catalogResponse = (items = [communityEdition, anotherEdition]): CommunityCatalogResponse => ({
+    configured: true, reachable: true, items, error: null,
+  });
+  const localEdition = (item: CommunityCatalogItem, id: string, version: string | null): PaperSummary => ({
+    ...bundle.paper, id, input_raw: item.canonical_key, input_kind: "arxiv_id", canonical_key: item.canonical_key,
+    arxiv_id: item.arxiv_id ?? null, arxiv_version: version, source_url: null, stage_label: "", starred: false,
+    reading_status: "unread", reading_progress: 0, last_scroll_anchor: null, collection_ids: [],
+    has_mono_pdf: false, has_tex_source: false, error_message: null,
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -131,6 +167,129 @@ describe("DiscoverCanvas", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("switches to a cached community catalog, filters it live, and can still search arXiv / OpenAlex", async () => {
+    mockFanGeometry();
+    const getFeed = vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper]));
+    const getCatalog = vi.spyOn(api, "getCommunityCatalog").mockResolvedValue(catalogResponse());
+    const remote = vi.spyOn(api, "searchDiscover").mockResolvedValue(feedResponse([paper]));
+    const onChannelChange = vi.fn();
+    await render({ onChannelChange });
+    await act(async () => button("社区精读", host.querySelector(".pf-discover-channel-list")!).click());
+    expect(onChannelChange).toHaveBeenCalledWith("community");
+    getFeed.mockClear();
+    await render({ channel: "community", activeInterest: "astronomy" });
+    expect(getCatalog).toHaveBeenCalledExactlyOnceWith(false);
+    expect(getFeed).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label^="榜单排序"], [aria-label^="时间窗"], .pf-discover-interests')).toBeNull();
+    expect(list().hasAttribute("data-fan")).toBe(true);
+    expect(list().children).toHaveLength(2);
+    expect(folio(0).textContent).toContain(communityEdition.title);
+    expect(folio(0).textContent).toContain(communityEdition.one_line_summary);
+    expect(folio(0).textContent).toContain("AI 推荐 4.5 / 5");
+    expect(folio(0).querySelector("[data-fan-provenance]")?.textContent).toContain("v2");
+    expect(folio(0).querySelector("img")?.src).toBe(`${data}/${prefix}/assets/icon.webp`);
+    expect(folio(0).querySelector(".pf-community-attribution")?.textContent).toBe("由 @alice 共享");
+    expect(folio(1).querySelector(".pf-community-attribution, img")).toBeNull();
+    expect(folio(1).querySelector(".pf-discover-org-mark")?.textContent).toBe("AL");
+
+    for (const value of ["arxiv:2601.12345", "alice", "Alice Example", "Example Lab", "Transformer", "transient attention", "瞬态注意力",
+      "局部开窗", "ICLR 2026", "10.1234/attention"]) {
+      await changeSearch(value);
+      expect(list().children).toHaveLength(1);
+      expect(folio(0).dataset.fanCard).toBe(communityEdition.slug);
+    }
+    await act(async () => button("全部主题").click());
+    const multimodal = [...document.querySelectorAll<HTMLElement>("[role=option]")]
+      .find((option) => option.textContent?.trim() === "多模态")!;
+    await act(async () => multimodal.click());
+    expect(host.textContent).toContain("没有匹配的社区精读");
+    await changeSearch("");
+    expect(list().children).toHaveLength(1);
+    expect(folio(0).dataset.fanCard).toBe(anotherEdition.slug);
+    expect(host.textContent).toContain("共 1 篇");
+
+    await changeSearch("sparse attention");
+    await act(async () => search().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(remote).toHaveBeenCalledWith("sparse attention", expect.any(Object));
+    await act(async () => button("返回社区精读").click());
+    expect(folio(0).dataset.fanCard).toBe(anotherEdition.slug);
+    expect(getCatalog).toHaveBeenCalledTimes(1);
+    expect(getFeed).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="刷新社区精读"]')!.click());
+    expect(getCatalog).toHaveBeenLastCalledWith(true);
+  });
+
+  it("can filter by arXiv ID when the catalog uses a DOI as the canonical key", async () => {
+    const doiEdition = { ...communityEdition, canonical_key: "doi:10.1234/attention",
+      slug: "doi_0000000000000001", published_prefix: null };
+    vi.spyOn(api, "getCommunityCatalog").mockResolvedValue(catalogResponse([doiEdition, anotherEdition]));
+    await render({ channel: "community" });
+    await changeSearch("2601.12345");
+    expect(list().children).toHaveLength(1);
+    expect(folio(0).dataset.fanCard).toBe(doiEdition.slug);
+  });
+
+  it("imports, upgrades strictly newer arXiv editions and opens local papers", async () => {
+    vi.spyOn(api, "getCommunityCatalog").mockResolvedValue(catalogResponse());
+    const getFeed = vi.spyOn(api, "getDiscoverFeed");
+    let finishImport!: (result: CommunityImportResult) => void;
+    const imported = { status: "imported", paper_id: "local-new" } as const;
+    const upgraded = { status: "upgraded", paper_id: "local-older" } as const;
+    const importEdition = vi.spyOn(api, "importCommunity")
+      .mockImplementationOnce(() => new Promise((resolve) => { finishImport = resolve; }))
+      .mockRejectedValueOnce(new Error("网络暂不可用"))
+      .mockResolvedValueOnce(upgraded);
+    const older = localEdition(anotherEdition, upgraded.paper_id, "v1");
+    const ready = localEdition(communityEdition, imported.paper_id, "v10");
+    await render({ channel: "community", papers: [older] });
+    await act(async () => button("1 秒导入", folio(0)).click());
+    expect(button("导入中", folio(0)).disabled).toBe(true);
+    expect(importEdition).toHaveBeenCalledExactlyOnceWith(communityEdition.slug);
+    await act(async () => finishImport(imported));
+    expect(onCommunityImported).toHaveBeenLastCalledWith(imported, false);
+    expect(onOpenPaper).not.toHaveBeenCalled();
+    expect(button("打开", folio(0))).toBeDefined();
+
+    await render({ channel: "community", papers: [older, ready] });
+    await act(async () => button("打开", folio(0)).click());
+    expect(onOpenPaper).toHaveBeenCalledExactlyOnceWith(ready.id);
+    await act(async () => button("升级至 v2", folio(1)).click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("网络暂不可用");
+    await act(async () => button("升级至 v2", folio(1)).click());
+    expect(importEdition).toHaveBeenLastCalledWith(anotherEdition.slug, true);
+    expect(onCommunityImported).toHaveBeenLastCalledWith(upgraded, false);
+    await render({ channel: "community", papers: [{ ...older, arxiv_version: "v2" }, ready] });
+    expect(button("打开", folio(1))).toBeDefined();
+    expect(getFeed).not.toHaveBeenCalled();
+  });
+
+  it("opens community settings when unconfigured and reloads when the source changes", async () => {
+    const getCatalog = vi.spyOn(api, "getCommunityCatalog")
+      .mockResolvedValueOnce({ configured: false, reachable: false, items: [], error: null })
+      .mockResolvedValueOnce(catalogResponse());
+    await render({ channel: "community", communitySourceUrl: "" });
+    expect(host.textContent).toContain("尚未连接社区精读库");
+    await act(async () => button("前往设置").click());
+    expect(onOpenCommunitySettings).toHaveBeenCalledOnce();
+    await render({ channel: "community" });
+    expect(getCatalog).toHaveBeenCalledTimes(2);
+    expect(list().children).toHaveLength(2);
+  });
+
+  it("shows a loading state and retries an unreachable community catalog", async () => {
+    let failCatalog!: (error: Error) => void;
+    const getCatalog = vi.spyOn(api, "getCommunityCatalog")
+      .mockImplementationOnce(() => new Promise((_, reject) => { failCatalog = reject; }))
+      .mockResolvedValueOnce(catalogResponse([communityEdition]));
+    await render({ channel: "community" });
+    expect(host.querySelector('[aria-label="正在读取社区书库"]')).not.toBeNull();
+    await act(async () => failCatalog(new Error("unreachable")));
+    expect(host.textContent).toContain("暂时无法连接社区书库");
+    await act(async () => button("重试").click());
+    expect(getCatalog).toHaveBeenLastCalledWith(true);
+    expect(list().children).toHaveLength(1);
   });
 
   it("keeps the folio preview and the rail action independently accessible", async () => {

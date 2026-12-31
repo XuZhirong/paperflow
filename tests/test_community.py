@@ -10,6 +10,7 @@ import re
 import sqlite3
 import stat
 from pathlib import Path
+from threading import Barrier
 
 import httpx
 import pymupdf
@@ -18,10 +19,13 @@ import respx
 from PIL import Image
 
 from backend import config, security
+from backend.community import assets as community_assets
 from backend.community import github_auth
+from backend.community import share as community_sharing
 from backend.community.assets import clean_html
 from backend.community.bundle import (
     PAPER_FIELDS,
+    BundleFile,
     CommunityError,
     canonical_json,
     canonical_slug,
@@ -48,6 +52,7 @@ SOURCE_URL = "https://community.example/published"
 GATEWAY = "https://gw.example.org"
 LOGIN = "wave1-tester"
 GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+SSE_HEADERS = {"Accept": "application/json, Text/Event-Stream"}
 
 
 @pytest.mark.parametrize("url", [
@@ -347,6 +352,43 @@ async def test_export_allowlist_assets_and_pdf(source_db, tmp_path):
     )
     repeat = await export_paper_bundle(source_db, paper.id, tmp_path / "repeat", contributor=LOGIN)
     assert repeat.bundle.revision == exported.bundle.revision
+
+
+async def test_export_materializes_assets_concurrently_with_stable_paths_and_hashes(source_db, tmp_path, monkeypatch):
+    paper, directory = await populate_paper(source_db)
+    assets = directory / "assets"
+    (assets / "figures").mkdir()
+    Image.new("RGB", (400, 300), "navy").save(assets / "figures/DEMO.png")
+    [block] = await source_db.list_blocks(paper.id)
+    block.en_html += f'<img src="/api/papers/{paper.id}/assets/figures/DEMO.png">'
+    await source_db.replace_paper_blocks(paper.id, [block], preserve_translation_state=True)
+
+    barrier = Barrier(2)
+    transcode = community_assets._transcode
+
+    def run_together(source, destination):
+        if source.name in {"org.ico", "demo.png"}:
+            barrier.wait(timeout=5)
+        transcode(source, destination)
+
+    monkeypatch.setattr(community_assets.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(community_assets, "_transcode", run_together)
+    output = tmp_path / "first"
+    first = await export_paper_bundle(source_db, paper.id, output)
+    repeat = await export_paper_bundle(source_db, paper.id, tmp_path / "second")
+
+    expected_paths = ["assets/DEMO-1.webp", "assets/clean.svg", "assets/demo.webp", "assets/org.webp"]
+    assert [file.path for file in first.files if file.path.startswith("assets/")] == expected_paths
+    assert 'src="assets/DEMO-1.webp"' in first.bundle.blocks[0].en_html
+    assert first.files == repeat.files
+    assert first.bundle.revision == repeat.bundle.revision
+    assert (output / "assets/DEMO-1.webp").read_bytes()[12:16] == b"VP8 "
+    assert (output / "assets/demo.webp").read_bytes()[12:16] == b"VP8L"
+    assert first.raw_bytes == (output / "bundle.json").stat().st_size + sum(
+        (directory / name).stat().st_size for name in (
+            "origin.pdf", "dual.pdf", "assets/figures/DEMO.png", "assets/demo.png", "assets/org.ico", "assets/clean.svg",
+        )
+    )
 
 
 async def test_orphan_diagram_and_recorded_provenance(app_env, tmp_path):
@@ -969,11 +1011,211 @@ async def test_community_share_rejects_expired_credential_before_upload(app_env,
     assert shared.json()["detail"] == "GitHub 授权已过期，请重新连接 GitHub"
 
 
-@pytest.mark.parametrize(("custom", "reject_at"), [
-    (False, None), (True, None), (False, "presign"), (False, "pr"), (False, "concurrent-refresh"),
-    (False, "anonymous"), (True, "anonymous"),
+def share_events(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == "text/event-stream"
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.text.endswith("\n\n")
+    frames = response.text.removesuffix("\n\n").split("\n\n")
+    assert all(frame.startswith("data: ") for frame in frames)
+    return [json.loads(frame.removeprefix("data: ")) for frame in frames]
+
+
+@pytest.mark.parametrize(("failure", "status", "detail"), [
+    ("database", 500, "提交失败，请重试"),
+    ("corrupt-pdf", 502, "Invalid community PDF"),
 ])
-async def test_community_share_upload_contract(app_env, public_dns, monkeypatch, custom, reject_at):
+async def test_share_emits_terminal_export_error(app_env, monkeypatch, caplog, failure, status, detail):
+    _, client, db = app_env
+    paper, directory = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+
+    async def fail_export(*args, **kwargs):
+        raise sqlite3.OperationalError("test database failure")
+
+    if failure == "database":
+        monkeypatch.setattr(community_sharing, "export_paper_bundle", fail_export)
+    else:
+        (directory / "origin.pdf").write_bytes(b"%PDF-1.7\ncorrupt")
+
+    with respx.mock:
+        response = await client.post(
+            f"/api/papers/{paper.id}/community-share", headers=SSE_HEADERS, json={"anonymous": True},
+        )
+    progress, error = share_events(response)
+    assert (progress["type"], progress["phase"], progress["progress"]) == ("progress", "export", 0.08)
+    assert error == {"type": "error", "status": status, "detail": detail}
+    assert "test database failure" not in response.text
+    if failure == "database":
+        assert any(record.exc_info and record.exc_info[0] is sqlite3.OperationalError for record in caplog.records)
+
+
+async def test_upload_progress_counts_chunks_and_throttles_an_async_callback(tmp_path, monkeypatch):
+    path = tmp_path / "bundle.json"
+    chunk_size = 256 * 1024
+    payload = b"x" * (2 * chunk_size + 1)
+    path.write_bytes(payload)
+    spec = BundleFile(
+        path=path.name, content_type="application/json", size=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    events = []
+    now = 0.0
+    monkeypatch.setattr(community_sharing, "monotonic", lambda: now)
+
+    async def on_progress(event):
+        await asyncio.sleep(0)
+        events.append(event)
+
+    progress = community_sharing._UploadProgress(on_progress, [spec])
+    await progress.emit()
+    chunks = community_sharing._file_chunks(path, progress)
+    now = 0.05
+    assert len(await anext(chunks)) == chunk_size and len(events) == 1
+    now = 0.12
+    assert len(await anext(chunks)) == chunk_size and len(events) == 2
+    now = 0.13
+    assert await anext(chunks) == b"x" and len(events) == 2
+    with pytest.raises(StopAsyncIteration):
+        await anext(chunks)
+    await progress.file_uploaded()
+    assert [(e["uploaded_bytes"], e["uploaded_files"]) for e in events] == [
+        (0, 0), (len(payload) - 1, 0), (len(payload), 1),
+    ]
+
+
+async def test_early_upload_failure_cancels_siblings(source_db, public_dns, monkeypatch):
+    paper, _ = await populate_paper(source_db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    credential = github_auth.Credential(token="gho_mocked_local_token", login=LOGIN)
+    upload_root = "https://bucket.example.net"
+    failed_path = "bundle.json"
+    sibling_paths = set()
+    started = set()
+    cancelled = set()
+    all_started = asyncio.Event()
+    progress = []
+
+    def presign(request):
+        files = json.loads(request.content)["files"]
+        sibling_paths.update(file["path"] for file in files if file["path"] != failed_path)
+        return httpx.Response(200, json={
+            "staging_id": f"{LOGIN}/ba56e88a-b72a-4fa1-91e3-8133a63d8305",
+            "github_login": LOGIN,
+            "uploads": [{
+                "path": file["path"],
+                "url": f"{upload_root}/{file['path']}",
+                "headers": {
+                    "Content-Type": file["content_type"],
+                    "Content-Length": str(file["size"]),
+                    "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(file["sha256"])).decode("ascii"),
+                },
+            } for file in files],
+        })
+
+    async def put(request):
+        path = request.url.path.removeprefix("/")
+        if path == failed_path:
+            await all_started.wait()
+            return httpx.Response(403)
+        started.add(path)
+        if started == sibling_paths:
+            all_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cancelled.add(path)
+            raise
+
+    with respx.mock as routes:
+        routes.post(f"{GATEWAY}/api/submit/presign").mock(side_effect=presign)
+        routes.put(url__regex=re.compile(r"^https://bucket\.example\.net/")).mock(side_effect=put)
+        async with asyncio.timeout(5):
+            with pytest.raises(CommunityError, match="Community upload returned HTTP 403"):
+                await share_paper(source_db, paper.id, GATEWAY, credential, on_progress=progress.append)
+
+    assert cancelled == started == sibling_paths and sibling_paths
+    assert {event["uploaded_files"] for event in progress if event["phase"] == "upload"} == {0}
+    assert "pr" not in {event["phase"] for event in progress}
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_share_sends_progress_before_export_finishes_and_cancels_on_disconnect(
+    app_env, monkeypatch, spec_version,
+):
+    app, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    path = f"/api/papers/{paper.id}/community-share"
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+        "query_string": b"", "server": ("localhost", 80), "client": ("127.0.0.1", 1234),
+        "headers": [
+            (b"host", b"localhost"), (b"content-type", b"application/json"),
+            (b"accept", b"text/event-stream"), (b"x-pf-token", TOKEN_HEADER["X-PF-Token"].encode()),
+        ],
+    }
+    request_body = b'{"anonymous": true}'
+    disconnect = asyncio.Event()
+    received_progress = asyncio.Event()
+    export_started = asyncio.Event()
+    export_cancelled = asyncio.Event()
+    directories = []
+    frames = []
+
+    async def receive():
+        nonlocal request_body
+        if request_body:
+            body, request_body = request_body, b""
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["body"]:
+            frames.append(json.loads(message["body"].decode().removeprefix("data: ")))
+            received_progress.set()
+
+    async def blocked_export(db, paper_id, output, *, contributor):
+        directories.append(output)
+        export_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await asyncio.sleep(0)
+            assert output.is_dir()
+            export_cancelled.set()
+
+    monkeypatch.setattr(community_sharing, "export_paper_bundle", blocked_export)
+    request = asyncio.create_task(app(scope, receive, send))
+    try:
+        async with asyncio.timeout(5):
+            await export_started.wait()
+            await received_progress.wait()
+            assert frames == [{
+                "type": "progress", "phase": "export", "label": "正在打包正文、图表与 PDF…", "progress": 0.08,
+            }]
+    finally:
+        disconnect.set()
+        await asyncio.wait_for(request, timeout=5)
+    assert export_cancelled.is_set()
+    assert directories and all(not directory.exists() for directory in directories)
+    assert len(frames) == 1
+    assert (await db.get_paper(paper.id)).community_pr_url is None
+
+
+@pytest.mark.parametrize(("custom", "reject_at", "stream"), [
+    (False, None, False), (True, None, False), (False, "presign", False), (False, "pr", False),
+    (False, "concurrent-refresh", False), (False, "anonymous", False), (True, "anonymous", False),
+    (False, None, True), (False, "presign", True), (True, "anonymous", True),
+])
+async def test_community_share_upload_contract(app_env, public_dns, monkeypatch, custom, reject_at, stream):
     app, client, db = app_env
     paper, _ = await populate_paper(db)
     await add_private_data(db, paper.id)
@@ -1000,12 +1242,28 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
     submission_token = f"1800000900.{'c' * 64}"
     uploaded = {}
     expected_files = {}
+    submission_clients = set()
+    fetch = security.safe_fetch
+
+    async def track_submission_client(url, **kwargs):
+        if url.startswith((GATEWAY, upload_root)):
+            outbound = kwargs["client"]
+            assert not outbound.is_closed
+            assert kwargs["strict_public"] and kwargs["max_redirects"] == 0
+            submission_clients.add(outbound)
+        return await fetch(url, **kwargs)
+
+    monkeypatch.setattr(security, "safe_fetch", track_submission_client)
 
     def issue_challenge(request):
         assert "authorization" not in request.headers
-        return httpx.Response(200, json={"challenge": challenge, "difficulty": 12, "expires_in": 300})
+        return httpx.Response(
+            200, json={"challenge": challenge, "difficulty": 12, "expires_in": 300},
+            headers={"Set-Cookie": "challenge=offline-cookie; Path=/"},
+        )
 
     def presign(request):
+        assert "cookie" not in request.headers
         auth_header = request.headers.get("authorization")
         if auth_header == f"Bearer {token}" and reject_at in {"presign", "concurrent-refresh"}:
             if reject_at == "concurrent-refresh":
@@ -1021,7 +1279,7 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
             assert auth_header in {f"Bearer {token}", f"Bearer {new_token}"} and "pow" not in body
         assert body["canonical_key"] == paper.canonical_key and body["slug"] == "arxiv_2501.12948"
         expected_files.update({file["path"]: file for file in body["files"]})
-        return httpx.Response(200, json={
+        return httpx.Response(200, headers={"Set-Cookie": "presign=offline-cookie; Path=/"}, json={
             "staging_id": staged, "github_login": uploader,
             **({"submission_token": submission_token} if anonymous else {}),
             "uploads": [{
@@ -1038,6 +1296,7 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         path = request.url.path.removeprefix("/s3/")
         file = expected_files[path]
         assert "authorization" not in request.headers
+        assert "cookie" not in request.headers
         expected_b64 = base64.b64encode(bytes.fromhex(file["sha256"])).decode("ascii")
         actual_b64 = base64.b64encode(hashlib.sha256(request.content).digest()).decode("ascii")
         assert request.headers["x-amz-checksum-sha256"] == expected_b64 == actual_b64
@@ -1047,6 +1306,7 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         return httpx.Response(200)
 
     def create_pr(request):
+        assert "cookie" not in request.headers
         auth_header = request.headers.get("authorization")
         if anonymous:
             assert auth_header is None and request.headers["x-submission-token"] == submission_token
@@ -1081,24 +1341,61 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         assert preview.json()["version_action"] == "upgrade"
         assert preview.json()["stripped_private_counts"] == {"annotations": 1, "chats": 1}
         if custom:
-            guarded = await client.post(f"/api/papers/{paper.id}/community-share", json={"anonymous": anonymous})
+            guarded = await client.post(
+                f"/api/papers/{paper.id}/community-share",
+                headers=SSE_HEADERS if stream else {}, json={"anonymous": anonymous},
+            )
             assert guarded.status_code == 403 and not challenge_route.called and not presign_route.called
             assert guarded.json()["code"] == "custom_gateway_approval_required"
         shared = await client.post(
-            f"/api/papers/{paper.id}/community-share", json={"allow_custom_gateway": custom, "anonymous": anonymous},
+            f"/api/papers/{paper.id}/community-share",
+            headers=SSE_HEADERS if stream else {}, json={"allow_custom_gateway": custom, "anonymous": anonymous},
         )
         assert shared.status_code == 200, shared.text
-        assert shared.json()["pr_number"] == 42 and len(shared.json()["revision"]) == 12 and token not in shared.text
-        assert (await db.get_paper(paper.id)).community_pr_url == shared.json()["pr_url"]
+        if stream:
+            *progress, done = share_events(shared)
+            assert all(event["type"] == "progress" for event in progress)
+            start = [
+                ("export", "正在打包正文、图表与 PDF…", 0.08),
+                ("export", "打包完成，准备上传…", 0.24),
+                ("presign", "正在申请上传通道…", 0.28),
+            ] * (2 if reject_at else 1)
+            assert [(e["phase"], e["label"], e["progress"]) for e in progress[:len(start)]] == start
+            assert progress[-1] == {"type": "progress", "phase": "pr", "label": "正在创建社区审核 PR…", "progress": 0.96}
+            upload_events = progress[len(start):-1]
+            total_files = len(expected_files)
+            total_bytes = sum(file["size"] for file in expected_files.values())
+            assert {event["phase"] for event in upload_events} == {"upload"}
+            assert {event["total_files"] for event in upload_events} == {total_files}
+            assert {event["total_bytes"] for event in upload_events} == {total_bytes}
+            file_counts = [event["uploaded_files"] for event in upload_events]
+            byte_counts = [event["uploaded_bytes"] for event in upload_events]
+            assert file_counts == sorted(file_counts) and set(file_counts) == set(range(total_files + 1))
+            assert byte_counts == sorted(byte_counts) and (byte_counts[0], byte_counts[-1]) == (0, total_bytes)
+            assert [event["progress"] for event in upload_events] == pytest.approx([
+                0.30 + 0.62 * size / total_bytes for size in byte_counts
+            ])
+            manifest = json.loads(pr_route.calls.last.request.content)["manifest"]
+            assert done == {"type": "done", "result": {
+                **pr_route.calls.last.response.json(), "slug": manifest["slug"], "revision": manifest["revision"],
+            }}
+            result = done["result"]
+        else:
+            result = shared.json()
+        assert result["pr_number"] == 42 and len(result["revision"]) == 12 and token not in shared.text
+        assert (await db.get_paper(paper.id)).community_pr_url == result["pr_url"]
         assert challenge_route.call_count == int(anonymous)
         assert refresh.call_count == int(reject_at in {"presign", "pr"})
         assert presign_route.call_count == (2 if reject_at else 1)
         assert pr_route.call_count == (2 if reject_at == "pr" else 1)
         assert put_route.call_count == pr_route.call_count * len(expected_files)
+        assert len(submission_clients) == presign_route.call_count
+        assert all(outbound.is_closed for outbound in submission_clients)
         if not anonymous:
             assert pr_route.calls.last.request.headers["authorization"] == f"Bearer {new_token if reject_at else token}"
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(("upstream_status", "error", "expected_status", "detail"), [
     (403, "anonymous submissions are disabled", 403, "社区暂未开放匿名分享，请勾选 GitHub 署名后提交"),
     (429, "daily anonymous IP submission limit reached", 429, "当前 IP 今日匿名分享次数已达上限，勾选 GitHub 署名可继续提交"),
@@ -1106,7 +1403,9 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
     (409, "challenge already used", 502, "本次匿名分享凭证已失效，请重新提交"),
     (403, "Private upstream response", 502, "Community gateway returned HTTP 403"),
 ])
-async def test_anonymous_gateway_errors_have_safe_messages(app_env, public_dns, monkeypatch, upstream_status, error, expected_status, detail):
+async def test_anonymous_gateway_errors_have_safe_messages(
+    app_env, public_dns, monkeypatch, upstream_status, error, expected_status, detail, stream,
+):
     _, client, db = app_env
     paper, _ = await populate_paper(db)
     monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
@@ -1117,9 +1416,16 @@ async def test_anonymous_gateway_errors_have_safe_messages(app_env, public_dns, 
         if error == "anonymous submissions are disabled":
             challenge = httpx.Response(upstream_status, json={"error": error})
         routes.get(f"{GATEWAY}/api/submit/challenge").mock(return_value=challenge)
-        result = await client.post(f"/api/papers/{paper.id}/community-share", json={"anonymous": True})
+        result = await client.post(
+            f"/api/papers/{paper.id}/community-share", headers=SSE_HEADERS if stream else {}, json={"anonymous": True},
+        )
     assert presign.call_count == int(error != "anonymous submissions are disabled")
-    assert result.status_code == expected_status and result.json() == {"detail": detail}
+    if stream:
+        *progress, terminal = share_events(result)
+        assert [event["phase"] for event in progress] == ["export", "export", "presign"]
+        assert terminal == {"type": "error", "status": expected_status, "detail": detail}
+    else:
+        assert result.status_code == expected_status and result.json() == {"detail": detail}
 
 
 @pytest.mark.parametrize("difficulty", [11, 25])
@@ -1136,8 +1442,9 @@ async def test_anonymous_share_rejects_pow_outside_supported_difficulty(app_env,
     assert result.status_code == 502 and result.json()["detail"] == "社区网关返回了无效的匿名分享挑战"
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("refresh_status", [None, 200, 503], ids=["legacy", "retry-401", "refresh-unavailable"])
-async def test_community_share_handles_gateway_401(app_env, public_dns, monkeypatch, refresh_status):
+async def test_community_share_handles_gateway_401(app_env, public_dns, monkeypatch, refresh_status, stream):
     app, client, db = app_env
     paper, _ = await populate_paper(db)
     monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
@@ -1156,16 +1463,21 @@ async def test_community_share_handles_gateway_401(app_env, public_dns, monkeypa
         refresh = routes.post(GITHUB_TOKEN_URL).mock(return_value=httpx.Response(refresh_status or 500, json={
             "access_token": "gho_rotated_offline_token", "refresh_token": "ghr_rotated_offline_token", "scope": "read:user",
         }))
-        shared = await client.post(f"/api/papers/{paper.id}/community-share")
+        shared = await client.post(f"/api/papers/{paper.id}/community-share", headers=SSE_HEADERS if stream else {})
     assert presign.call_count == (2 if refresh_status == 200 else 1)
     assert refresh.call_count == int(refresh_status is not None)
     if refresh_status == 503:
-        assert shared.status_code == 502 and shared.json()["detail"] == "GitHub authorization returned HTTP 503"
+        status, detail = 502, "GitHub authorization returned HTTP 503"
         assert auth.credential() == original
     else:
-        assert shared.status_code == 401
-        assert shared.json()["detail"] == "GitHub 授权已过期或已失效，请重新连接 GitHub"
+        status, detail = 401, "GitHub 授权已过期或已失效，请重新连接 GitHub"
         assert not (db.asset_data_dir / ".github_token").exists()
+    if stream:
+        *progress, terminal = share_events(shared)
+        assert [event["phase"] for event in progress] == ["export", "export", "presign"] * presign.call_count
+        assert terminal == {"type": "error", "status": status, "detail": detail}
+    else:
+        assert shared.status_code == status and shared.json() == {"detail": detail}
 
 
 @pytest.mark.parametrize(("changes", "expected"), [

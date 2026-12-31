@@ -23,7 +23,7 @@ export interface CommunityCatalogItem extends AssetPaths {
   canonical_key: string;
   slug: string;
   revision: string;
-  contributor: Contributor | { github_login: string | null } | string;
+  contributor: Contributor | { github_login: string | null } | string | null;
   title: string;
   title_zh?: string | null;
   arxiv_id?: string | null;
@@ -138,6 +138,16 @@ export interface CommunityShareResult {
   branch: string;
   slug: string;
   revision: string;
+}
+
+export interface CommunityShareProgress {
+  phase: "export" | "presign" | "upload" | "pr";
+  label: string;
+  progress: number;
+  uploaded_bytes?: number;
+  total_bytes?: number;
+  uploaded_files?: number;
+  total_files?: number;
 }
 
 export interface BackupAnnotation extends AnnotationBase {

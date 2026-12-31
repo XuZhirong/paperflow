@@ -14,6 +14,7 @@ import {
   ChevronDown,
   Compass,
   Info,
+  Library,
   Loader2,
   Plus,
   Search,
@@ -47,7 +48,10 @@ import {
   type DiscoverResolvedStatus,
 } from "../lib/api";
 import { blurPointerClick } from "../lib/domUtils";
-import { displayDiscoverTitle, displayTagLabel } from "../lib/labels";
+import { communityOrgIconUrl, communityVersion, findCommunityPaper, numericVersion, type CommunityImported } from "../lib/community";
+import { displayDiscoverTitle, displayTagLabel, initialsMonogram, normalizePaperDomain } from "../lib/labels";
+import { indexPaperInputs } from "../lib/paperOmni";
+import { contributorLogin } from "../lib/publicDataSource";
 import type {
   DiscoverChannel,
   DiscoverCommunitySubsource,
@@ -64,7 +68,9 @@ import type {
   DiscoverWindow,
   PaperSummary,
 } from "../types/api";
+import type { CommunityCatalogItem, CommunityCatalogResponse } from "../types/community";
 import { GlassSelect } from "./GlassSelect";
+import { CommunityAttribution } from "./PaperCardParts";
 
 const SOURCE_DISPLAY_NAMES: Record<DiscoverSourceId, string> = {
   hf: "HuggingFace",
@@ -285,29 +291,21 @@ function matchesLocalQuery(item: DiscoverPaperItem, query: string): boolean {
 export function DiscoverOrgMark({
   org,
   iconUrl,
+  validateIconUrl = isSafeOrgIconUrl,
   size = "sm",
 }: {
   org: string | null;
   iconUrl: string | null;
+  validateIconUrl?: (url: string) => boolean;
   size?: "sm" | "md";
 }) {
   const [image, setImage] = useState<{ url: string; status: "loaded" | "failed" } | null>(null);
   const status = image?.url === iconUrl ? image?.status : undefined;
-  const safeIcon = isSafeOrgIconUrl(iconUrl) && status !== "failed" ? iconUrl : null;
+  const safeIcon = iconUrl && validateIconUrl(iconUrl) && status !== "failed" ? iconUrl : null;
   const loaded = status === "loaded";
   const cleanOrg = org?.trim() ?? "";
 
-  const words = cleanOrg.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").match(/[\p{L}\p{N}]+/gu) ?? [];
-  const monogram = (
-    words.length > 1
-      ? words
-          .slice(0, 2)
-          .map((w) => Array.from(w)[0])
-          .join("")
-      : Array.from(words[0] ?? "")
-          .slice(0, 2)
-          .join("")
-  ).toUpperCase();
+  const monogram = initialsMonogram(cleanOrg, true);
 
   const hash = Array.from(cleanOrg.toLowerCase()).reduce(
     (seed, ch) => (seed * 31 + (ch.codePointAt(0) ?? 0)) >>> 0,
@@ -357,6 +355,8 @@ function channelHeading(
       return `${venue} ${venueYear} 顶会精选`;
     case "hn":
       return "社区与媒体热议";
+    case "community":
+      return "社区精读";
     default:
       return "综合热榜";
   }
@@ -377,7 +377,7 @@ function compareTitles(a: DiscoverPaperItem, b: DiscoverPaperItem): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function DiscoverTitle({ item }: { item: DiscoverPaperItem }) {
+function DiscoverTitle({ item }: { item: { title: string; title_zh?: string | null } }) {
   const enriched = Boolean(item.title_zh?.trim());
   const titleEn = displayDiscoverTitle(item.title);
   const previous = useRef(enriched);
@@ -474,6 +474,9 @@ interface DiscoverCanvasProps {
   initialSearch?: string;
   interactionPaused?: boolean;
   papers: PaperSummary[];
+  communitySourceUrl: string;
+  onCommunityImported: CommunityImported;
+  onOpenCommunitySettings: () => void;
   processingByPaper: Readonly<Record<string, number>>;
   justCompletedPaperIds: ReadonlySet<string>;
   importingKeys: ReadonlySet<string>;
@@ -665,6 +668,78 @@ const DiscoverRow = memo(function DiscoverRow({
   );
 });
 
+const CommunityDiscoverRow = memo(function CommunityDiscoverRow({
+  item, index, title, topics, sourceUrl, existing, importedId, pending, onMove, onImport, onOpenPaper,
+}: {
+  item: CommunityCatalogItem;
+  index: number;
+  title: string;
+  topics: string[];
+  sourceUrl: string;
+  existing: PaperSummary | null;
+  importedId?: string;
+  pending: boolean;
+  onMove: (index: number) => void;
+  onImport: (slug: string, upgrade: boolean) => void;
+  onOpenPaper: (paperId: string) => void;
+}) {
+  const version = communityVersion(item.arxiv_version);
+  const availableVersion = numericVersion(item.arxiv_version);
+  const localVersion = numericVersion(existing?.arxiv_version);
+  const upgrade = Boolean(existing && availableVersion !== null && localVersion !== null && availableVersion > localVersion);
+  const openId = upgrade ? null : existing?.id ?? importedId;
+  const contributor = contributorLogin(item);
+  const rating = item.ai_rating;
+  const label = pending ? "导入中" : openId ? "打开" : upgrade ? `升级至 ${version}` : "1 秒导入";
+
+  return <li className="pf-discover-slot">
+    <article className="pf-discover-row pf-discover-community-row" data-fan-card={item.slug} onClick={(event) => {
+      if (event.currentTarget.parentElement?.hasAttribute("data-tucked") &&
+          event.target instanceof Element && !event.target.closest("button, a")) onMove(index);
+    }}>
+      <header className="pf-discover-rail">
+        <div className="pf-discover-byline" data-fan-byline>
+          <span data-fan-org aria-hidden="true">
+            <DiscoverOrgMark org={item.primary_org ?? null} iconUrl={communityOrgIconUrl(sourceUrl, item)} validateIconUrl={isSafeHttpUrl} />
+          </span>
+          <div className="pf-discover-rail-labels">
+            <div className="pf-discover-provenance" data-fan-provenance>
+              {item.primary_org && <span className="pf-discover-org-name" title={item.primary_org}>{item.primary_org}</span>}
+              {item.year && <span className="pf-discover-date">{item.year}</span>}
+              {version && <span className="pf-discover-date">{version}</span>}
+              <CommunityAttribution handle={contributor} />
+            </div>
+            <button type="button" className="pf-discover-tucked-title" data-fan-spine inert aria-hidden="true"
+              lang={item.title_zh?.trim() ? "zh-CN" : "en"} title={title} onClick={() => onMove(index)}>{title}</button>
+          </div>
+        </div>
+      </header>
+      <div className="pf-discover-row-main" data-fan-body>
+        <div className="pf-discover-folio-body">
+          <DiscoverTitle item={item} />
+          <div data-fan-summary>{item.one_line_summary && <p className="pf-discover-tldr">{item.one_line_summary}</p>}</div>
+        </div>
+        <div className="pf-discover-colophon" data-fan-colophon hidden={rating == null && !topics.length}>
+          {rating != null && <span className="pf-discover-community-rating"><Sparkles size={11} aria-hidden="true" /> AI 推荐 {rating.toFixed(1)} / 5</span>}
+          {topics.length > 0 && <span className="pf-discover-topics">
+            {topics.slice(0, 3).map((topic) => <span key={topic} className="pf-discover-topic-tag">{topic}</span>)}
+          </span>}
+        </div>
+      </div>
+      <div className="pf-discover-action-col" data-fan-actions>
+        <button type="button" data-fan-focus className={`pf-discover-action-btn ${pending ? "is-progress" : openId ? "is-ready" : "is-import"}`}
+          disabled={pending} onClick={() => openId ? onOpenPaper(openId) : onImport(item.slug, upgrade)}>
+          <span className="pf-discover-action-content">
+            {pending ? <Loader2 size={12} className="pf-spin" aria-hidden="true" />
+              : openId ? <BookOpen size={12.5} aria-hidden="true" /> : !upgrade && <Plus size={13} aria-hidden="true" />}
+            <span>{label}</span>
+          </span>
+        </button>
+      </div>
+    </article>
+  </li>;
+});
+
 export function DiscoverCanvas({
   channel,
   channelSelectRequest,
@@ -687,6 +762,9 @@ export function DiscoverCanvas({
   initialSearch,
   interactionPaused,
   papers,
+  communitySourceUrl,
+  onCommunityImported,
+  onOpenCommunitySettings,
   processingByPaper,
   justCompletedPaperIds,
   importingKeys,
@@ -725,6 +803,15 @@ export function DiscoverCanvas({
   const [searchInput, setSearchInput] = useState(initialSearch ?? "");
   const [remoteSearchQuery, setRemoteSearchQuery] = useState<string | null>(initialSearch ?? null);
   const [debouncedVenueQuery, setDebouncedVenueQuery] = useState("");
+  const [communityTag, setCommunityTag] = useState("");
+  const [catalogSnapshot, setCatalogSnapshot] = useState<{
+    sourceUrl: string;
+    response?: CommunityCatalogResponse;
+    loading: boolean;
+  }>();
+  const [communityImports, setCommunityImports] = useState<ReadonlySet<string>>(new Set());
+  const [importedCommunityIds, setImportedCommunityIds] = useState<Record<string, string>>({});
+  const [communityImportError, setCommunityImportError] = useState<{ sourceUrl: string; message: string }>();
   const previousChannelSelect = useRef(channelSelectRequest);
   const handleClearSearch = useCallback(() => {
     setSearchInput("");
@@ -741,6 +828,7 @@ export function DiscoverCanvas({
     onRemoteSearchActiveChange?.(remoteSearchActive);
   }, [onRemoteSearchActiveChange, remoteSearchActive]);
   const isVenueFeed = channel === "venue" && !remoteSearchQuery;
+  const isCommunityFeed = channel === "community" && !remoteSearchQuery;
   const venueQuery = isVenueFeed ? debouncedVenueQuery : "";
   const venueSearchInput = searchInput.trim();
   const subsource = channel === "hn" && !remoteSearchQuery ? communitySubsource : "all";
@@ -752,7 +840,8 @@ export function DiscoverCanvas({
   const sortedSliceKey = remoteSearchQuery ? sliceKey : `${sliceKey}|sort:${sort}`;
   const fetchKey = sort === "relevance" ? `${sortedSliceKey}|profile:${profileHash}` : sortedSliceKey;
   const feedParams = useMemo(
-    () => ({ channel, subsource, window: windowRange, venue, year: venueYear, tier, sort, q: venueQuery, limit: FEED_PAGE_SIZE }),
+    () => channel === "community" ? null :
+      { channel, subsource, window: windowRange, venue, year: venueYear, tier, sort, q: venueQuery, limit: FEED_PAGE_SIZE },
     [channel, subsource, windowRange, venue, venueYear, tier, sort, venueQuery],
   );
 
@@ -779,6 +868,8 @@ export function DiscoverCanvas({
   const listRef = useRef<HTMLOListElement>(null);
   const scrollState = useRef<DiscoverScrollState>("top");
   const mountedRef = useRef(true);
+  const catalogRequestRef = useRef<{ sourceUrl: string } | null>(null);
+  const communityImportsInFlight = useRef(new Set<string>());
   const feedControllerRef = useRef<AbortController | null>(null);
   const loadMoreControllerRef = useRef<AbortController | null>(null);
   const swrTimerRef = useRef<number | null>(null);
@@ -789,6 +880,47 @@ export function DiscoverCanvas({
   onFeedMetaRef.current = onFeedMeta;
   const onEnrichmentsMergedRef = useRef(onEnrichmentsMerged);
   onEnrichmentsMergedRef.current = onEnrichmentsMerged;
+
+  const currentCatalog = catalogSnapshot?.sourceUrl === communitySourceUrl ? catalogSnapshot : undefined;
+  const catalog = currentCatalog?.response;
+  const catalogLoading = currentCatalog?.loading ?? true;
+  const loadCommunityCatalog = useCallback(async (refresh = false) => {
+    if (catalogRequestRef.current?.sourceUrl === communitySourceUrl) return;
+    const request = { sourceUrl: communitySourceUrl };
+    catalogRequestRef.current = request;
+    setCatalogSnapshot((current) => ({ ...request, loading: true,
+      response: current?.sourceUrl === communitySourceUrl ? current.response : undefined }));
+    const response = await api.getCommunityCatalog(refresh).catch((): CommunityCatalogResponse => ({
+      configured: Boolean(communitySourceUrl), reachable: false, items: [], error: null,
+    }));
+    if (!mountedRef.current || catalogRequestRef.current !== request) return;
+    catalogRequestRef.current = null;
+    setCatalogSnapshot({ ...request, response, loading: false });
+  }, [communitySourceUrl]);
+
+  useEffect(() => {
+    if (isCommunityFeed && !catalog) void loadCommunityCatalog();
+  }, [isCommunityFeed, catalog, loadCommunityCatalog]);
+
+  const importCommunity = useCallback(async (slug: string, upgrade: boolean) => {
+    const pending = communityImportsInFlight.current;
+    if (pending.has(slug)) return;
+    pending.add(slug);
+    setCommunityImports(new Set(pending));
+    setCommunityImportError(undefined);
+    try {
+      const result = upgrade ? await api.importCommunity(slug, true) : await api.importCommunity(slug);
+      // Older imports can fall outside the current library page.
+      setImportedCommunityIds((current) => ({ ...current, [slug]: result.paper_id }));
+      await onCommunityImported(result, false);
+    } catch (err) {
+      setCommunityImportError({ sourceUrl: communitySourceUrl,
+        message: err instanceof Error ? err.message : "请稍后重试" });
+    } finally {
+      pending.delete(slug);
+      setCommunityImports(new Set(pending));
+    }
+  }, [communitySourceUrl, onCommunityImported]);
 
   // Periodic minute clock for relative "X 分钟前更新" freshness caption
   useEffect(() => {
@@ -876,6 +1008,8 @@ export function DiscoverCanvas({
 
   const loadFeed = useCallback(
     ({ forceRefresh = false, silent = false }: { forceRefresh?: boolean; silent?: boolean } = {}) => {
+      const slice = remoteSearchQuery ? { query: remoteSearchQuery } : feedParams;
+      if (!slice) return;
       cancelFeed();
       setLoadingMore(false);
       setLoadMoreError(false);
@@ -906,10 +1040,10 @@ export function DiscoverCanvas({
       const sync = async (attempt: number) => {
         if (controller.signal.aborted) return;
         try {
-          const res = remoteSearchQuery
-            ? await api.searchDiscover(remoteSearchQuery, { limit: 25, signal: controller.signal })
+          const res = "query" in slice
+            ? await api.searchDiscover(slice.query, { limit: 25, signal: controller.signal })
             : await api.getDiscoverFeed(
-                { ...feedParams, refresh: forceRefresh && attempt === 0 },
+                { ...slice, refresh: forceRefresh && attempt === 0 },
                 controller.signal,
               );
           if (controller.signal.aborted) return;
@@ -951,7 +1085,7 @@ export function DiscoverCanvas({
   );
 
   const loadMore = async () => {
-    if (!hasMore || loading || refreshing || error || remoteSearchQuery || loadMoreControllerRef.current) return;
+    if (!feedParams || !hasMore || loading || refreshing || error || remoteSearchQuery || loadMoreControllerRef.current) return;
 
     // A pending page-zero revalidation must not replace the appended rows.
     cancelFeed();
@@ -990,10 +1124,11 @@ export function DiscoverCanvas({
 
   // Hydrate revisited slices before paint. Remote search sorts client-side.
   useLayoutEffect(() => {
+    if (isCommunityFeed) return;
     loadFeed();
     return cancelFeed;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fetchKey]);
+  }, [fetchKey, isCommunityFeed]);
 
   // Index local papers for O(1) live status resolution
   const paperIndices = useMemo(() => {
@@ -1045,6 +1180,7 @@ export function DiscoverCanvas({
 
   const localQuery = isVenueFeed || remoteSearchQuery ? "" : searchInput.trim();
   const visibleItems = useMemo(() => {
+    if (isCommunityFeed) return [];
     const filtered = hydratedItems.filter((item) => {
       if (activeInterest && !matchesInterest(item, activeInterest)) return false;
       if (localQuery && !matchesLocalQuery(item, localQuery)) return false;
@@ -1073,21 +1209,58 @@ export function DiscoverCanvas({
       );
     }
     return sorted;
-  }, [hydratedItems, activeInterest, isVenueFeed, localQuery, sort]);
+  }, [hydratedItems, activeInterest, isCommunityFeed, isVenueFeed, localQuery, sort]);
 
-  const rulerPapers = useMemo(() => visibleItems.map((item) => ({
+  const { communityEntries, communityTagOptions } = useMemo(() => {
+    const options = new Map<string, string>();
+    const entries = (catalog?.items ?? []).map((item) => {
+      const tags = new Map<string, string>();
+      for (const tag of item.tags ?? []) {
+        const value = normalizePaperDomain(tag) ?? tag.trim().toLowerCase();
+        if (!value || tags.has(value)) continue;
+        const label = displayTagLabel(tag.trim());
+        tags.set(value, label);
+        if (!options.has(value)) options.set(value, label);
+      }
+      const text = [item.title, item.title_zh, item.canonical_key, item.primary_org,
+        item.one_line_summary, item.venue, item.arxiv_id, item.doi,
+        ...(item.authors ?? []), ...(item.tags ?? []), ...tags.values(), contributorLogin(item)]
+        .filter(Boolean).join("\n").toLowerCase();
+      return { item, tags, text, topics: [...new Set(tags.values())] };
+    });
+    return {
+      communityEntries: entries,
+      communityTagOptions: [...options].map(([value, label]) => ({ value, label }))
+        .sort((a, b) => a.label.localeCompare(b.label, "zh-CN")),
+    };
+  }, [catalog]);
+  const selectedCommunityTag = communityTagOptions.some(({ value }) => value === communityTag) ? communityTag : "";
+  const visibleCommunity = useMemo(() => {
+    if (!isCommunityFeed || !catalog?.reachable) return [];
+    const tokens = localQuery.toLowerCase().split(/\s+/).filter(Boolean);
+    return communityEntries.filter(({ tags, text }) =>
+      (!selectedCommunityTag || tags.has(selectedCommunityTag)) && tokens.every((token) => text.includes(token)));
+  }, [isCommunityFeed, catalog, localQuery, communityEntries, selectedCommunityTag]);
+  const communityPaperIndex = useMemo(() => isCommunityFeed ? indexPaperInputs(papers) : new Map<string, PaperSummary>(),
+    [isCommunityFeed, papers]);
+
+  const rulerPapers = useMemo(() => isCommunityFeed ? visibleCommunity.map(({ item }) => ({
+    id: item.slug, title: displayDiscoverTitle(item.title_zh?.trim() || item.title),
+  })) : visibleItems.map((item) => ({
     id: item.canonical_key, title: displayDiscoverTitle(item.title_zh?.trim() || item.title),
-  })), [visibleItems]);
+  })), [isCommunityFeed, visibleCommunity, visibleItems]);
   const paperOrder = useMemo(() => JSON.stringify(rulerPapers.map(({ id }) => id)), [rulerPapers]);
   const itemStatuses = useMemo(() => visibleItems.map((item) => resolveDiscoverLocalStatus(
     item, paperIndices.byId, paperIndices.byCanonicalKey, paperIndices.byArxivId,
     processingByPaper, justCompletedPaperIds, importingKeys, importedKeyToPaperId, deletedPaperIds,
   )), [visibleItems, paperIndices, processingByPaper, justCompletedPaperIds, importingKeys, importedKeyToPaperId, deletedPaperIds]);
-  const viewKey = JSON.stringify([sliceKey, sort, localQuery, activeInterest, interests]);
+  const viewKey = isCommunityFeed
+    ? JSON.stringify([channel, communitySourceUrl, localQuery, selectedCommunityTag])
+    : JSON.stringify([sliceKey, sort, localQuery, activeInterest, interests]);
   const { navigation, fanFocus } = useOverlapFan({
     canvasRef: scrollRef, listRef, paperOrder, viewKey, scrollToTopRequest,
     // The previous list can stay mounted during its exit animation.
-    active: visibleItems.length > 0,
+    active: rulerPapers.length > 0,
     paused: interactionPaused || Boolean(selectedPreviewKey), releaseAtEnd: true, fanStep: DISCOVER_FAN_STEP,
   });
   useSearchBarVisibility(scrollRef, searchBarRef, onSearchVisibilityChange);
@@ -1099,7 +1272,7 @@ export function DiscoverCanvas({
 
   // Limit automatic enrichment to the first feed page, regardless of pagination or reranking.
   useEffect(() => {
-    if (!llmAvailable || loading || hydratedItems.length === 0) return;
+    if (isCommunityFeed || !llmAvailable || loading || hydratedItems.length === 0) return;
     if (inFlightCardKeysRef.current.size > 0) return;
 
     const hasInterests = interests.length > 0;
@@ -1163,7 +1336,7 @@ export function DiscoverCanvas({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [llmAvailable, loading, hydratedItems, interests.length, effectiveProfileHash, enrichTick]);
+  }, [isCommunityFeed, llmAvailable, loading, hydratedItems, interests.length, effectiveProfileHash, enrichTick]);
 
   const handleSubmitRemoteSearch = useCallback(() => {
     const clean = searchInput.trim();
@@ -1205,7 +1378,7 @@ export function DiscoverCanvas({
       ),
     [warnings],
   );
-  const canLoadMore = hasMore && !loading && !error && !remoteSearchQuery;
+  const canLoadMore = !isCommunityFeed && hasMore && !loading && !error && !remoteSearchQuery;
   const emptyInterestPage = Boolean(activeInterest) && visibleItems.length === 0 && canLoadMore;
   const loadMoreButton = canLoadMore && (
     <button
@@ -1228,6 +1401,8 @@ export function DiscoverCanvas({
   const pageError = loadMoreError && (
     <span className="pf-discover-page-error" role="status">加载失败，请重试。</span>
   );
+  const communityReady = Boolean(catalog?.configured && catalog.reachable);
+  const searchScope = channel === "community" ? "社区精读" : "榜单";
 
   async function addInterest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1241,7 +1416,7 @@ export function DiscoverCanvas({
 
   return (
     <div id="home-discover-panel" role="tabpanel" aria-labelledby="home-tab-discover"
-      className="pf-discover-canvas" ref={scrollRef} onScroll={handleScroll}
+      className="pf-discover-canvas" data-community={isCommunityFeed || undefined} ref={scrollRef} onScroll={handleScroll}
       style={{ "--pf-fan-dock": `${STICKY_TOP}px` } as CSSProperties}>
       <div className="pf-discover-shell">
         <header className="pf-discover-header">
@@ -1254,8 +1429,8 @@ export function DiscoverCanvas({
               maxLength={300}
               placeholder={isVenueFeed
                 ? "搜索当前会议，或回车全网检索…"
-                : "筛选当前榜单，或回车全网检索 arXiv / OpenAlex…"}
-              aria-label={isVenueFeed ? "搜索当前会议或全网检索论文" : "筛选榜单或全网检索论文"}
+                : `筛选${channel === "community" ? "社区精读" : "当前榜单"}，或回车全网检索 arXiv / OpenAlex…`}
+              aria-label={isVenueFeed ? "搜索当前会议或全网检索论文" : `筛选${searchScope}或全网检索论文`}
               value={searchInput}
               onChange={(e) => {
                 const val = e.target.value;
@@ -1272,7 +1447,7 @@ export function DiscoverCanvas({
                 <button
                   type="button"
                   className="pf-icon-btn pf-discover-search-clear"
-                  title="清空并返回榜单"
+                  title={`清空并返回${searchScope}`}
                   aria-label="清空检索"
                   onClick={handleClearSearch}
                 >
@@ -1307,7 +1482,21 @@ export function DiscoverCanvas({
               ))}
             </nav>
 
-            <div className="pf-discover-toolbar-controls">
+            {isCommunityFeed ? <div className="pf-discover-toolbar-controls">
+              {communityReady && <GlassSelect label="社区主题" value={selectedCommunityTag} onChange={setCommunityTag}
+                appearance="paper" className="pf-library-ghost pf-discover-community-tag"
+                options={[{ value: "", label: "全部主题" }, ...communityTagOptions]} />}
+              <div className="pf-discover-status-group">
+                {communityReady && <span className="pf-discover-freshness" role="status">
+                  共 {COUNT_FORMAT.format(visibleCommunity.length)} 篇
+                </span>}
+                <button type="button" className="pf-icon-btn pf-discover-refresh-btn" title="刷新社区精读"
+                  aria-label="刷新社区精读" disabled={catalogLoading || !catalog?.configured}
+                  onClick={() => void loadCommunityCatalog(true)}>
+                  <RefreshGlyph loading={catalogLoading} size={14} />
+                </button>
+              </div>
+            </div> : <div className="pf-discover-toolbar-controls">
               <GlassSelect label="榜单排序" options={SORT_OPTIONS} value={sort} onChange={setSort}
                 appearance="paper" className="pf-library-ghost" />
               {!remoteSearchQuery && !isVenueFeed && (
@@ -1350,10 +1539,10 @@ export function DiscoverCanvas({
                   <RefreshGlyph loading={refreshing || (loading && rawItems.length > 0)} size={14} />
                 </button>
               </div>
-            </div>
+            </div>}
           </div>
 
-          <div className="pf-discover-interests">
+          {!isCommunityFeed && <div className="pf-discover-interests">
             <span className="pf-discover-nav-label">关注</span>
             <div className="pf-discover-interest-wrap" role="group" aria-label="关注方向筛选">
               {interestOptions.map(({ key, word, saved }) => {
@@ -1406,9 +1595,9 @@ export function DiscoverCanvas({
                 </button>
               )}
             </div>
-          </div>
+          </div>}
 
-          {((activeInterest && !emptyInterestPage) || remoteSearchQuery) && (
+          {!isCommunityFeed && ((activeInterest && !emptyInterestPage) || remoteSearchQuery) && (
             <div className="pf-discover-filter-bar">
               {remoteSearchQuery && (
                 <span className="pf-discover-filter-note">
@@ -1427,17 +1616,23 @@ export function DiscoverCanvas({
                     className="pf-micro-action"
                     onClick={handleClearSearch}
                   >
-                    返回榜单
+                    返回{searchScope}
                   </button>
                 </div>
               )}
             </div>
           )}
 
-          {warningSources.length > 0 && (
+          {!isCommunityFeed && warningSources.length > 0 && (
             <div className="pf-discover-warning" role="status">
               <Info size={13} aria-hidden="true" />
               <span>部分源暂不可达（{warningSources.join("、")}），已展示其余榜单</span>
+            </div>
+          )}
+          {isCommunityFeed && communityImportError?.sourceUrl === communitySourceUrl && (
+            <div className="pf-discover-warning pf-discover-community-error" role="alert">
+              <AlertCircle size={14} aria-hidden="true" />
+              <span>社区精读导入失败 · {communityImportError.message}</span>
             </div>
           )}
         </header>
@@ -1445,9 +1640,10 @@ export function DiscoverCanvas({
         {/* Main Archival Index */}
         <div className="pf-discover-results">
         <AnimatePresence initial={false}>
-        {loading && rawItems.length === 0 ? (
+        {(isCommunityFeed ? !catalog : loading && rawItems.length === 0) ? (
           <DiscoverResults key="skeleton">
-          <div className="pf-discover-skeleton-list" aria-busy="true" aria-label="正在加载论文榜单">
+          <div className="pf-discover-skeleton-list" role="status" aria-busy="true"
+            aria-label={isCommunityFeed ? "正在读取社区书库" : "正在加载论文榜单"}>
             {[0, 1, 2, 3, 4].map((idx) => (
               <div key={idx} className="pf-discover-skeleton-row">
                 <div className="pf-discover-skel-meta" />
@@ -1459,7 +1655,35 @@ export function DiscoverCanvas({
           </div>
           </DiscoverResults>
         ) : <DiscoverResults key="results">
-        {error && rawItems.length === 0 ? (
+        {isCommunityFeed ? (
+          !communityReady ? <div className="pf-discover-empty">
+            {catalog?.configured ? <AlertCircle size={20} strokeWidth={1.6} aria-hidden="true" />
+              : <Library size={20} strokeWidth={1.6} aria-hidden="true" />}
+            <div className="pf-discover-empty-title" role="status">
+              {catalog?.configured ? "暂时无法连接社区书库" : "尚未连接社区精读库"}
+            </div>
+            <div className="pf-discover-empty-actions">
+              {catalog?.configured
+                ? <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" disabled={catalogLoading}
+                  onClick={() => void loadCommunityCatalog(true)}>{catalogLoading ? "正在重试…" : "重试"}</button>
+                : <button type="button" className="pf-btn pf-btn-soft pf-btn-xs" onClick={onOpenCommunitySettings}>前往设置</button>}
+            </div>
+          </div> : visibleCommunity.length === 0 ? <div className="pf-discover-empty">
+            <Compass size={20} strokeWidth={1.5} aria-hidden="true" />
+            <div className="pf-discover-empty-title" role="status">
+              {localQuery || selectedCommunityTag ? "没有匹配的社区精读" : "社区书库暂无论文"}
+            </div>
+          </div> : <ol className="pf-discover-list" ref={listRef} role="list" aria-label={headingTitle}>
+            {visibleCommunity.map(({ item, topics }, index) => {
+              const importedId = importedCommunityIds[item.slug];
+              return <CommunityDiscoverRow key={item.slug} item={item} index={index} title={rulerPapers[index]!.title}
+                topics={topics} sourceUrl={communitySourceUrl} pending={communityImports.has(item.slug)} onMove={moveToCard}
+                existing={paperIndices.byCanonicalKey.get(item.canonical_key) ?? findCommunityPaper(item, communityPaperIndex) ?? null}
+                importedId={importedId && !deletedPaperIds.has(importedId) ? importedId : undefined}
+                onImport={importCommunity} onOpenPaper={onOpenPaper} />;
+            })}
+          </ol>
+        ) : error && rawItems.length === 0 ? (
           <div className="pf-discover-empty">
             <AlertCircle size={20} strokeWidth={1.6} aria-hidden="true" />
             <div className="pf-discover-empty-title">暂时无法加载该榜单</div>
@@ -1528,7 +1752,7 @@ export function DiscoverCanvas({
                   className="pf-btn pf-btn-soft pf-btn-xs"
                   onClick={handleClearSearch}
                 >
-                  返回频道榜单
+                  返回{channel === "community" ? "社区精读" : "频道榜单"}
                 </button>
               )}
             </div>

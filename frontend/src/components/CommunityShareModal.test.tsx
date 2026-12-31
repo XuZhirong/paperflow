@@ -3,6 +3,7 @@ import { domAnimation, LazyMotion } from "motion/react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api, ApiError } from "../lib/api";
 import type { PaperSummary } from "../types/api";
 import type { CommunitySharePreview } from "../types/community";
 import { CommunityShareModal } from "./CommunityShareModal";
@@ -19,6 +20,8 @@ const devicePoll = "/api/community/github/device-poll";
 const prUrl = "https://github.com/example/library/pull/42";
 const expired = { detail: "GitHub 授权已过期，请重新连接 GitHub" };
 const result = () => Response.json({ pr_number: 42, pr_url: prUrl });
+const encode = (text: string) => new TextEncoder().encode(text);
+const frame = (event: object, ending = "\n\n") => `data: ${JSON.stringify(event)}${ending}`;
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
@@ -78,6 +81,7 @@ const credit = () => container.querySelector<HTMLInputElement>(".pf-share-credit
 const consent = () => container.querySelector<HTMLInputElement>(".pf-share-consent input");
 const primary = () => container.querySelector<HTMLButtonElement>("footer button")!;
 const alertText = () => container.querySelector('[role="alert"]')?.textContent;
+const progressbar = () => container.querySelector('[role="progressbar"]');
 const click = (element: HTMLElement) => act(async () => element.click());
 const payload = (anonymous: boolean, allowCustomGateway = false) => expect.objectContaining({
   method: "POST", body: JSON.stringify({ allow_custom_gateway: allowCustomGateway, anonymous }),
@@ -107,6 +111,88 @@ it("shares anonymously in one click and retains the editorial card after submiss
   expect(container.querySelector("footer a")?.getAttribute("href")).toBe(prUrl);
   expect(primary().textContent).toBe("完成");
   expect(document.activeElement).toBe(primary());
+});
+
+it("shows progress immediately and reads coalesced and split SSE events until the share completes", async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = vi.fn();
+  const response = new Response(new ReadableStream<Uint8Array>({ start: (controller) => { stream = controller; }, cancel }), {
+    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+  });
+  const fetch = mockRequests({ share: () => response });
+  await mount();
+  await click(primary());
+  expect(progressbar()?.getAttribute("aria-valuenow")).toBe("4");
+  expect(progressbar()?.getAttribute("aria-label")).toBe("正在打包正文、图表与 PDF…");
+  expect((fetch.mock.calls.find(([path]) => path === sharePath)?.[1].headers as Headers).get("Accept"))
+    .toBe("text/event-stream, application/json");
+
+  const exported = encode(frame({ type: "progress", phase: "export", label: "打包完成，准备上传…", progress: 0.24 }, "\r\n\r\n"));
+  await act(async () => {
+    stream.enqueue(exported.slice(0, 48));
+    stream.enqueue(exported.slice(48, -1));
+  });
+  expect(progressbar()?.getAttribute("aria-valuenow")).toBe("4");
+  await act(async () => stream.enqueue(exported.slice(-1)));
+  expect(progressbar()?.getAttribute("aria-valuenow")).toBe("24");
+  expect(progressbar()?.getAttribute("aria-label")).toBe("打包完成，准备上传…");
+
+  const uploading = frame({ type: "progress", phase: "upload", label: "正在上传 12/23 个文件", progress: 0.68,
+    uploaded_bytes: Math.round(12.4 * 1024 ** 2), total_bytes: Math.round(24.3 * 1024 ** 2), uploaded_files: 12, total_files: 23,
+  });
+  await act(async () => stream.enqueue(encode(": heartbeat\n\n" +
+    frame({ type: "progress", phase: "presign", label: "正在申请上传通道…", progress: 0.28 }) + uploading)));
+  expect(progressbar()?.getAttribute("aria-valuenow")).toBe("68");
+  expect(progressbar()?.getAttribute("aria-label")).toBe("正在上传 12/23 个文件");
+  expect(container.querySelector(".pf-share-progress")?.textContent).toContain("12.4 / 24.3 MB · 68%");
+
+  await act(async () => stream.enqueue(encode(frame({ type: "done", result: { pr_number: 42, pr_url: prUrl } }))));
+  expect(progressbar()).toBeNull();
+  expect(container.querySelector("footer a")?.getAttribute("href")).toBe(prUrl);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(response.body?.locked).toBe(false);
+});
+
+it("displays small uploads in KB and keeps non-finite progress out of the meter", async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  mockRequests({ share: () => new Response(new ReadableStream<Uint8Array>({ start: (controller) => { stream = controller; } }), {
+    headers: { "Content-Type": "text/event-stream" },
+  }) });
+  await mount();
+  await click(primary());
+  const event = { type: "progress", phase: "upload", label: "正在上传", uploaded_bytes: 7500, total_bytes: 16000, progress: 0.6 };
+  await act(async () => stream.enqueue(encode(frame(event))));
+  expect(container.querySelector(".pf-share-progress-metric")?.textContent).toBe("8 / 16 KB · 60%");
+  await act(async () => stream.enqueue(encode(frame(event).replace('"progress":0.6', '"progress":1e309'))));
+  expect(progressbar()?.getAttribute("aria-valuenow")).toBe("0");
+  expect(container.querySelector(".pf-share-progress-fill")?.getAttribute("style")).toContain("scaleX(0)");
+  await act(async () => stream.enqueue(encode(frame({ type: "done", result: { pr_number: 42, pr_url: prUrl } }))));
+});
+
+it.each([
+  [{ type: "error", status: 429, detail: "分享次数已达上限", code: "rate_limit" }, 429, "分享次数已达上限", "rate_limit"],
+  [{ type: "error", status: 502, detail: "无法上传文件" }, 502, "无法上传文件", undefined],
+  [{ type: "error" }, 502, "提交失败，请重试", undefined],
+  [{ type: "progress", phase: "upload", label: "正在上传", progress: 0.6 }, 502, "分享连接已中断，请重试", undefined],
+] as const)("propagates a streaming error or an incomplete stream as ApiError (case %#)", async (event, status, detail, code) => {
+  mockRequests({ share: () => new Response(frame(event), { headers: { "Content-Type": "text/event-stream" } }) });
+  await expect(api.shareCommunity(paper.id, { onProgress: vi.fn() })).rejects.toBeInstanceOf(ApiError);
+  await expect(api.shareCommunity(paper.id, { onProgress: vi.fn() })).rejects.toMatchObject({ status, detail, code });
+  await mount();
+  await click(primary());
+  expect(alertText()).toBe(detail);
+  expect(progressbar()).toBeNull();
+  expect(primary().disabled).toBe(false);
+});
+
+it("aborts the share on unmount", async () => {
+  const fetch = mockRequests({ share: () => new Response(new ReadableStream(), { headers: { "Content-Type": "text/event-stream" } }) });
+  await mount();
+  await click(primary());
+  const signal = fetch.mock.calls.find(([path]) => path === sharePath)?.[1].signal;
+  expect(signal?.aborted).toBe(false);
+  await act(async () => root.render(null));
+  expect(signal?.aborted).toBe(true);
 });
 
 it("preselects connected attribution and never requires consent for the official gateway", async () => {
@@ -226,9 +312,11 @@ it("aborts a device start before a late code can reopen the authorization bar", 
   const fetch = mockRequests({ start: () => new Promise((resolve) => { finishStart = resolve; }) });
   await mount();
   await click(credit()!);
+  expect(container.querySelector(".pf-share-auth [role=status]")?.textContent).toBe("正在连接 GitHub 获取授权码…");
   const signal = fetch.mock.calls.find(([path]) => path === deviceStart)?.[1].signal;
   await click(credit()!);
   expect(signal?.aborted).toBe(true);
+  expect(container.querySelector(".pf-share-auth")).toBeNull();
   expect(primary().disabled).toBe(false);
   await act(async () => finishStart(Response.json({
     verification_uri: "https://github.com/login/device", device_code: "late", user_code: "LATE-CODE",
@@ -236,14 +324,32 @@ it("aborts a device start before a late code can reopen the authorization bar", 
   expect(container.querySelector(".pf-share-auth")).toBeNull();
 });
 
-it("offers in-place reauthorization after an attributed share returns 401", async () => {
+it("replaces the instant auth indicator with the device code once it arrives", async () => {
+  let finishStart!: (response: Response) => void;
+  mockRequests({ start: () => new Promise((resolve) => { finishStart = resolve; }) });
+  await mount();
+  await click(credit()!);
+  expect(container.querySelector(".pf-share-auth-loading")?.textContent).toBe("正在连接 GitHub 获取授权码…");
+  expect(container.querySelector(".pf-share-auth code")).toBeNull();
+  await act(async () => finishStart(Response.json({
+    verification_uri: "https://github.com/login/device", device_code: "device-code", user_code: "ABCD-EFGH",
+    expires_in: 600, interval: 5,
+  })));
+  expect(container.querySelector(".pf-share-auth-loading")).toBeNull();
+  expect(container.querySelector(".pf-share-auth code")?.textContent).toBe("ABCD-EFGH");
+});
+
+it.each([false, true])("offers in-place reauthorization after an attributed 401 (streaming: %s)", async (streaming) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const fetch = mockRequests({
-    connected: true, share: () => Response.json(expired, { status: 401 }),
+    connected: true, share: () => streaming
+      ? new Response(frame({ type: "error", status: 401, ...expired }), { headers: { "Content-Type": "text/event-stream" } })
+      : Response.json(expired, { status: 401 }),
     poll: async () => Response.json({ status: "connected", connected: true, login: "new-alice" }),
   });
   await mount();
   await click(primary());
+  expect(progressbar()).toBeNull();
   expect(alertText()).toBe("GitHub 授权已失效，请重新授权或取消勾选匿名分享");
   expect(credit()?.checked).toBe(true);
   expect(primary().disabled).toBe(true);

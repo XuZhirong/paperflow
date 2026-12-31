@@ -892,6 +892,13 @@ export function App() {
   }, [resolvedTheme, palette]);
 
   useLayoutEffect(() => {
+    if (discoverChannel === "community" && !discoverRemoteSearchActive) {
+      setDiscoverPreviewItem(null);
+      setDiscoverCommunityHit(null);
+    }
+  }, [discoverChannel, discoverRemoteSearchActive]);
+
+  useLayoutEffect(() => {
     if (palette !== "adaptive") return;
     const root = document.documentElement;
     return () => {
@@ -2818,6 +2825,9 @@ export function App() {
               onRemoteSearchActiveChange={setDiscoverRemoteSearchActive}
               interactionPaused={anyModalOrLightboxOpen}
               papers={libraryPapers}
+              communitySourceUrl={settings.community_source_url ?? ""}
+              onCommunityImported={handleCommunityImported}
+              onOpenCommunitySettings={() => setSettingsModal({ open: true, tab: "settings", section: "community" })}
               processingByPaper={processing.library}
               justCompletedPaperIds={justCompletedPaperIds}
               importingKeys={discoverImportingKeys}
@@ -3109,11 +3119,9 @@ export function App() {
       {/* Add Paper Modal (N) */}
       {!publicMode && <BatchIngestModal
         open={ingestOpen}
-        papers={papers}
         checkCommunityEnabled={Boolean(settings.community_source_url)}
         onCommunityImported={handleCommunityImported}
         onClose={() => setIngestOpen(false)}
-        onOpenCommunitySettings={() => setSettingsModal({ open: true, tab: "settings", section: "community" })}
         onIngested={(items, tagsRequested) => handleIngestedBatch(items, { stayInLibrary: isHome && !isDiscover, tagsRequested })}
         onOpenPaper={(pid) => handleSelectPaper(pid)}
       />}

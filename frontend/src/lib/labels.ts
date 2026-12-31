@@ -64,6 +64,17 @@ export function displayTagLabel(tag: string): string {
   return TAG_DISPLAY_MAP.get(normalizePaperDomain(tag) ?? tag.trim().toLowerCase()) ?? tag;
 }
 
+const ORG_STOP_WORDS = new Set(["of", "the", "and", "for", "at", "in", "on", "de", "la", "van", "von"]);
+
+export function initialsMonogram(text: string, skipOrgStopWords = false): string {
+  const words = text.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").match(/[\p{L}\p{N}]+/gu) ?? [];
+  const significant = skipOrgStopWords ? words.filter((word) => !ORG_STOP_WORDS.has(word.toLowerCase())) : words;
+  const initials = significant.length >= 2 ? significant : words;
+  return (initials.length > 1
+    ? initials.slice(0, 2).map((word) => Array.from(word)[0]).join("")
+    : Array.from(initials[0] ?? "").slice(0, 2).join("")).toUpperCase();
+}
+
 export function displayDiscoverTitle(title: string): string {
   // Strip matched TeX delimiters. Unpaired, escaped and currency dollars stay in the title.
   return title.replace(/(?<![\\$])\$\$([^$\r\n]+)(?<!\\)\$\$(?!\$)|(?<![\\$])\$(?![$\s])([^$\r\n]*?[^$\\\s])\$(?![$\p{N}])/gu,

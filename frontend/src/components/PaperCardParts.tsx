@@ -1,10 +1,9 @@
 import { useState } from "react";
 import { isSafeOrgIconUrl } from "../lib/api";
 import { isAllowedPaperAssetUrl } from "../lib/assetUrl";
+import { initialsMonogram } from "../lib/labels";
 import { isGithubLogin, isPublicMode } from "../lib/runtime";
 import type { PaperSummary, ReadingStatus } from "../types/api";
-
-const ORG_STOP_WORDS = new Set(["of", "the", "for", "and", "in", "at", "de", "la", "van", "von"]);
 
 const standaloneSvgPaint = new Map<string, Promise<boolean>>();
 
@@ -44,13 +43,7 @@ export function PaperOrgMark({ paper }: { paper: PaperSummary }) {
   const iconUrl = paperOrgIconUrl(paper);
   const loaded = image?.url === iconUrl ? image?.loaded : undefined;
   const org = paper.primary_org?.trim() ?? "";
-  const words = (org || paper.title.trim() || paper.title_zh?.trim() || paper.input_raw)
-    .replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").match(/[\p{L}\p{N}]+/gu) ?? [];
-  const significantWords = org ? words.filter((word) => !ORG_STOP_WORDS.has(word.toLowerCase())) : words;
-  const initials = significantWords.length ? significantWords : words;
-  const monogram = (initials.length > 1
-    ? initials.slice(0, 2).map((word) => Array.from(word)[0]).join("")
-    : Array.from(initials[0] ?? "").slice(0, 2).join("")).toUpperCase();
+  const monogram = initialsMonogram(org || paper.title.trim() || paper.title_zh?.trim() || paper.input_raw, Boolean(org));
   return (
     <span className={`pf-library-org-mark${loaded ? " is-loaded" : ""}`} aria-hidden="true">
       {!loaded && <span>{monogram || "PF"}</span>}

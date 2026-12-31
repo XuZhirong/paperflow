@@ -1,10 +1,10 @@
-import { ArrowUpRight, CheckCircle2, Lock } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Loader2, Lock } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { communityVersion } from "../lib/community";
 import { normalizePublicSource } from "../lib/runtime";
 import type { PaperSummary } from "../types/api";
-import type { CommunityDeviceStart, CommunityGithubStatus, CommunitySharePreview, CommunityShareResult } from "../types/community";
+import type { CommunityDeviceStart, CommunityGithubStatus, CommunitySharePreview, CommunityShareProgress, CommunityShareResult } from "../types/community";
 import { CopyFeedbackButton } from "./CopyFeedbackButton";
 import { GithubIcon } from "./GithubIcon";
 import { GlassDialog } from "./GlassDialog";
@@ -13,6 +13,12 @@ import { PaperOrgMark } from "./PaperCardParts";
 
 const OFFICIAL_GATEWAY = "https://paperflow-api.nowlab.app";
 const DISCONNECTED = { connected: false, login: null, avatar_url: null, oauth_configured: true };
+const INITIAL_SHARE_PROGRESS: CommunityShareProgress = { phase: "export", label: "正在打包正文、图表与 PDF…", progress: 0.04 };
+const MEGABYTE = 1024 ** 2;
+
+function formatBytes(bytes: number, unit: "MB" | "KB"): string {
+  return unit === "MB" ? (bytes / MEGABYTE).toFixed(1) : String(Math.ceil(bytes / 1024));
+}
 
 function githubLink(raw: string): string | undefined {
   try {
@@ -42,7 +48,8 @@ function ShareCard({ paper, preview }: { paper: PaperSummary; preview?: Communit
   const byline = [institution, secondaryVenue, paper.year].filter(Boolean).join(" · ");
   const reference = paper.arxiv_id ? `arXiv ${paper.arxiv_id}` : paper.doi ? `DOI\u00a0${paper.doi}` : null;
   const bytes = preview?.estimated_size_bytes ?? 0;
-  const size = bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+  const unit = bytes >= MEGABYTE ? "MB" : "KB";
+  const size = `${formatBytes(bytes, unit)} ${unit}`;
   const { annotations, chats } = preview?.stripped_private_counts ?? { annotations: 0, chats: 0 };
   const stripped = [annotations ? `${annotations} 条笔记` : "", chats ? `${chats} 段对话` : ""].filter(Boolean).join(" · ");
   return <article className="pf-share-card">
@@ -75,6 +82,26 @@ function ShareCard({ paper, preview }: { paper: PaperSummary; preview?: Communit
   </article>;
 }
 
+function ShareProgress({ progress }: { progress: CommunityShareProgress }) {
+  const { phase, label, uploaded_bytes = 0, total_bytes = 0 } = progress;
+  const fraction = Number.isFinite(progress.progress) ? Math.min(1, Math.max(0, progress.progress)) : 0;
+  const pct = Math.round(fraction * 100);
+  const unit = total_bytes >= MEGABYTE ? "MB" : "KB";
+  const volume = phase === "upload" && total_bytes > 0
+    ? `${formatBytes(uploaded_bytes, unit)} / ${formatBytes(total_bytes, unit)} ${unit} · ` : "";
+
+  return <div className="pf-share-progress">
+    <div className="pf-share-progress-meta">
+      <span className="pf-share-progress-label">{label}</span>
+      <span className="pf-share-progress-metric">{volume}{pct}%</span>
+    </div>
+    <div className="pf-share-progress-track" role="progressbar" aria-label={label}
+      aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+      <div className="pf-share-progress-fill" style={{ transform: `scaleX(${fraction})` }} />
+    </div>
+  </div>;
+}
+
 export function CommunityShareModal({ paper, gateway, onClose }: {
   paper: PaperSummary;
   gateway?: string;
@@ -85,7 +112,7 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
   const [attribution, setAttribution] = useState<boolean>();
   const [device, setDevice] = useState<CommunityDeviceStart>();
   const [submission, setSubmission] = useState<CommunityShareResult>();
-  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<CommunityShareProgress>();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [copyError, setCopyError] = useState(false);
@@ -93,10 +120,12 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
   const [attempt, retry] = useState(0);
   const deviceRequest = useRef<AbortController | null>(null);
   const devicePolling = useRef<AbortController | null>(null);
+  const shareRequest = useRef<AbortController | null>(null);
   const doneButton = useRef<HTMLButtonElement>(null);
   const validGateway = normalizePublicSource(gateway);
   const customGateway = Boolean(validGateway && validGateway !== OFFICIAL_GATEWAY);
   const useGithub = attribution ?? Boolean(github?.connected);
+  const busy = progress !== undefined;
 
   useEffect(() => {
     let active = true;
@@ -118,7 +147,10 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
     return () => { active = false; };
   }, []);
 
-  useEffect(() => () => deviceRequest.current?.abort(), []);
+  useEffect(() => () => {
+    deviceRequest.current?.abort();
+    shareRequest.current?.abort();
+  }, []);
   useEffect(() => { setConsent(false); }, [validGateway]);
   useEffect(() => { if (submission) doneButton.current?.focus(); }, [submission]);
 
@@ -204,11 +236,22 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
   }
 
   async function share() {
+    if (shareRequest.current) return;
+    const controller = new AbortController();
+    shareRequest.current = controller;
+    const { signal } = controller;
     setError("");
-    setBusy(true);
+    setProgress(INITIAL_SHARE_PROGRESS);
     try {
-      setSubmission(await api.shareCommunity(paper.id, { allowCustomGateway: customGateway && consent, anonymous: !useGithub }));
+      const result = await api.shareCommunity(paper.id, {
+        allowCustomGateway: customGateway && consent,
+        anonymous: !useGithub,
+        signal,
+        onProgress: (event) => { if (!signal.aborted) setProgress(event); },
+      });
+      if (!signal.aborted) setSubmission(result);
     } catch (err) {
+      if (signal.aborted) return;
       if (useGithub && err instanceof ApiError && err.status === 401) {
         const configured = github?.oauth_configured !== false;
         setAttribution(configured);
@@ -222,7 +265,8 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
         setError(err instanceof Error ? err.message : "提交失败，请重试");
       }
     } finally {
-      setBusy(false);
+      shareRequest.current = null;
+      if (!signal.aborted) setProgress(undefined);
     }
   }
 
@@ -245,22 +289,28 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
     {!preview && error
       ? <ChromeButton type="button" className="pf-btn pf-btn-soft pf-share-cta"
         onClick={() => { setError(""); retry(attempt + 1); }}>重试</ChromeButton>
-      : <ChromeButton type="button" className="pf-btn pf-btn-primary pf-share-cta"
+      : <button type="button" className="pf-btn pf-btn-primary pf-share-cta"
         disabled={busy || !github || !eligible || awaitingGithub || (customGateway && !consent)}
-        onClick={() => void share()}>{busy ? "正在提交…" : "分享到社区"}</ChromeButton>}
+        onClick={() => void share()}>{busy ? "正在提交…" : "分享到社区"}</button>}
   </>;
 
   return <GlassDialog title="分享到社区" className="pf-share-modal" footerClassName="pf-share-foot"
     close={() => { cancelAuthorization(); onClose(); }} busy={busy} footer={footer}>
     <ShareCard paper={paper} preview={preview} />
+    {progress && <ShareProgress progress={progress} />}
     {submission ? <p role="status" className="pf-share-success">
       <CheckCircle2 size={15} />已提交至社区审核，通过自动质检后上线
     </p> : <>
       {!preview && !error && <p role="status">正在读取分享预览…</p>}
       {preview && !preview.eligible && <p>{preview.reason || "这篇论文暂不可分享。"}</p>}
       {preview?.eligible && !validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
-      {awaitingGithub && starting && <p role="status" className="pf-share-auth-note">正在获取 GitHub 授权码…</p>}
-      {awaitingGithub && device && verificationLink && <div className="pf-share-auth">
+      {awaitingGithub && starting && <div className="pf-share-auth">
+        <p role="status" className="pf-share-auth-loading">
+          <Loader2 size={14} className="pf-spin" aria-hidden="true" />
+          <span>正在连接 GitHub 获取授权码…</span>
+        </p>
+      </div>}
+      {awaitingGithub && !starting && device && verificationLink && <div className="pf-share-auth">
         <div className="pf-share-auth-controls">
           <code>{device.user_code}</code>
           <CopyFeedbackButton className="pf-btn pf-btn-xs pf-btn-ghost" text={device.user_code}

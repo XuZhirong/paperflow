@@ -1,7 +1,7 @@
 import { publicDataSource, type PaperFilters } from "./publicDataSource";
 import type {
   CommunityCatalogResponse, CommunityCheckItem, CommunityDevicePoll, CommunityDeviceStart, CommunityGithubStatus,
-  CommunityImportResult, CommunitySharePreview, CommunityShareResult, NotesBackup, NotesImportResult,
+  CommunityImportResult, CommunitySharePreview, CommunityShareProgress, CommunityShareResult, NotesBackup, NotesImportResult,
 } from "../types/community";
 import { isPublicMode, isSafeHttpUrl } from "./runtime";
 export { isSafeHttpUrl } from "./runtime";
@@ -23,12 +23,12 @@ import type {
   Collection,
   CollectionCreate,
   DiagramResponse,
-  DiscoverChannel,
   DiscoverCommunitySubsource,
   DiscoverEnrichInputItem,
   DiscoverEnrichmentData,
   DiscoverEnrichRequest,
   DiscoverEnrichResponse,
+  DiscoverFeedChannel,
   DiscoverFeedResponse,
   DiscoverImportRequest,
   DiscoverImportResponse,
@@ -100,12 +100,15 @@ async function request<T>(
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: unknown;
     formData?: FormData;
+    accept?: string;
     signal?: AbortSignal;
+    parseResponse?: (response: Response) => Promise<T>;
   } = {},
 ): Promise<T> {
   if (isPublicMode()) throw new ApiError(405, "公开书库不提供此操作");
   const method = options.method ?? "GET";
   const headers = new Headers();
+  if (options.accept) headers.set("Accept", options.accept);
 
   if (method !== "GET" && inMemoryClientToken) {
     headers.set("X-PF-Token", inMemoryClientToken);
@@ -172,7 +175,61 @@ async function request<T>(
   if (res.status === 204) {
     return undefined as T;
   }
+  if (options.parseResponse) return options.parseResponse(res);
   return (await res.json()) as T;
+}
+
+interface CommunityShareOptions {
+  allowCustomGateway?: boolean;
+  anonymous?: boolean;
+  onProgress?: (event: CommunityShareProgress) => void;
+  signal?: AbortSignal;
+}
+
+type CommunityShareEvent =
+  | ({ type: "progress" } & CommunityShareProgress)
+  | { type: "done"; result: CommunityShareResult }
+  | { type: "error"; status?: number; detail?: string; code?: string };
+
+async function readCommunityShare(response: Response, options?: CommunityShareOptions): Promise<CommunityShareResult> {
+  const contentType = response.headers.get("Content-Type")?.toLowerCase();
+  if (!contentType?.includes("text/event-stream") || !response.body) return response.json();
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const eventSeparator = /\r?\n\r?\n/;
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      options?.signal?.throwIfAborted();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let separator: RegExpExecArray | null;
+      while ((separator = eventSeparator.exec(buffer))) {
+        const frame = buffer.slice(0, separator.index);
+        buffer = buffer.slice(separator.index + separator[0].length);
+        const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+          .map((line) => line.replace(/^data: ?/, "")).join("\n");
+        if (!data) continue;
+
+        const event = JSON.parse(data) as CommunityShareEvent;
+        if (event.type === "done") return event.result;
+        if (event.type === "error") throw new ApiError(event.status ?? 502, event.detail || "提交失败，请重试", event.code);
+        if (event.type === "progress") {
+          const { type, ...progress } = event;
+          options?.onProgress?.(progress);
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError || options?.signal?.aborted) throw err;
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  throw new ApiError(502, "分享连接已中断，请重试");
 }
 
 function qs(params: Record<string, string | number | boolean | null | undefined>): string {
@@ -410,7 +467,7 @@ export const api = {
   // Discover Plaza (`发现`)
   getDiscoverFeed: (
     params: {
-      channel: DiscoverChannel;
+      channel: DiscoverFeedChannel;
       subsource?: DiscoverCommunitySubsource;
       window?: DiscoverWindow;
       venue?: DiscoverVenue;
@@ -473,7 +530,8 @@ export const api = {
     }),
 
   // Local community and portable backups
-  getCommunityCatalog: () => request<CommunityCatalogResponse>("/api/community/catalog"),
+  getCommunityCatalog: (refresh = false) =>
+    request<CommunityCatalogResponse>(`/api/community/catalog${qs({ refresh: refresh || undefined })}`),
   checkCommunity: (inputs: string[], signal?: AbortSignal) =>
     request<{ items: CommunityCheckItem[] }>("/api/community/check", { method: "POST", body: { inputs }, signal }),
   importCommunity: (slug: string, upgrade = false) =>
@@ -487,14 +545,19 @@ export const api = {
     request<CommunityGithubStatus>("/api/community/github/disconnect", { method: "DELETE" }),
   previewCommunityShare: (paperId: string) =>
     request<CommunitySharePreview>(`/api/papers/${encodeURIComponent(paperId)}/community-preview`, { method: "POST" }),
-  shareCommunity: (paperId: string, options?: { allowCustomGateway?: boolean; anonymous?: boolean } | boolean) =>
-    request<CommunityShareResult>(`/api/papers/${encodeURIComponent(paperId)}/community-share`, {
+  shareCommunity: (paperId: string, options?: CommunityShareOptions | boolean) => {
+    const config = typeof options === "boolean" ? { allowCustomGateway: options } : options;
+    return request<CommunityShareResult>(`/api/papers/${encodeURIComponent(paperId)}/community-share`, {
       method: "POST",
+      accept: config?.onProgress ? "text/event-stream, application/json" : undefined,
+      signal: config?.signal,
       body: {
-        allow_custom_gateway: typeof options === "boolean" ? options : options?.allowCustomGateway ?? false,
-        anonymous: typeof options === "object" ? options.anonymous ?? false : false,
+        allow_custom_gateway: config?.allowCustomGateway ?? false,
+        anonymous: config?.anonymous ?? false,
       },
-    }),
+      parseResponse: (response) => readCommunityShare(response, config),
+    });
+  },
   importLibraryNotes: (backup: NotesBackup) =>
     request<NotesImportResult>("/api/library/import-notes", { method: "POST", body: backup }),
 

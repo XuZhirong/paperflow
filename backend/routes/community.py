@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+from anyio import CancelScope, create_task_group
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, model_validator
+from starlette.types import Receive, Scope, Send
 
 from ..community.bundle import (
     BundleLimitError,
@@ -35,6 +41,7 @@ from ..community.share import (
     GatewayApprovalRequired,
     GatewayAuthExpired,
     GatewayRateLimited,
+    ProgressCallback,
     ShareResult,
     SubmissionIneligible,
     check_gateway,
@@ -46,6 +53,7 @@ from ..config import get_paper_dir
 from ..db import Database
 
 router = APIRouter(prefix="/api", tags=["community"])
+logger = logging.getLogger(__name__)
 CheckInput = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
 
 
@@ -277,10 +285,71 @@ def _rejected_submission(reason: str) -> JSONResponse:
     return JSONResponse(status_code=409, content={"eligible": False, "reason": reason, "detail": reason})
 
 
+class _ShareStreamingResponse(StreamingResponse):
+    def __init__(self, events: AsyncGenerator[str, None]) -> None:
+        super().__init__(
+            events, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self._events = events
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Watch for disconnects even when the export is silent between writes.
+        async with aclosing(self._events), create_task_group() as group:
+            async def cancel_on_disconnect() -> None:
+                await self.listen_for_disconnect(receive)
+                group.cancel_scope.cancel()
+
+            group.start_soon(cancel_on_disconnect)
+            try:
+                await self.stream_response(send)
+            except OSError:
+                # ASGI servers may also signal a closed connection during send().
+                pass
+            finally:
+                group.cancel_scope.cancel()
+
+
+async def _share_events(
+    submit: Callable[[ProgressCallback], Awaitable[ShareResult]],
+) -> AsyncGenerator[str, None]:
+    events = asyncio.Queue[dict[str, Any] | None]()
+
+    def on_progress(event: dict[str, Any]) -> None:
+        events.put_nowait({"type": "progress", **event})
+
+    async def run() -> ShareResult:
+        try:
+            return await submit(on_progress)
+        finally:
+            events.put_nowait(None)
+
+    task = asyncio.create_task(run())
+    try:
+        while (event := await events.get()) is not None:
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        try:
+            result = await task
+        except SubmissionIneligible as exc:
+            event = {"type": "error", "status": 409, "detail": str(exc)}
+        except HTTPException as exc:
+            event = {"type": "error", "status": exc.status_code, "detail": exc.detail}
+        except Exception:
+            logger.exception("Unexpected community share failure")
+            event = {"type": "error", "status": 500, "detail": "提交失败，请重试"}
+        else:
+            event = {"type": "done", "result": result.model_dump()}
+        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    finally:
+        task.cancel()
+        with CancelScope(shield=True):
+            await asyncio.gather(task, return_exceptions=True)
+
+
 @router.post("/papers/{paper_id}/community-share", response_model=ShareResult)
 async def community_share(
     paper_id: str, request: Request, payload: ShareRequest | None = None,
-) -> ShareResult | JSONResponse:
+) -> ShareResult | JSONResponse | StreamingResponse:
     db = _db(request)
     paper = await db.get_paper(paper_id)
     if paper is None:
@@ -298,41 +367,51 @@ async def community_share(
     except CommunityError as exc:
         raise HTTPException(409, str(exc)) from None
 
-    try:
-        if payload and payload.anonymous:
-            return await share_paper(
-                db, paper_id, settings.community_gateway_url, credential=None, allow_custom_gateway=allow_custom,
-            )
-        github = _github(request)
-        if github.credential() is None:
-            raise HTTPException(401, "未连接 GitHub")
-        credential = await github.valid_credential()
-        if credential is None:
-            raise HTTPException(401, "GitHub 授权已过期，请重新连接 GitHub")
-        retried = False
-        while True:
-            try:
+    async def submit(on_progress: ProgressCallback | None = None) -> ShareResult:
+        try:
+            if payload and payload.anonymous:
                 return await share_paper(
-                    db, paper_id, settings.community_gateway_url, credential, allow_custom_gateway=allow_custom,
+                    db, paper_id, settings.community_gateway_url, credential=None,
+                    allow_custom_gateway=allow_custom, on_progress=on_progress,
                 )
-            except GatewayAuthExpired:
-                token = credential.token.get_secret_value()
-                if not retried:
-                    refreshed = await github.refresh(force=True, expected_token=token)
-                    if refreshed is not None:
-                        credential = refreshed
-                        retried = True
-                        continue
-                await github.invalidate(expected_token=token)
-                raise HTTPException(401, "GitHub 授权已过期或已失效，请重新连接 GitHub") from None
-    except GatewayAnonymousDisabled as exc:
-        raise HTTPException(403, str(exc)) from None
-    except GatewayRateLimited as exc:
-        raise HTTPException(429, str(exc)) from None
+            github = _github(request)
+            if github.credential() is None:
+                raise HTTPException(401, "未连接 GitHub")
+            credential = await github.valid_credential()
+            if credential is None:
+                raise HTTPException(401, "GitHub 授权已过期，请重新连接 GitHub")
+            retried = False
+            while True:
+                try:
+                    return await share_paper(
+                        db, paper_id, settings.community_gateway_url, credential,
+                        allow_custom_gateway=allow_custom, on_progress=on_progress,
+                    )
+                except GatewayAuthExpired:
+                    token = credential.token.get_secret_value()
+                    if not retried:
+                        refreshed = await github.refresh(force=True, expected_token=token)
+                        if refreshed is not None:
+                            credential = refreshed
+                            retried = True
+                            continue
+                    await github.invalidate(expected_token=token)
+                    raise HTTPException(401, "GitHub 授权已过期或已失效，请重新连接 GitHub") from None
+        except GatewayAnonymousDisabled as exc:
+            raise HTTPException(403, str(exc)) from None
+        except GatewayRateLimited as exc:
+            raise HTTPException(429, str(exc)) from None
+        except SubmissionIneligible:
+            raise
+        except BundleLimitError as exc:
+            raise HTTPException(413, str(exc)) from None
+        except (CommunityError, OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(exc, CommunityError) else "Could not prepare the community submission"
+            raise HTTPException(502, detail) from None
+
+    if "text/event-stream" in request.headers.get("accept", "").lower():
+        return _ShareStreamingResponse(_share_events(submit))
+    try:
+        return await submit()
     except SubmissionIneligible as exc:
         return _rejected_submission(str(exc))
-    except BundleLimitError as exc:
-        raise HTTPException(413, str(exc)) from None
-    except (CommunityError, OSError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, CommunityError) else "Could not prepare the community submission"
-        raise HTTPException(502, detail) from None

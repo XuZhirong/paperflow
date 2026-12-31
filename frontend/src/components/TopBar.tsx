@@ -192,6 +192,8 @@ export function TopBar({
   const isPdf = Boolean(showReaderModes && viewMode === "pdf");
   const showChapter = showReaderModes && scrolled && chapterLabel && (!canToggleToc || !tocDocked || !tocOpen);
   const brandLabel = homeTab === "discover" ? "PaperFlow，返回发现顶部" : "PaperFlow，返回书库顶部";
+  const communityDiscover = home?.tab === "discover" && home.channel === "community" && !home.remoteSearchActive;
+
   return (
     <header data-public={publicMode || undefined} className={`pf-topbar ${home ? "is-home" : "is-reader"}${primary ? " is-processing" : ""}${scrolled ? " scrolled" : ""}${isPdf ? " has-pdf" : ""}${homeTab === "discover" ? " is-discover" : ""}`}>
       <div className="pf-topbar-left pf-reading-island">
@@ -261,9 +263,9 @@ export function TopBar({
                   options={DISCOVER_CHANNELS} onChange={home.onChannelChange}
                   appearance="paper" align="left" className="pf-island-context" />}
               <button type="button" className="pf-home-island-search" onClick={home.onSearch}
-                aria-label={home.tab === "discover" ? "筛选榜单或全网检索" : publicMode ? "搜索书库" : "搜索或全局提问"} aria-keyshortcuts="Meta+K Control+K">
+                aria-label={home.tab === "discover" ? (communityDiscover ? "筛选社区精读或全网检索" : "筛选榜单或全网检索") : publicMode ? "搜索书库" : "搜索或全局提问"} aria-keyshortcuts="Meta+K Control+K">
                 <Search size={14} aria-hidden="true" />
-                <span>{home.tab === "discover" ? "筛选榜单或全网搜 arXiv…" : publicMode ? "搜索书库…" : "搜索、问 AI 或粘贴链接…"}</span>
+                <span>{home.tab === "discover" ? (communityDiscover ? "筛选社区精读或全网搜…" : "筛选榜单或全网搜 arXiv…") : publicMode ? "搜索书库…" : "搜索、问 AI 或粘贴链接…"}</span>
                 <kbd className="pf-command-hint" aria-hidden="true">⌘K</kbd>
               </button>
             </div>

@@ -8,9 +8,15 @@ import hashlib
 import json
 import re
 import tempfile
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import aclosing
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from inspect import isawaitable
 from itertools import count
 from pathlib import Path
+from threading import Event
+from time import monotonic
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -29,6 +35,8 @@ _STAGING = re.compile(r"(?:_anon|[a-z0-9]+(?:-[a-z0-9]+)*)/[a-f0-9]{8}-[a-f0-9]{
 _CHALLENGE = re.compile(r"[0-9]{1,15}\.([0-9]{2})\.[a-f0-9]{32}\.[a-f0-9]{64}")
 _ANONYMOUS_DISABLED = "anonymous submissions are disabled"
 _ANONYMOUS_IP_LIMIT = "daily anonymous IP submission limit reached"
+
+type ProgressCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
 class GatewayApprovalRequired(CommunityError):
@@ -150,12 +158,12 @@ def _gateway_error(response: security.SafeFetchResult, *, attributed: bool) -> C
 
 
 async def _gateway_request(
-    gateway: str, route: str, *, headers: dict[str, str], data: dict | None = None,
+    client: httpx.AsyncClient, gateway: str, route: str, *, headers: dict[str, str], data: dict | None = None,
 ) -> bytes:
     try:
         response = await security.safe_fetch(
             f"{gateway}/api/submit/{route}", method="GET" if data is None else "POST", json_body=data,
-            headers={"Accept": "application/json", **headers}, max_redirects=0,
+            client=client, headers={"Accept": "application/json", **headers}, max_redirects=0,
             strict_public=True, max_bytes=512 * 1024,
         )
     except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, ValueError):
@@ -165,20 +173,22 @@ async def _gateway_request(
     return response.content
 
 
-def _solve_pow(challenge: str, difficulty: int) -> str:
+def _solve_pow(challenge: str, difficulty: int, stop: Event) -> str:
     whole_bytes, remaining_bits = divmod(difficulty, 8)
     zero_prefix = bytes(whole_bytes)
     limit = 1 << (8 - remaining_bits)
     prefix = f"{challenge}:".encode("ascii")
     for nonce in count():
+        if nonce % 4096 == 0 and stop.is_set():
+            raise asyncio.CancelledError
         solution = str(nonce)
         digest = hashlib.sha256(prefix + solution.encode("ascii")).digest()
         if digest.startswith(zero_prefix) and digest[whole_bytes] < limit:
             return solution
 
 
-async def _anonymous_proof(gateway: str) -> dict[str, str]:
-    raw = await _gateway_request(gateway, "challenge", headers={})
+async def _anonymous_proof(client: httpx.AsyncClient, gateway: str) -> dict[str, str]:
+    raw = await _gateway_request(client, gateway, "challenge", headers={})
     try:
         proof = _Challenge.model_validate_json(raw)
     except ValidationError:
@@ -186,10 +196,12 @@ async def _anonymous_proof(gateway: str) -> dict[str, str]:
     match = _CHALLENGE.fullmatch(proof.challenge)
     if not match or int(match[1]) != proof.difficulty:
         raise CommunityError("社区网关返回了无效的匿名分享挑战")
-    return {
-        "challenge": proof.challenge,
-        "solution": await asyncio.to_thread(_solve_pow, proof.challenge, proof.difficulty),
-    }
+    stop = Event()
+    try:
+        solution = await asyncio.to_thread(_solve_pow, proof.challenge, proof.difficulty, stop)
+    finally:
+        stop.set()
+    return {"challenge": proof.challenge, "solution": solution}
 
 
 def _upload_headers(upload: _Upload, spec: BundleFile) -> dict[str, str]:
@@ -212,84 +224,140 @@ def _upload_headers(upload: _Upload, spec: BundleFile) -> dict[str, str]:
     return headers
 
 
-async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
+async def _emit_progress(callback: ProgressCallback | None, **event: Any) -> None:
+    if callback is not None:
+        result = callback(event)
+        if isawaitable(result):
+            await result
+
+
+class _UploadProgress:
+    def __init__(self, callback: ProgressCallback, files: list[BundleFile]) -> None:
+        self.callback = callback
+        self.total_bytes = sum(file.size for file in files)
+        self.total_files = len(files)
+        self.uploaded_bytes = 0
+        self.uploaded_files = 0
+        self.last_update = 0.0
+
+    async def emit(self) -> None:
+        self.last_update = monotonic()
+        fraction = self.uploaded_bytes / self.total_bytes if self.total_bytes else 1.0
+        await _emit_progress(
+            self.callback, phase="upload", label=f"正在上传 {self.uploaded_files}/{self.total_files} 个文件",
+            progress=0.30 + 0.62 * fraction,
+            uploaded_bytes=self.uploaded_bytes, total_bytes=self.total_bytes,
+            uploaded_files=self.uploaded_files, total_files=self.total_files,
+        )
+
+    async def add_bytes(self, size: int) -> None:
+        self.uploaded_bytes += size
+        if monotonic() - self.last_update >= 0.1:
+            await self.emit()
+
+    async def file_uploaded(self) -> None:
+        self.uploaded_files += 1
+        await self.emit()
+
+
+async def _file_chunks(path: Path, progress: _UploadProgress | None) -> AsyncIterator[bytes]:
     with path.open("rb") as stream:
         while chunk := await asyncio.to_thread(stream.read, 256 * 1024):
+            if progress is not None:
+                await progress.add_bytes(len(chunk))
             yield chunk
 
 
-async def _put_file(upload: _Upload, headers: dict[str, str], output: Path, limit: asyncio.Semaphore) -> None:
-    async with limit:
+async def _put_file(
+    client: httpx.AsyncClient, upload: _Upload, headers: dict[str, str],
+    output: Path, limit: asyncio.Semaphore, progress: _UploadProgress | None,
+) -> None:
+    async with limit, aclosing(_file_chunks(output / upload.path, progress)) as chunks:
         try:
             response = await security.safe_fetch(
-                upload.url, method="PUT", headers=headers, upload=_file_chunks(output / upload.path),
+                upload.url, client=client, method="PUT", headers=headers, upload=chunks,
                 max_redirects=0, strict_public=True, timeout=180, max_bytes=64 * 1024,
             )
         except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, ValueError):
             raise CommunityError("Community upload failed") from None
         if not 200 <= response.status_code < 300:
             raise CommunityError(f"Community upload returned HTTP {response.status_code}")
+        if progress is not None:
+            await progress.file_uploaded()
 
 
 async def share_paper(
     db: Database, paper_id: str, gateway: str, credential: Credential | None = None, *, allow_custom_gateway: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> ShareResult:
     gateway = check_gateway(gateway, allow_custom_gateway)
     headers = {"Authorization": f"Bearer {credential.token.get_secret_value()}"} if credential else {}
-    with tempfile.TemporaryDirectory(prefix="paperflow-share-") as tmp:
-        output = Path(tmp)
-        export = await export_paper_bundle(db, paper_id, output, contributor=credential.login if credential else None)
-        bundle = export.bundle
-        # Recheck the exact snapshot being uploaded in case it changed after preflight.
-        if reason := _quality_issue(bundle.paper, bundle.blocks):
-            raise SubmissionIneligible(reason)
-        data = {
-            "canonical_key": bundle.canonical_key, "slug": bundle.slug, "files": export.manifest["files"],
-        }
-        if credential is None:
-            data["pow"] = await _anonymous_proof(gateway)
-        raw = await _gateway_request(gateway, "presign", headers=headers, data=data)
-        try:
-            presign = _Presign.model_validate_json(raw)
-        except ValidationError:
-            raise CommunityError("Invalid gateway upload response") from None
-        if not _STAGING.fullmatch(presign.staging_id):
-            raise CommunityError("Gateway returned an invalid staging ID")
-        if credential is None:
-            if presign.github_login is not None or not presign.staging_id.startswith("_anon/") or not presign.submission_token:
-                raise CommunityError("Gateway returned an invalid anonymous submission identity")
-            headers = {"X-Submission-Token": presign.submission_token}
-        elif (
-            presign.github_login is None or presign.github_login.casefold() != credential.login.casefold()
-            or not presign.staging_id.startswith(f"{credential.login.lower()}/")
-        ):
-            raise CommunityError("Gateway upload identity does not match GitHub login")
-        specs = {file.path: file for file in export.files}
-        if len(presign.uploads) != len(specs) or {upload.path for upload in presign.uploads} != specs.keys():
-            raise CommunityError("Gateway upload URLs do not match the bundle")
-        requests = [(upload, _upload_headers(upload, specs[upload.path])) for upload in presign.uploads]
-        limit = asyncio.Semaphore(4)
-        # All upload tasks must settle before the temporary files are removed.
-        uploads = await asyncio.gather(
-            *(_put_file(upload, headers, output, limit) for upload, headers in requests), return_exceptions=True,
-        )
-        for result in uploads:
-            if isinstance(result, BaseException):
-                raise result
-        raw = await _gateway_request(gateway, "pr", headers=headers, data={
-            "staging_id": presign.staging_id, "manifest": {**export.manifest, "staging_id": presign.staging_id},
-        })
-        try:
-            pr = _PullRequest.model_validate_json(raw)
-        except ValidationError:
-            raise CommunityError("Invalid gateway pull request response") from None
-        parsed = ShareResult(**pr.model_dump(), slug=bundle.slug, revision=bundle.revision)
-        branch = f"submit/{bundle.slug}-{bundle.revision}"
-        if (
-            not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", parsed.pr_url)
-            or parsed.branch not in {branch, f"{branch}-{presign.staging_id[-12:]}"}
-            or parsed.pr_url.rsplit("/", 1)[1] != str(parsed.pr_number)
-        ):
-            raise CommunityError("Gateway pull request does not match the uploaded bundle")
-        await db.set_community_pr_url(paper_id, parsed.pr_url)
-        return parsed
+    # Pool connections across gateway and R2 calls while keeping each request cookie-free.
+    async with httpx.AsyncClient(
+        follow_redirects=False, timeout=httpx.Timeout(180), trust_env=False,
+        limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),
+    ) as client:
+        with tempfile.TemporaryDirectory(prefix="paperflow-share-") as tmp:
+            output = Path(tmp)
+            await _emit_progress(on_progress, phase="export", label="正在打包正文、图表与 PDF…", progress=0.08)
+            export = await export_paper_bundle(db, paper_id, output, contributor=credential.login if credential else None)
+            await _emit_progress(on_progress, phase="export", label="打包完成，准备上传…", progress=0.24)
+            bundle = export.bundle
+            # Recheck the exact snapshot being uploaded in case it changed after preflight.
+            if reason := _quality_issue(bundle.paper, bundle.blocks):
+                raise SubmissionIneligible(reason)
+            data = {
+                "canonical_key": bundle.canonical_key, "slug": bundle.slug, "files": export.manifest["files"],
+            }
+            await _emit_progress(on_progress, phase="presign", label="正在申请上传通道…", progress=0.28)
+            if credential is None:
+                data["pow"] = await _anonymous_proof(client, gateway)
+            raw = await _gateway_request(client, gateway, "presign", headers=headers, data=data)
+            try:
+                presign = _Presign.model_validate_json(raw)
+            except ValidationError:
+                raise CommunityError("Invalid gateway upload response") from None
+            if not _STAGING.fullmatch(presign.staging_id):
+                raise CommunityError("Gateway returned an invalid staging ID")
+            if credential is None:
+                if presign.github_login is not None or not presign.staging_id.startswith("_anon/") or not presign.submission_token:
+                    raise CommunityError("Gateway returned an invalid anonymous submission identity")
+                headers = {"X-Submission-Token": presign.submission_token}
+            elif (
+                presign.github_login is None or presign.github_login.casefold() != credential.login.casefold()
+                or not presign.staging_id.startswith(f"{credential.login.lower()}/")
+            ):
+                raise CommunityError("Gateway upload identity does not match GitHub login")
+            specs = {file.path: file for file in export.files}
+            if len(presign.uploads) != len(specs) or {upload.path for upload in presign.uploads} != specs.keys():
+                raise CommunityError("Gateway upload URLs do not match the bundle")
+            requests = [(upload, _upload_headers(upload, specs[upload.path])) for upload in presign.uploads]
+            progress = _UploadProgress(on_progress, export.files) if on_progress is not None else None
+            if progress is not None:
+                await progress.emit()
+            limit = asyncio.Semaphore(8)
+            try:
+                async with asyncio.TaskGroup() as uploads:
+                    for upload, upload_headers in requests:
+                        uploads.create_task(_put_file(client, upload, upload_headers, output, limit, progress))
+            except* Exception as errors:
+                raise errors.exceptions[0] from None
+            await _emit_progress(on_progress, phase="pr", label="正在创建社区审核 PR…", progress=0.96)
+            raw = await _gateway_request(client, gateway, "pr", headers=headers, data={
+                "staging_id": presign.staging_id, "manifest": {**export.manifest, "staging_id": presign.staging_id},
+            })
+            try:
+                pr = _PullRequest.model_validate_json(raw)
+            except ValidationError:
+                raise CommunityError("Invalid gateway pull request response") from None
+            parsed = ShareResult(**pr.model_dump(), slug=bundle.slug, revision=bundle.revision)
+            branch = f"submit/{bundle.slug}-{bundle.revision}"
+            if (
+                not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", parsed.pr_url)
+                or parsed.branch not in {branch, f"{branch}-{presign.staging_id[-12:]}"}
+                or parsed.pr_url.rsplit("/", 1)[1] != str(parsed.pr_number)
+            ):
+                raise CommunityError("Gateway pull request does not match the uploaded bundle")
+            await db.set_community_pr_url(paper_id, parsed.pr_url)
+            return parsed

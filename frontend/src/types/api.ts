@@ -895,7 +895,8 @@ export interface PaperLayoutHints {
 // Discover Plaza (`发现`)
 // ---------------------------------------------------------------------------
 
-export type DiscoverChannel = "all" | "hf" | "alphaxiv" | "venue" | "hn";
+export type DiscoverFeedChannel = "all" | "hf" | "alphaxiv" | "venue" | "hn";
+export type DiscoverChannel = DiscoverFeedChannel | "community";
 export type DiscoverWindow = "1d" | "7d" | "30d";
 export type DiscoverVenue =
   | "ICLR" | "NeurIPS" | "ICML" | "ACL" | "CVPR" | "EMNLP" | "AAAI" | "COLM"
@@ -960,7 +961,7 @@ export interface DiscoverVenueOption {
 }
 
 export interface DiscoverFeedResponse {
-  channel: DiscoverChannel;
+  channel: DiscoverFeedChannel;
   items: DiscoverPaperItem[];
   total_count?: number;
   all_count?: number;

@@ -1,8 +1,6 @@
 import { useCommunityHits } from "../hooks/useCommunityHits";
 import type { CommunityImported } from "../lib/community";
-import { CommunityCatalogBrowser } from "./CommunityCatalogBrowser";
 import { CommunityHitPrompt } from "./CommunityHitPrompt";
-import { SegmentedControl } from "./SegmentedControl";
 import { AnimatePresence, m } from "motion/react";
 import { useNativeDialog } from "../hooks/useNativeDialog";
 import { viewVariants, usePrefersReducedMotion } from "../lib/motion";
@@ -21,13 +19,11 @@ import {
 import { useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { api, PAPER_INGEST_LIMIT } from "../lib/api";
 import { isExistingIngest } from "../lib/paperOmni";
-import type { PaperIngestResultItem, PaperSummary } from "../types/api";
+import type { PaperIngestResultItem } from "../types/api";
 
 interface BatchIngestModalProps {
   open: boolean;
   onClose: () => void;
-  onOpenCommunitySettings: () => void;
-  papers: readonly PaperSummary[];
   checkCommunityEnabled: boolean;
   onCommunityImported: CommunityImported;
   onIngested: (items: PaperIngestResultItem[], tagsRequested: boolean) => Promise<void>;
@@ -59,31 +55,19 @@ function failedImport(input: string, err: unknown): PaperIngestResultItem {
   };
 }
 
-export function BatchIngestModal({ open, onOpenCommunitySettings, ...props }: BatchIngestModalProps) {
-  const openSettingsAfterExit = useRef(false);
-  return <AnimatePresence onExitComplete={() => {
-    if (openSettingsAfterExit.current) {
-      openSettingsAfterExit.current = false;
-      onOpenCommunitySettings();
-    }
-  }}>
-    {open && <BatchIngestDialog {...props} onOpenCommunitySettings={() => {
-      openSettingsAfterExit.current = true;
-      props.onClose();
-    }} />}
+export function BatchIngestModal({ open, ...props }: BatchIngestModalProps) {
+  return <AnimatePresence>
+    {open && <BatchIngestDialog {...props} />}
   </AnimatePresence>;
 }
 
 function BatchIngestDialog({
   onClose,
-  onOpenCommunitySettings,
   onIngested,
   onOpenPaper,
-  papers,
   checkCommunityEnabled,
   onCommunityImported,
 }: Omit<BatchIngestModalProps, "open">) {
-  const [tab, setTab] = useState<"links" | "community">("links");
   const [parseInputs, setParseInputs] = useState<string[]>([]);
   const [rawLines, setRawLines] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -108,7 +92,7 @@ function BatchIngestDialog({
   ].filter(Boolean).join(" · ");
   const total = inputs.length + files.length;
   const overLimit = total > PAPER_INGEST_LIMIT;
-  const community = useCommunityHits(inputs, checkCommunityEnabled && !overLimit && !forceRetranslate && tab === "links");
+  const community = useCommunityHits(inputs, checkCommunityEnabled && !overLimit && !forceRetranslate);
   const hits = community.items.filter((item) => item.status === "community_hit" && item.slug && !parseInputs.includes(item.input));
   const canSubmit = !submitting && Boolean(count) && !overLimit && !community.checking;
   const dismiss = () => {
@@ -126,7 +110,7 @@ function BatchIngestDialog({
   }, [rawLines]);
 
   const addPdfFiles = (list: FileList | null) => {
-    if (tab !== "links" || !list?.length || submittingRef.current) return;
+    if (!list?.length || submittingRef.current) return;
     const next = Array.from(list).filter(
       (file) => file.type === "application/pdf" || /\.pdf$/i.test(file.name),
     );
@@ -216,23 +200,23 @@ function BatchIngestDialog({
         }
       }}
       onDragEnter={(event) => {
-        if (tab !== "links" || !isFileDrag(event)) return;
+        if (!isFileDrag(event)) return;
         event.preventDefault();
         dragDepth.current += 1;
         if (!submitting) setDragging(true);
       }}
       onDragOver={(event) => {
-        if (tab !== "links" || !isFileDrag(event)) return;
+        if (!isFileDrag(event)) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = submitting ? "none" : "copy";
       }}
       onDragLeave={(event) => {
-        if (tab !== "links" || !isFileDrag(event)) return;
+        if (!isFileDrag(event)) return;
         dragDepth.current = Math.max(0, dragDepth.current - 1);
         if (!dragDepth.current) setDragging(false);
       }}
       onDrop={(event) => {
-        if (tab !== "links" || !isFileDrag(event)) return;
+        if (!isFileDrag(event)) return;
         event.preventDefault();
         dragDepth.current = 0;
         setDragging(false);
@@ -249,15 +233,7 @@ function BatchIngestDialog({
         </button>
       </header>
 
-      <div className="pf-community-import-tabs">
-        <SegmentedControl id="community-import-tab" label="导入来源" value={tab} onChange={setTab}
-          options={[{ value: "links", label: "链接 / PDF", disabled: submitting },
-            { value: "community", label: "社区精读库", disabled: submitting }]} />
-      </div>
-      {tab === "community" ? <div className="pf-modal-body pf-community-fields">
-        <CommunityCatalogBrowser papers={papers} onImported={onCommunityImported} onOpenCommunitySettings={onOpenCommunitySettings}
-          onOpenPaper={(paperId) => { onOpenPaper(paperId); dismiss(); }} />
-      </div> : <form ref={formRef} className="pf-import-form" onSubmit={handleSubmit} aria-busy={submitting}>
+      <form ref={formRef} className="pf-import-form" onSubmit={handleSubmit} aria-busy={submitting}>
         <div className="pf-modal-body pf-import-body">
           <div className="pf-import-composer">
             <label htmlFor="pf-ingest-lines">论文链接或 PDF</label>
@@ -391,9 +367,9 @@ function BatchIngestDialog({
             )}
           </button>
         </footer>
-      </form>}
+      </form>
 
-      <div className={`pf-import-drop${tab === "links" && dragging ? " is-active" : ""}`} aria-hidden="true">
+      <div className={`pf-import-drop${dragging ? " is-active" : ""}`} aria-hidden="true">
         <span className="pf-import-drop-icon"><FileUp size={24} strokeWidth={1.7} /></span>
         松开以添加 PDF 论文
       </div>

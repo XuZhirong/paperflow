@@ -77,6 +77,8 @@ it("applies the focal accent, refreshes Home after retranslation and tagging, an
   };
   const getDiscoverFeed = vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(discoverFeed);
   const searchDiscover = vi.spyOn(api, "searchDiscover").mockResolvedValue(discoverFeed);
+  const getCommunityCatalog = vi.spyOn(api, "getCommunityCatalog")
+    .mockResolvedValue({ configured: false, reachable: false, items: [], error: null });
   const ingest = vi.spyOn(api, "ingestPapers").mockResolvedValue({ items: [{
     input_raw: "2601.12345", paper_id: "newer", job_id: null, deduplicated: false, status: "queued", error: null,
   }] });
@@ -312,6 +314,16 @@ it("applies the focal accent, refreshes Home after retranslation and tagging, an
     expect(discover.querySelector('.pf-discover-channel-btn[aria-current="page"]')?.textContent).toBe("alphaXiv");
     expect(getDiscoverFeed).toHaveBeenLastCalledWith(expect.objectContaining({ channel: "alphaxiv" }), expect.any(AbortSignal));
     expect(discover.querySelector<HTMLInputElement>(".pf-discover-search-input")?.value).toBe("");
+    getDiscoverFeed.mockClear();
+    await act(async () => {
+      discover.scrollTop = 180;
+      discover.dispatchEvent(new Event("scroll"));
+    });
+    await selectOption("发现频道：alphaXiv", "社区精读");
+    expect(discover.querySelector('.pf-discover-channel-btn[aria-current="page"]')?.textContent).toBe("社区精读");
+    expect(getCommunityCatalog).toHaveBeenCalledExactlyOnceWith(false);
+    expect(getDiscoverFeed).not.toHaveBeenCalled();
+    expect(discover.textContent).toContain("尚未连接社区精读库");
     await click('[aria-label="PaperFlow，返回发现顶部"]');
     expect(host.querySelector("#home-tab-discover")?.getAttribute("aria-selected")).toBe("true");
     await click("#home-tab-library");

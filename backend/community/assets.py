@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import re
 import shutil
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -231,7 +233,7 @@ def _transcode(source: Path, destination: Path) -> None:
             raise CommunityError("Community image exceeds the pixel limit")
         converted = image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB")
         converted.save(destination, format="WEBP", quality=88)
-        if converted.width * converted.height <= 1_000_000:
+        if converted.width * converted.height <= 100_000:
             buffer = io.BytesIO()
             converted.save(buffer, format="WEBP", lossless=True)
             if buffer.tell() < destination.stat().st_size:
@@ -244,13 +246,13 @@ class ExportAssets:
         self._source = paper_dir / "assets"
         self._output = output
         self._mapped: dict[str, str | None] = {}
-        self._used: set[str] = set()
+        self._sources: dict[str, Path] = {}
         self._used_folded: set[str] = set()
         self.raw_bytes = 0
 
     @property
     def paths(self) -> list[str]:
-        return sorted(self._used)
+        return sorted(self._sources)
 
     def rewrite_inline_text(self, text: str) -> str:
         """Rewrite display text using assets already registered by structured references."""
@@ -273,10 +275,10 @@ class ExportAssets:
         else:
             return None
         if path not in self._mapped:
-            self._mapped[path] = self._copy(path)
+            self._mapped[path] = self._register(path)
         return self._mapped[path]
 
-    def _copy(self, path: str) -> str | None:
+    def _register(self, path: str) -> str | None:
         try:
             asset_path(path, local=True)
         except CommunityError:
@@ -294,8 +296,28 @@ class ExportAssets:
         while target.casefold() in self._used_folded:
             target = f"{stem}-{counter}{output_suffix}"
             counter += 1
-        destination = self._output / asset_path(target)
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        self._sources[asset_path(target)] = source
+        self._used_folded.add(target.casefold())
+        return target
+
+    def materialize(self) -> None:
+        if not self._sources:
+            return
+        (self._output / "assets").mkdir(parents=True, exist_ok=True)
+        Image.init()
+        with ThreadPoolExecutor(max_workers=min(6, len(self._sources), os.cpu_count() or 4)) as executor:
+            # Observe errors in registration order even when jobs finish out of order.
+            self.raw_bytes = sum(executor.map(self._write, self._sources.items()))
+
+    def _write(self, asset: tuple[str, Path]) -> int:
+        target, source = asset
+        # The source may have changed since the HTML registered its path.
+        if not source.resolve().is_relative_to(self._source.absolute()):
+            raise CommunityError("Community asset path changed during export")
+        if source.stat().st_size > MAX_FILE_BYTES:
+            raise BundleLimitError("Community image exceeds 150 MB")
+        destination = self._output / target
+        suffix = source.suffix.lower()
         if suffix == ".svg":
             destination.write_bytes(sanitize_svg(source.read_bytes()))
         elif suffix in {".png", ".ico"}:
@@ -303,17 +325,17 @@ class ExportAssets:
         else:
             shutil.copyfile(source, destination)
             validate_asset_file(destination, target)
-        self._used.add(target)
-        self._used_folded.add(target.casefold())
-        self.raw_bytes += source.stat().st_size
-        return target
+        return source.stat().st_size
 
 
 def pdf_page_count(path: Path) -> int:
-    with PYMUPDF_LOCK, pymupdf.open(path) as document:
-        if not document.is_pdf or document.needs_pass or document.page_count <= 0:
-            raise CommunityError("Invalid community PDF")
-        return document.page_count
+    try:
+        with PYMUPDF_LOCK, pymupdf.open(path) as document:
+            if document.is_pdf and not document.needs_pass and (pages := document.page_count) > 0:
+                return pages
+    except (RuntimeError, pymupdf.mupdf.FzErrorBase) as exc:
+        raise CommunityError("Invalid community PDF") from exc
+    raise CommunityError("Invalid community PDF")
 
 
 def optimize_pdf(source: Path, destination: Path) -> None:
@@ -327,7 +349,7 @@ def optimize_pdf(source: Path, destination: Path) -> None:
             with PYMUPDF_LOCK, pymupdf.open(destination) as optimized:
                 if not optimized.is_repaired and optimized.page_count == pages:
                     return
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, pymupdf.mupdf.FzErrorBase):
         destination.unlink(missing_ok=True)
     if source.stat().st_size > MAX_FILE_BYTES:
         raise BundleLimitError("Community PDF exceeds 150 MB after optimization")

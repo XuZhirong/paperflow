@@ -199,7 +199,7 @@ def _build_export(
     version = numeric_version(paper["arxiv_version"] or (arxiv[1] if arxiv else None))
     paper["arxiv_version"] = f"v{version}" if arxiv and version else None
 
-    files: list[BundleFile] = []
+    pdf_paths: list[str] = []
     raw_size = 0
     for variant in ("origin", "dual"):
         name = f"{variant}.pdf"
@@ -208,7 +208,7 @@ def _build_export(
         if source:
             raw_size += source.stat().st_size
             optimize_pdf(source, output / name)
-            files.append(_describe_file(output, name))
+            pdf_paths.append(name)
     modes = [mode for mode in paper["available_modes"] if (
         mode == "html" or mode == "pdf_origin" and paper["has_origin_pdf"]
         or mode == "pdf_babeldoc" and paper["has_dual_pdf"]
@@ -261,7 +261,8 @@ def _build_export(
                 placeholder["latex"] = scrub_text(placeholder["latex"])
         public_blocks.append(PortableBlock.model_validate(block))
 
-    files.extend(_describe_file(output, path) for path in assets.paths)
+    assets.materialize()
+    files = [_describe_file(output, path) for path in (*pdf_paths, *assets.paths)]
     raw_size += assets.raw_bytes
     payload = {
         "schema_version": SCHEMA_VERSION,

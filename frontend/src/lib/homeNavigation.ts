@@ -17,4 +17,5 @@ export const DISCOVER_CHANNELS = [
   { value: "alphaxiv", label: "alphaXiv" },
   { value: "venue", label: "顶会精选" },
   { value: "hn", label: "社区热议" },
+  { value: "community", label: "社区精读" },
 ] as const;
