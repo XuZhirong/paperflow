@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import {
-  advanceSpring, clamp, createSpring, FAN_MEDIA, FAN_SCROLL_EPSILON_PX, FAN_SCROLL_OMEGA, FAN_STEP,
+  advanceSpring, clamp, createSpring, FAN_MEDIA, FAN_SCROLL_EPSILON_PX, FAN_SCROLL_OMEGA, FAN_SLOT_GAP, FAN_STEP,
   fanFooterReveal, fanPose, FOCAL_GAP, HOVER_INTENT_MS,
   recedingCardReveal, smoothstep, STICKY_TOP, TUCKED_SPINE_STEP,
 } from "../lib/libraryFan";
@@ -9,8 +9,9 @@ const HOVER_LEAVE_MS = 120;
 const HOVER_SCALE = 1.006;
 const FIRST_CARD_PEEK = 2;
 const VIEWPORT_OVERSCAN = 160;
+const PREWARM_LOOKAHEAD = 6;
 const SCROLL_IDLE_MS = 120;
-const MIN_VISIBLE_TILT = 0.1;
+const MIN_VISIBLE_TILT = 0.01;
 
 const FAN_CARD = "[data-fan-card]";
 const FAN_SPINE = "[data-fan-spine]";
@@ -33,6 +34,7 @@ interface OverlapFanOptions {
   paused?: boolean;
   releaseAtEnd?: boolean;
   fanStep?: number;
+  variableCardHeight?: boolean;
 }
 
 function scrollBehavior(instant = false): ScrollBehavior {
@@ -42,7 +44,7 @@ function scrollBehavior(instant = false): ScrollBehavior {
 export function useOverlapFan({
   canvasRef, listRef, paperOrder, viewKey, onFocalSettled, onFocalScrollChange,
   active = true, scrollToTopRequest = 0, paused, releaseAtEnd,
-  fanStep = FAN_STEP,
+  fanStep = FAN_STEP, variableCardHeight = false,
 }: OverlapFanOptions) {
   const navigation = useRef<{ moveTo: (index: number, instant?: boolean) => void; clearHover: () => void } | null>(null);
   const focal = useRef(0);
@@ -100,7 +102,7 @@ export function useOverlapFan({
         summary: card.querySelector<HTMLElement>("[data-fan-summary]"),
         colophon: card.querySelector<HTMLElement>("[data-fan-colophon]"),
         filament: card.querySelector<HTMLElement>("[data-fan-filament]"),
-        part: createSpring(), lift: createSpring(), hidden: false, tucked: false, parted: false,
+        height: 0, part: createSpring(), lift: createSpring(), hidden: false, tucked: false, parted: false, prewarmed: false,
       }];
     });
     const indices = new Map(slots.map(({ card }, index) => [card, index]));
@@ -112,7 +114,7 @@ export function useOverlapFan({
     let enabled = false;
     let listTop = 0;
     let listBottom = 0;
-    let height = 0;
+    let slotHeight = 0;
     let viewportHeight = 0;
     let railCenter = 0;
     let stride = 1;
@@ -120,6 +122,7 @@ export function useOverlapFan({
     let rawFront = 0;
     let frame: number | null = null;
     let previousTime: number | null = null;
+    let scheduledTime: number | null = null;
     let intentTimer: number | undefined;
     let leaveTimer: number | undefined;
     let intentOrigin: { x: number; y: number } | null = null;
@@ -178,7 +181,19 @@ export function useOverlapFan({
     }
 
     function schedule() {
-      if (enabled && frame === null) frame = requestAnimationFrame(tick);
+      if (enabled && frame === null) {
+        if (previousTime === null && scheduledTime === null) scheduledTime = performance.now();
+        frame = requestAnimationFrame(tick);
+      }
+    }
+
+    function prewarmImages(entry: typeof slots[number]) {
+      if (entry.prewarmed) return;
+      entry.prewarmed = true;
+      for (const img of entry.card.querySelectorAll<HTMLImageElement>("img")) {
+        if (img.loading === "lazy") img.loading = "eager";
+        if (typeof img.decode === "function") void img.decode().catch(() => undefined);
+      }
     }
 
     function hideRailLink(railLink: HTMLButtonElement, focusTarget: HTMLElement) {
@@ -215,32 +230,43 @@ export function useOverlapFan({
     }
 
     function paintFooter(entry: typeof slots[number], visibleEdge: number, isFocal: boolean) {
-      const opacity = fanFooterReveal(visibleEdge, height, isFocal);
+      const opacity = fanFooterReveal(visibleEdge, entry.height, isFocal);
       writeOpacity(entry.colophon, opacity);
       writeOpacity(entry.filament, opacity);
     }
 
     function paintFan(dt: number) {
       let moving = advanceSpring(front, rawFront, dt, FAN_SCROLL_OMEGA, FAN_SCROLL_EPSILON_PX / stride);
+      const clampedFront = clamp(front.value, 0, lastIndex);
+      if (clampedFront !== front.value) {
+        front.value = clampedFront;
+        front.velocity = 0;
+        moving ||= front.value !== rawFront;
+      }
       const dock = Math.max(STICKY_TOP, listTop - scrollTop);
-      const anchor = releaseAtEnd ? Math.min(dock, listBottom - scrollTop - height) : dock;
-      const passing = Math.floor(front.value);
+      const anchor = releaseAtEnd ? Math.min(dock, listBottom - scrollTop - slotHeight) : dock;
+      const passing = clamp(Math.floor(front.value), 0, lastIndex);
+      // Slot height controls scroll distance. The rendered sheets determine the visible gaps.
+      const passingHeight = slots[passing]!.height;
+      const nextHeight = slots[passing + 1]?.height ?? passingHeight;
+      const stackHeight = passingHeight + (nextHeight - passingHeight) * (front.value - passing);
       let focalIndex = passing;
       let focalExposure = 0;
       const frontEdges: { index: number; edge: number }[] = [];
       const partAfter = hovered > passing ? hovered : Infinity;
-      const partOffset = Math.max(0, height * HOVER_SCALE + FOCAL_GAP - fanStep
+      const partOffset = Math.max(0, (slots[partAfter]?.height ?? stackHeight) * HOVER_SCALE + FOCAL_GAP - fanStep
         - FIRST_CARD_PEEK * (2 + smoothstep(1, 2, partAfter - front.value)));
 
       let nextVisualTop = Infinity;
+      let lastVisibleIndex = passing;
       for (let index = lastIndex; index >= 0; index -= 1) {
         const entry = slots[index]!;
-        const { slot, card, railLink, focusTarget, body, actions, byline, orgMark, provenance, summary, part, lift } = entry;
+        const { slot, card, railLink, focusTarget, body, actions, byline, orgMark, provenance, summary, part, lift, height } = entry;
         const distance = index - front.value;
         const partTarget = index > partAfter ? partOffset : 0;
         // Beyond the folded spines and lower viewport, the pose cannot affect a visible card.
         const canCullBelow = distance > 1; // Keep the next card in the Tab order on short screens.
-        const flatTop = anchor + height + FOCAL_GAP + (distance - 1) * fanStep;
+        const flatTop = anchor + stackHeight + FOCAL_GAP + (distance - 1) * fanStep;
         if (distance <= -4 || (canCullBelow && flatTop - 6 * HOVER_SCALE > viewportHeight + VIEWPORT_OVERSCAN)) {
           setHidden(entry, true);
           part.value = partTarget;
@@ -249,7 +275,7 @@ export function useOverlapFan({
           if (canCullBelow) nextVisualTop = flatTop + partTarget;
           continue;
         }
-        const pose = fanPose(distance, height, fanStep);
+        const pose = fanPose(distance, stackHeight, fanStep);
         const lifted = hovered === index && (index > passing || pose.fold >= 0.85);
         const parting = advanceSpring(part, partTarget, dt, 15, 0.08);
         const lifting = advanceSpring(lift, lifted ? 1 : 0, dt, 15, 0.001);
@@ -258,7 +284,10 @@ export function useOverlapFan({
         const tuckedPeek = Math.min(10, clearance * (1 - Math.exp(-clearance / 10)));
         const openPeek = FIRST_CARD_PEEK + (6 - FIRST_CARD_PEEK) * smoothstep(1, 2, distance);
         const peek = openPeek + (tuckedPeek - openPeek) * pose.fold;
-        const visualTop = anchor + pose.y + part.value - peek * lift.value;
+        // All slots occupy grid-area 1/1 and share the same CSS sticky frame (`anchor`),
+        // so `dy` never counter-translates the compositor's scroll offset.
+        const dy = pose.y + part.value - peek * lift.value;
+        const visualTop = anchor + dy;
         const hidden = canCullBelow && visualTop > viewportHeight + VIEWPORT_OVERSCAN;
         setHidden(entry, hidden);
         moving ||= parting || lifting;
@@ -266,11 +295,8 @@ export function useOverlapFan({
           nextVisualTop = visualTop;
           continue;
         }
+        if (index > lastVisibleIndex) lastVisibleIndex = index;
 
-        // Correct the transform for the position at which CSS sticky releases each slot.
-        const limit = listBottom - scrollTop - (index === lastIndex ? height : stride);
-        const stickyLayoutTop = Math.min(limit, Math.max(STICKY_TOP, listTop + index * stride - scrollTop));
-        const dy = visualTop - stickyLayoutTop;
         const unfold = lift.value * (1 - pose.fold);
         const scale = pose.scale + (HOVER_SCALE - pose.scale) * unfold;
         const tilt = pose.tilt * (1 - unfold);
@@ -299,14 +325,16 @@ export function useOverlapFan({
         writeOpacity(card, pose.opacity);
         // Keep the byline centered on the exposed strip in the scaled card's coordinates.
         const spineCenter = Math.min(visibleEdge, TUCKED_SPINE_STEP / scale) / 2;
-        writeStyle(byline, "transform", spine ? `translateY(${((spineCenter - railCenter) * spine).toFixed(2)}px)` : "");
+        const bylineShift = spine ? Math.round((spineCenter - railCenter) * spine * 4) / 4 : 0;
+        writeStyle(byline, "transform", spine ? `translateY(${bylineShift.toFixed(2)}px)` : "");
         writeStyle(orgMark, "transform", spine ? `scale(${(1 - 0.18 * spine).toFixed(4)})` : "");
         writeOpacity(provenance, Math.max(0, 1 - 2 * spine));
         writeOpacity(railLink, spine, 0);
         writeStyle(railLink, "transform", spine ? `translateY(${(3 * (1 - spine)).toFixed(2)}px)` : "");
         writeOpacity(body, bodyOpacity);
         writeOpacity(actions, bodyOpacity);
-        writeOpacity(summary, smoothstep(fanStep + 12, height - 38, visibleEdge));
+        const summaryEnd = Math.min(height, Math.max(fanStep + 24, height - 38));
+        writeOpacity(summary, smoothstep(Math.min(fanStep + 12, summaryEnd - 12), summaryEnd, visibleEdge));
         if (entry.tucked !== tucked) {
           entry.tucked = tucked;
           slot.toggleAttribute("data-tucked", tucked);
@@ -321,6 +349,10 @@ export function useOverlapFan({
           slot.toggleAttribute("data-parted", parted);
         }
       }
+      const prewarmEnd = Math.min(lastIndex, lastVisibleIndex + PREWARM_LOOKAHEAD);
+      for (let index = Math.max(0, passing); index <= prewarmEnd; index += 1) {
+        prewarmImages(slots[index]!);
+      }
       for (const { index, edge } of frontEdges) {
         paintFooter(slots[index]!, edge, index === focalIndex);
       }
@@ -332,8 +364,11 @@ export function useOverlapFan({
 
     function tick(now: number) {
       frame = null;
-      const dt = previousTime === null ? 1 / 60 : Math.max(0, (now - previousTime) / 1000);
+      const dt = previousTime === null
+        ? (scheduledTime === null ? 1 / 60 : clamp((now - scheduledTime) / 1000, 1 / 240, 1 / 60))
+        : Math.max(0, (now - previousTime) / 1000);
       previousTime = now;
+      scheduledTime = null;
       if (paintFan(dt)) schedule();
       else {
         previousTime = null;
@@ -479,12 +514,26 @@ export function useOverlapFan({
         const railStyle = getComputedStyle(slots[0]!.byline.parentElement!);
         railCenter = (Number.parseFloat(cardStyle.borderTopWidth) || 0) +
           (Number.parseFloat(cardStyle.paddingTop) || 0) + (Number.parseFloat(railStyle.minHeight) || 0) / 2;
-        height = slot.offsetHeight;
-        stride = Math.max(1, height + (Number.parseFloat(getComputedStyle(slot).marginBlockEnd) || 0));
+        slotHeight = slot.offsetHeight;
+        const slotGap = Number.parseFloat(getComputedStyle(slot).marginBlockEnd) || FAN_SLOT_GAP;
+        stride = Math.max(1, slotHeight + slotGap);
+        for (const entry of slots) {
+          entry.height = variableCardHeight ? entry.card.offsetHeight || slotHeight : slotHeight;
+        }
         viewportHeight = canvas!.clientHeight;
         const viewportSize = `${viewportHeight}px`;
         if (canvas!.style.getPropertyValue("--pf-fan-viewport-height") !== viewportSize) {
           canvas!.style.setProperty("--pf-fan-viewport-height", viewportSize);
+        }
+        const runwaySize = `${lastIndex * stride + slotHeight}px`;
+        if (list!.style.getPropertyValue("--pf-fan-runway") !== runwaySize) {
+          list!.style.setProperty("--pf-fan-runway", runwaySize);
+        }
+        const lastOverflow = variableCardHeight ? Math.max(0, slots[lastIndex]!.height - slotHeight) : 0;
+        const overflowSize = lastOverflow > 0 ? `${lastOverflow}px` : "";
+        if (canvas!.style.getPropertyValue("--pf-fan-last-overflow") !== overflowSize) {
+          if (overflowSize) canvas!.style.setProperty("--pf-fan-last-overflow", overflowSize);
+          else canvas!.style.removeProperty("--pf-fan-last-overflow");
         }
         listBottom = listTop + list!.offsetHeight;
         rawFront = readFront();
@@ -498,6 +547,7 @@ export function useOverlapFan({
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
       previousTime = null;
+      scheduledTime = null;
       stopWaitingForScroll();
       settledFocal = undefined;
       cancelIntent();
@@ -506,7 +556,9 @@ export function useOverlapFan({
       hovered = -1;
       requested.current = null;
       list!.removeAttribute("data-fan");
+      list!.style.removeProperty("--pf-fan-runway");
       canvas!.style.removeProperty("--pf-fan-viewport-height");
+      canvas!.style.removeProperty("--pf-fan-last-overflow");
       focalSlot?.removeAttribute("data-focal");
       focalSlot = null;
       for (const [element, properties] of styles) {
@@ -554,7 +606,25 @@ export function useOverlapFan({
       }
     }
 
-    function onResize() {
+    function onResize(entries?: ResizeObserverEntry[]) {
+      if (enabled && entries?.length && variableCardHeight) {
+        let changed = false;
+        for (const entry of entries) {
+          const target = entry.target;
+          if (target === canvas || target === list || target === canvas!.firstElementChild) {
+            changed = true;
+            break;
+          }
+          const idx = target instanceof HTMLElement ? indices.get(target) : undefined;
+          const rawBlock = entry.borderBoxSize?.[0]?.blockSize;
+          const nextH = rawBlock !== undefined ? Math.round(rawBlock) : (target as HTMLElement).offsetHeight;
+          if (idx !== undefined && nextH && Math.abs(slots[idx]!.height - nextH) > 0.5) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return;
+      }
       measure();
       onScroll();
     }
@@ -572,6 +642,9 @@ export function useOverlapFan({
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
     observer?.observe(canvas);
     observer?.observe(list);
+    if (observer && variableCardHeight) {
+      for (const { card } of slots) observer.observe(card);
+    }
     // Filter and metadata rows above the list can change its offset without resizing the list.
     if (canvas.firstElementChild) observer?.observe(canvas.firstElementChild);
     return () => {
@@ -596,7 +669,7 @@ export function useOverlapFan({
       list.removeEventListener("focusin", onFocus);
       navigation.current = null;
     };
-  }, [active, canvasRef, fanStep, listRef, onFocalScrollChange, onFocalSettled, paperOrder, releaseAtEnd, viewKey]);
+  }, [active, canvasRef, fanStep, listRef, onFocalScrollChange, onFocalSettled, paperOrder, releaseAtEnd, variableCardHeight, viewKey]);
 
   useLayoutEffect(() => {
     if (previousTopRequest.current === scrollToTopRequest) return;

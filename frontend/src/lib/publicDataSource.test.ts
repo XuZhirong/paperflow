@@ -105,13 +105,13 @@ it("loads a one-paper preview from the real Worker index shape with a single sig
 });
 
 it.each([
-  { catalogHandle: "chiron-xu", expectedHandle: "chiron-xu" },
-  { catalogHandle: undefined, expectedHandle: "XuZhirong" },
+  { catalogHandle: "bob", expectedHandle: "bob" },
+  { catalogHandle: undefined, expectedHandle: "alice" },
 ])("lists $expectedHandle after loading a bundle when catalog contributor is $catalogHandle", async ({ catalogHandle, expectedHandle }) => {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     if (url === `${data}/catalog.json`) return response({ papers: [{ ...edition, contributor: catalogHandle }] });
     if (url === `${base}/bundle.json`) {
-      return response({ ...bundle, contributor: { ...bundle.contributor, github_login: "XuZhirong" } });
+      return response({ ...bundle, contributor: { ...bundle.contributor, github_login: "alice" } });
     }
     throw new Error(`Unexpected fetch ${url}`);
   }));

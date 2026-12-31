@@ -142,7 +142,7 @@ describe("PaperOrgMark", () => {
 
   it.each([
     { file: "favicon.ico", width: 16, height: 16, loaded: false },
-    { file: "favicon.ico", width: 24, height: 24, loaded: false },
+    { file: "favicon.ico", width: 24, height: 24, loaded: true },
     { file: "favicon.ico", width: 32, height: 32, loaded: true },
     { file: "favicon.ico", width: 16, height: 32, loaded: false },
     { file: "emblem.SVG?v=1", width: 16, height: 16, loaded: true },
@@ -758,15 +758,38 @@ describe("HomeLibraryCanvas", () => {
     expect(onFocalScrollChange.mock.calls).toEqual([[true]]);
     expect(host.querySelector(".pf-library-list")?.hasAttribute("data-fan-scrolling")).toBe(true);
 
-    time(350);
+    time(650);
     expect(focalId()).toBe(papers[5]!.id);
     expect(onFocalPaperChange).toHaveBeenCalledExactlyOnceWith(papers[5]);
     expect(onFocalScrollChange.mock.calls).toEqual([[true], [false]]);
     expect(host.querySelector(".pf-library-list")?.hasAttribute("data-fan-scrolling")).toBe(false);
 
     expect(pressLibraryKey("ArrowUp").defaultPrevented).toBe(true);
-    time(450);
+    time(700);
     expect(onFocalPaperChange.mock.calls).toEqual([[papers[5]], [papers[4]]]);
+  });
+
+  it("clamps spring overshoot on rapid upward scroll reversal near index 0 without throwing", () => {
+    vi.useFakeTimers();
+    mockLibraryGeometry({ fan: true, maxScroll: 2400 });
+    render(<HomeLibraryCanvas {...libraryProps} />);
+    const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+    // Build fast downward then strong upward velocity toward index 0, then nudge slightly down.
+    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE);
+    time(700);
+    scrollLibrary(FIRST_DOCK);
+    time(48);
+    scrollLibrary(FIRST_DOCK + 6);
+    expect(() => time(700)).not.toThrow();
+    expect(focalId()).toBe("read");
+    // Also verify clamping at the bottom boundary.
+    scrollLibrary(FIRST_DOCK);
+    time(48);
+    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE);
+    time(48);
+    scrollLibrary(FIRST_DOCK + 2 * FAN_STRIDE - 6);
+    expect(() => time(700)).not.toThrow();
+    expect(focalId()).toBe("archive");
   });
 
   it("renders a single folio with figure fallback, thesis and independently clickable actions", () => {

@@ -272,11 +272,13 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
 
   const prLink = submission && githubLink(submission.pr_url);
   const verificationLink = device && githubLink(device.verification_uri);
-  const eligible = !!preview?.eligible && preview.version_action !== "downgrade" && !!validGateway;
+  const alreadyCovered = preview?.version_action === "same" || preview?.version_action === "downgrade";
+  const covered = preview?.eligible && alreadyCovered;
+  const eligible = !!preview?.eligible && !alreadyCovered && !!validGateway;
   const awaitingGithub = useGithub && !github?.connected;
   const showCredit = eligible && github && (github.connected || github.oauth_configured !== false);
-  const footer = submission ? <>
-    {prLink && <a className="pf-btn pf-btn-ghost pf-share-pr" href={prLink} target="_blank" rel="noopener noreferrer">
+  const footer = submission || covered ? <>
+    {submission && prLink && <a className="pf-btn pf-btn-ghost pf-share-pr" href={prLink} target="_blank" rel="noopener noreferrer">
       查看 PR #{submission.pr_number} <ArrowUpRight size={14} />
     </a>}
     <button type="button" ref={doneButton} className="pf-btn pf-btn-soft pf-share-cta pf-share-done" onClick={onClose}>完成</button>
@@ -303,7 +305,12 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
     </p> : <>
       {!preview && !error && <p role="status">正在读取分享预览…</p>}
       {preview && !preview.eligible && <p>{preview.reason || "这篇论文暂不可分享。"}</p>}
-      {preview?.eligible && !validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
+      {covered && <p role="status">
+        {preview.version_action === "same"
+          ? "社区书库已收录该版本，无需重复上传；若论文后续发布新版本，更新后再分享即可。"
+          : `社区书库已有更新版本（${communityVersion(preview.existing_community_version) || "更新版本"}），无需上传旧版本。`}
+      </p>}
+      {preview?.eligible && !alreadyCovered && !validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
       {awaitingGithub && starting && <div className="pf-share-auth">
         <p role="status" className="pf-share-auth-loading">
           <Loader2 size={14} className="pf-spin" aria-hidden="true" />

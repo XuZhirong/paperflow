@@ -222,7 +222,7 @@
   --pf-deck-max-w: calc(1020 * var(--pf-ui-unit));
   --pf-deck-gutter: calc(24 * var(--pf-ui-unit));
   --pf-library-card-h: calc(238 * var(--pf-ui-unit));
-  --pf-discover-card-h: calc(198 * var(--pf-ui-unit));
+  --pf-discover-card-h: calc(180 * var(--pf-ui-unit));
   --pf-search-h: calc(52 * var(--pf-ui-unit));
   --pf-search-input-h: calc(32 * var(--pf-ui-unit));
   --pf-search-font: calc(13 * var(--pf-ui-unit));

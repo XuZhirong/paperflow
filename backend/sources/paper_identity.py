@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import math
 import re
+import struct
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
@@ -17,6 +19,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 from lxml import etree
+from PIL import Image
 
 from .. import security
 from ..config import SAFE_FETCH_MAX_REDIRECTS, get_paper_assets_dir
@@ -59,8 +62,16 @@ _ICON_PROFILE_MAX_BYTES = 16 * 1024
 _ICON_ATTEMPT_TIMEOUT = 3.0
 _ICON_DISCOVERY_TIMEOUT = 4.0
 _ICON_TOTAL_TIMEOUT = 12.0
+_MIN_SERVICE_ICON_SIZE = 32
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".ico", ".svg", ".svgz", ".gif", ".avif", ".bmp"}
+_SVG_CLASS_SHAPES = {"path", "polygon", "circle", "rect", "ellipse", "polyline", "g"}
+_SVG_PAINT_ATTRS = {"fill", "stroke", "style"}
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SHARED_ICON_DOMAINS = {
+    "appspot.com", "blogspot.com", "github.io", "gitlab.io", "netlify.app",
+    "pages.dev", "vercel.app", "web.app", "wordpress.com",
+}
+_COUNTRY_DOMAIN_CATEGORIES = {"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"}
 _ORG_EVIDENCE_TOKEN = re.compile(r"[^\W\d_]+|\d+")
 _PUBLISHER_HANDLE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
 _PUBLISHER_RESERVED_ROUTES = frozenset({
@@ -290,6 +301,16 @@ def _png_end(data: bytes) -> int | None:
     return None
 
 
+def _has_standalone_svg_paint(root: etree._Element) -> bool:
+    class_shapes = 0
+    for element in root.iter(etree.Element):
+        if _SVG_PAINT_ATTRS.intersection(element.attrib):
+            return True
+        if "class" in element.attrib and etree.QName(element).localname in _SVG_CLASS_SHAPES:
+            class_shapes += 1
+    return class_shapes < 2
+
+
 def _icon_image(data: bytes) -> tuple[str, bytes] | None:
     if not data or len(data) > _ICON_MAX_BYTES:
         return None
@@ -328,11 +349,38 @@ def _icon_image(data: bytes) -> tuple[str, bytes] | None:
         dtd = root.getroottree().docinfo.internalDTD
         if root.tag in {"svg", "{http://www.w3.org/2000/svg}svg"} and (dtd is None or not dtd.entities()):
             sanitized = _sanitize_svg_bytes(etree.tostring(root, encoding="utf-8"))
-            if len(sanitized) <= _ICON_MAX_BYTES:
+            if len(sanitized) <= _ICON_MAX_BYTES and _has_standalone_svg_paint(etree.fromstring(sanitized, parser=parser)):
                 return "svg", sanitized
     except (ValueError, etree.XMLSyntaxError):
         pass
     return None
+
+
+def _service_icon_image(data: bytes) -> tuple[str, bytes] | None:
+    image = _icon_image(data)
+    if image is None or image[0] == "svg":
+        return image
+    try:
+        with Image.open(io.BytesIO(image[1])) as raster:
+            if min(raster.size) < _MIN_SERVICE_ICON_SIZE:
+                return None
+            raster.verify()
+    except (OSError, ValueError, SyntaxError, struct.error, Image.DecompressionBombError):
+        return None
+    return image
+
+
+def _parent_icon_domain(domain: str) -> str | None:
+    labels = domain.removeprefix("www.").split(".")
+    if len(labels) < 3:
+        return None
+    parent_labels = labels[1:]
+    parent = ".".join(parent_labels)
+    if any(parent == host or parent.endswith("." + host) for host in _SHARED_ICON_DOMAINS):
+        return None
+    if len(parent_labels) == 2 and len(parent_labels[-1]) == 2 and parent_labels[0] in _COUNTRY_DOMAIN_CATEGORIES:
+        return None
+    return parent
 
 
 def _store_org_icon(path: Path, data: bytes) -> None:
@@ -407,32 +455,37 @@ def _linked_publishers(links: Iterable[str]) -> dict[str, str]:
 async def fetch_org_icon(
     paper_id: str, org_domain: str, *, data_dir: Path, db: Database | None = None, links: Iterable[str] = (),
 ) -> str | None:
-    """Fetch an official site icon or a linked publisher's verified avatar."""
+    """Fetch a site icon, a verified publisher avatar, or a cached site favicon."""
     domain = normalize_org_domain(org_domain)
     if domain is None:
         return None
-    origins = [f"https://{domain}/"]
+    hosts = [domain]
     if not domain.startswith("www."):
-        origins.append(f"https://www.{domain}/")
+        hosts.append(f"www.{domain}")
+    parent = _parent_icon_domain(domain)
+    parent_hosts = [parent, f"www.{parent}"] if parent else []
     attempted: set[str] = set()
     publishers = _linked_publishers(links)
 
     async def fetch(
         url: str, *, max_bytes: int = _ICON_MAX_BYTES, max_redirects: int = SAFE_FETCH_MAX_REDIRECTS,
+        timeout: float = _ICON_ATTEMPT_TIMEOUT,
     ) -> security.SafeFetchResult | None:
         if url in attempted:
             return None
         attempted.add(url)
         try:
-            async with asyncio.timeout(_ICON_ATTEMPT_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 result = await security.safe_fetch(
-                    url, max_bytes=max_bytes, timeout=_ICON_ATTEMPT_TIMEOUT, max_redirects=max_redirects,
+                    url, max_bytes=max_bytes, timeout=timeout, max_redirects=max_redirects,
                 )
         except security.SSRFBlockedError as exc:
             # The DNS guard also uses this exception for missing DNS records.
             if not str(exc).startswith(("DNS resolution failed", "No IP addresses resolved")):
                 raise
             return None
+        except (TimeoutError, httpx.TimeoutException):
+            raise
         except (OSError, ValueError, httpx.HTTPError) as exc:
             logger.debug("Organization icon request unavailable for %s: %s", paper_id, exc)
             return None
@@ -440,31 +493,54 @@ async def fetch_org_icon(
         attempted.add(result.url)
         return result
 
+    async def fetch_image(url: str, *, service: bool = False) -> tuple[str, bytes] | None:
+        try:
+            timeout = min(_ICON_ATTEMPT_TIMEOUT, _ICON_TOTAL_TIMEOUT / 6) if service else _ICON_ATTEMPT_TIMEOUT
+            result = await fetch(url, timeout=timeout)
+        except (security.SSRFBlockedError, TimeoutError, httpx.TimeoutException):
+            return None
+        if result and result.status_code == 200:
+            validate = _service_icon_image if service else _icon_image
+            return await asyncio.to_thread(validate, result.content)
+        return None
+
     async def pick(urls: list[str]) -> tuple[str, bytes] | None:
         for url in urls:
-            try:
-                result = await fetch(url)
-            except security.SSRFBlockedError:
-                continue
-            if result and result.status_code == 200 and (image := await asyncio.to_thread(_icon_image, result.content)):
+            if image := await fetch_image(url):
                 return image
         return None
 
-    async def website_icon() -> tuple[str, bytes] | None:
-        for home in origins:
-            bases = [home]
-            with suppress(TimeoutError):
-                async with asyncio.timeout(_ICON_DISCOVERY_TIMEOUT):
-                    homepage = await fetch(home, max_bytes=_ICON_HOMEPAGE_MAX_BYTES)
-                    if homepage and homepage.status_code == 200:
-                        bases.insert(0, homepage.url)
+    async def website_icon(candidates: list[str]) -> tuple[str, bytes] | None:
+        standard_paths = ("/apple-touch-icon.png", "/favicon.ico")
+        deferred: list[str] = []
+        for host in candidates:
+            home = f"https://{host}/"
+            guesses = [urljoin(home, path) for path in standard_paths]
+            try:
+                homepage = await fetch(home, max_bytes=_ICON_HOMEPAGE_MAX_BYTES)
+            except (TimeoutError, httpx.TimeoutException):
+                # Discover the alternate host before guessing more paths on a stalled host.
+                deferred.extend(guesses)
+                continue
+            if homepage and homepage.status_code == 200:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(_ICON_DISCOVERY_TIMEOUT):
                         if image := await pick(await asyncio.to_thread(_homepage_icons, homepage)):
                             return image
-            if image := await pick([
-                urljoin(base, path)
-                for base in bases
-                for path in ("/apple-touch-icon.png", "/favicon.ico")
-            ]):
+                guesses[:0] = [urljoin(homepage.url, path) for path in standard_paths]
+            if image := await pick(guesses):
+                return image
+        return await pick(deferred)
+
+    async def service_icon() -> tuple[str, bytes] | None:
+        for endpoint in (
+            "https://www.google.com/s2/favicons?domain={}&sz=128",
+            "https://icons.duckduckgo.com/ip3/{}.ico",
+        ):
+            images = await asyncio.gather(*(
+                fetch_image(endpoint.format(host), service=True) for host in (*hosts, *parent_hosts)
+            ))
+            if image := next((image for image in images if image is not None), None):
                 return image
         return None
 
@@ -475,7 +551,10 @@ async def fetch_org_icon(
         ):
             if not (handle := publishers.get(host)):
                 continue
-            profile = await fetch(endpoint.format(handle), max_bytes=_ICON_PROFILE_MAX_BYTES, max_redirects=0)
+            try:
+                profile = await fetch(endpoint.format(handle), max_bytes=_ICON_PROFILE_MAX_BYTES, max_redirects=0)
+            except (TimeoutError, httpx.TimeoutException):
+                continue
             if not profile or profile.status_code != 200:
                 continue
             try:
@@ -494,15 +573,24 @@ async def fetch_org_icon(
                 return image
         return None
 
+    deadline = asyncio.get_running_loop().time() + _ICON_TOTAL_TIMEOUT
     try:
-        async with asyncio.timeout(_ICON_TOTAL_TIMEOUT):
+        async with asyncio.timeout_at(deadline):
             image = None
-            # Reserve part of the same deadline for an API lookup and avatar download.
+            # Leave time for a favicon service even if site or publisher requests stall.
             with suppress(TimeoutError):
-                async with asyncio.timeout(_ICON_TOTAL_TIMEOUT * 2 / 3 if publishers else None):
-                    image = await website_icon()
+                async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / (3 if publishers else 4)):
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(_ICON_TOTAL_TIMEOUT / 2 if parent_hosts else None):
+                            image = await website_icon(hosts)
+                    if image is None and parent_hosts:
+                        image = await website_icon(parent_hosts)
             if image is None and publishers:
-                image = await publisher_icon()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(deadline - _ICON_TOTAL_TIMEOUT / 4):
+                        image = await publisher_icon()
+            if image is None:
+                image = await service_icon()
             if image is None:
                 return None
             ext, data = image

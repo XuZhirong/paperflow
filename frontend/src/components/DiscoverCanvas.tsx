@@ -70,6 +70,7 @@ import type {
 } from "../types/api";
 import type { CommunityCatalogItem, CommunityCatalogResponse } from "../types/community";
 import { GlassSelect } from "./GlassSelect";
+import { ReadOnlyStarRating } from "./HalfStarRating";
 import { CommunityAttribution } from "./PaperCardParts";
 
 const SOURCE_DISPLAY_NAMES: Record<DiscoverSourceId, string> = {
@@ -328,6 +329,7 @@ export function DiscoverOrgMark({
           src={safeIcon}
           alt=""
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) => {
             setImage({ url: safeIcon, status: naturalWidth > 0 && naturalHeight > 0 ? "loaded" : "failed" });
@@ -509,6 +511,38 @@ interface DiscoverCanvasProps {
   onScrollStateChange: (state: DiscoverScrollState) => void;
 }
 
+function DiscoverSignal({ source, label, comments }: {
+  source: DiscoverSourceId;
+  label: string;
+  comments?: number | null;
+}) {
+  // Feed labels carry the displayed count. Venue years and media names are plain labels.
+  const metric = source !== "venue" && source !== "media"
+    ? /^(.+?)( ★)? (\d+(?:\.\d+)?[kKmMbB]?)$/.exec(label)
+    : null;
+
+  return (
+    <span className="pf-discover-signal" title={comments == null ? undefined : `${comments} 条评论`}>
+      {metric ? <>
+        <span className="pf-discover-signal-label">{metric[1]}</span>
+        {metric[2] && <>{" "}<span className="pf-discover-signal-star">★</span></>}
+        {" "}<span className="pf-discover-signal-value">{metric[3]}</span>
+      </> : label}
+    </span>
+  );
+}
+
+function DiscoverTopics({ topics }: { topics: string[] }) {
+  if (!topics.length) return null;
+  return (
+    <span className="pf-discover-topics">
+      {topics.slice(0, 3).map((topic) => (
+        <span key={topic} className="pf-discover-topic-tag">{displayTagLabel(topic.replace(/^#+\s*/, ""))}</span>
+      ))}
+    </span>
+  );
+}
+
 const DiscoverRow = memo(function DiscoverRow({
   item, index, title, status, isSelected, reduced, profileHash, onMove, onSelectPreview, onImportItem, onOpenPaper,
 }: Pick<DiscoverCanvasProps, "profileHash" | "onSelectPreview" | "onImportItem" | "onOpenPaper"> & {
@@ -527,10 +561,10 @@ const DiscoverRow = memo(function DiscoverRow({
   const showCode = item.github_url && !item.sources.some((src) => src.source === "github");
   const isArticle = item.item_kind === "article";
   const articleUrl = isArticle && isSafeHttpUrl(item.paper_url) ? item.paper_url : null;
-  const visibleTopics = item.topics.slice(0, 3);
   const signalSources = item.venue_label
     ? item.sources.filter((src) => src.source !== "venue")
     : item.sources;
+  const hasSignals = signalSources.length > 0 || showCode;
   const returnToCard = () => onMove(index);
   const activateCard = (card: HTMLElement) => {
     if (card.parentElement?.hasAttribute("data-tucked")) returnToCard();
@@ -625,26 +659,17 @@ const DiscoverRow = memo(function DiscoverRow({
           </div>
 
           <div className="pf-discover-colophon" data-fan-colophon
-            hidden={signalSources.length === 0 && !showCode && visibleTopics.length === 0}>
-            {signalSources.map((src, idx) => (
-              <span
-                key={`${src.source}-${src.label}-${idx}`}
-                className="pf-discover-signal"
-                title={src.comments == null ? undefined : `${src.comments} 条评论`}
-              >
-                {src.label}
-              </span>
-            ))}
-            {showCode && (
-              <span className="pf-discover-signal">{ghStars ? `GitHub ★ ${ghStars}` : "GitHub"}</span>
-            )}
-            {visibleTopics.length > 0 && (
-              <span className="pf-discover-topics">
-                {visibleTopics.map((topic) => (
-                  <span key={topic} className="pf-discover-topic-tag">{displayTagLabel(topic)}</span>
+            hidden={!hasSignals && !item.topics.length}>
+            {hasSignals && (
+              <span className="pf-discover-signals">
+                {signalSources.map((src, idx) => (
+                  <DiscoverSignal key={`${src.source}-${src.label}-${idx}`}
+                    source={src.source} label={src.label} comments={src.comments} />
                 ))}
+                {showCode && <DiscoverSignal source="github" label={ghStars ? `GitHub ★ ${ghStars}` : "GitHub"} />}
               </span>
             )}
+            <DiscoverTopics topics={item.topics} />
           </div>
         </div>
 
@@ -705,9 +730,14 @@ const CommunityDiscoverRow = memo(function CommunityDiscoverRow({
           <div className="pf-discover-rail-labels">
             <div className="pf-discover-provenance" data-fan-provenance>
               {item.primary_org && <span className="pf-discover-org-name" title={item.primary_org}>{item.primary_org}</span>}
-              {item.year && <span className="pf-discover-date">{item.year}</span>}
-              {version && <span className="pf-discover-date">{version}</span>}
-              <CommunityAttribution handle={contributor} />
+              {item.year && <>
+                {item.primary_org && <span aria-hidden="true">·</span>}
+                <span className="pf-discover-date">{item.year}</span>
+              </>}
+              {version && <>
+                {(item.primary_org || item.year) && <span aria-hidden="true">·</span>}
+                <span className="pf-discover-version-pill">{version}</span>
+              </>}
             </div>
             <button type="button" className="pf-discover-tucked-title" data-fan-spine inert aria-hidden="true"
               lang={item.title_zh?.trim() ? "zh-CN" : "en"} title={title} onClick={() => onMove(index)}>{title}</button>
@@ -719,11 +749,15 @@ const CommunityDiscoverRow = memo(function CommunityDiscoverRow({
           <DiscoverTitle item={item} />
           <div data-fan-summary>{item.one_line_summary && <p className="pf-discover-tldr">{item.one_line_summary}</p>}</div>
         </div>
-        <div className="pf-discover-colophon" data-fan-colophon hidden={rating == null && !topics.length}>
-          {rating != null && <span className="pf-discover-community-rating"><Sparkles size={11} aria-hidden="true" /> AI 推荐 {rating.toFixed(1)} / 5</span>}
-          {topics.length > 0 && <span className="pf-discover-topics">
-            {topics.slice(0, 3).map((topic) => <span key={topic} className="pf-discover-topic-tag">{topic}</span>)}
-          </span>}
+        <div className="pf-discover-colophon" data-fan-colophon hidden={rating == null && !contributor && !topics.length}>
+          {(rating != null || contributor) && (
+            <span className="pf-discover-community-meta">
+              {rating != null && <ReadOnlyStarRating rating={rating} />}
+              {rating != null && contributor && <span className="pf-discover-attribution-divider" aria-hidden="true" />}
+              <CommunityAttribution handle={contributor} />
+            </span>
+          )}
+          <DiscoverTopics topics={topics} />
         </div>
       </div>
       <div className="pf-discover-action-col" data-fan-actions>
@@ -1262,6 +1296,7 @@ export function DiscoverCanvas({
     // The previous list can stay mounted during its exit animation.
     active: rulerPapers.length > 0,
     paused: interactionPaused || Boolean(selectedPreviewKey), releaseAtEnd: true, fanStep: DISCOVER_FAN_STEP,
+    variableCardHeight: true,
   });
   useSearchBarVisibility(scrollRef, searchBarRef, onSearchVisibilityChange);
   const moveToCard = useCallback((index: number) => navigation.current?.moveTo(index), [navigation]);

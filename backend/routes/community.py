@@ -51,10 +51,12 @@ from ..community.share import (
 from ..community.source import CatalogResponse, CommunityCatalog
 from ..config import get_paper_dir
 from ..db import Database
+from ..schemas import PaperSummary
 
 router = APIRouter(prefix="/api", tags=["community"])
 logger = logging.getLogger(__name__)
 CheckInput = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
+VersionAction = Literal["new", "upgrade", "same", "downgrade"]
 
 
 class CheckRequest(BaseModel):
@@ -113,7 +115,7 @@ class SharePreview(BaseModel):
     slug: str | None = None
     arxiv_version: str | None = None
     existing_community_version: str | int | None = None
-    version_action: Literal["new", "upgrade", "same", "downgrade"] = "new"
+    version_action: VersionAction = "new"
     estimated_size_bytes: int = 0
     stripped_private_counts: PrivateCounts = Field(default_factory=PrivateCounts)
 
@@ -143,6 +145,20 @@ def _find_hit(items: list[CatalogItem], keys: tuple[str, ...]) -> CatalogItem | 
 async def get_catalog(request: Request, refresh: bool = False) -> CatalogResponse:
     settings = await _db(request).get_settings()
     return await _catalog(request).get(settings.community_source_url, refresh=refresh)
+
+
+async def _catalog_version(request: Request, paper: PaperSummary, key: str) -> tuple[CatalogItem | None, VersionAction]:
+    catalog = await get_catalog(request)
+    if not (catalog.configured and catalog.reachable):
+        return None, "new"
+    hit = _find_hit(catalog.items, (key, *paper_keys(paper.arxiv_id, paper.doi)))
+    if hit is None:
+        return None, "new"
+    ours = numeric_version(paper.arxiv_version)
+    theirs = numeric_version(hit.arxiv_version)
+    if ours is None or theirs is None or ours == theirs:
+        return hit, "same"
+    return hit, "upgrade" if ours > theirs else "downgrade"
 
 
 @router.post("/community/check", response_model_exclude_none=True)
@@ -256,13 +272,7 @@ async def community_preview(paper_id: str, request: Request) -> SharePreview:
     if reason is not None:
         return SharePreview(eligible=False, reason=reason)
     assert key is not None
-    catalog = await get_catalog(request)
-    hit = _find_hit(catalog.items, (key, *paper_keys(paper.arxiv_id, paper.doi)))
-    ours = numeric_version(paper.arxiv_version)
-    theirs = numeric_version(hit.arxiv_version) if hit else None
-    action: Literal["new", "upgrade", "same", "downgrade"] = "same" if hit else "new"
-    if hit and ours is not None and theirs is not None:
-        action = "upgrade" if ours > theirs else ("downgrade" if ours < theirs else "same")
+    hit, action = await _catalog_version(request, paper, key)
     async with read_snapshot(db.db_path) as conn:
         [counts] = await conn.execute_fetchall(
             """
@@ -354,9 +364,16 @@ async def community_share(
     paper = await db.get_paper(paper_id)
     if paper is None:
         raise HTTPException(404, "Paper not found")
-    _, reason = await submission_preflight(db, paper)
+    key, reason = await submission_preflight(db, paper)
     if reason is not None:
         return _rejected_submission(reason)
+    assert key is not None
+    hit, action = await _catalog_version(request, paper, key)
+    if action == "same":
+        return _rejected_submission("社区书库已收录该版本，无需重复提交")
+    if action == "downgrade":
+        assert hit is not None
+        return _rejected_submission(f"社区书库已有更新版本 {hit.arxiv_version}，无需提交旧版本")
 
     settings = await db.get_settings()
     allow_custom = bool(payload and payload.allow_custom_gateway)

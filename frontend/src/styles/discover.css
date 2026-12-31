@@ -146,6 +146,7 @@
 
 .pf-discover-canvas {
   --pf-fan-card-height: var(--pf-discover-card-h);
+  --pf-discover-accent-ink: color-mix(in srgb, var(--pf-accent-ink) 68%, var(--pf-text-primary));
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -154,9 +155,6 @@
   scroll-padding-block-start: var(--pf-reader-clearance);
 }
 
-.pf-discover-canvas[data-community] {
-  --pf-discover-community-accent-ink: color-mix(in srgb, var(--pf-accent-ink) 68%, var(--pf-text-primary));
-}
 .pf-discover-canvas[data-community] :is(.pf-discover-search > .pf-command-hint, .pf-discover-freshness) {
   color: var(--pf-text-secondary);
 }
@@ -367,8 +365,7 @@
   flex-direction: column;
   gap: 6px;
   min-width: 0;
-  min-height: var(--pf-fan-card-height);
-  padding: var(--pf-discover-card-top) var(--pf-discover-inset) 10px;
+  padding: var(--pf-discover-card-top) var(--pf-discover-inset) 11px;
   cursor: pointer;
   transition: border-color var(--pf-dur-enter) var(--pf-ease-enter), transform var(--pf-dur-enter) var(--pf-ease-enter);
 }
@@ -381,14 +378,13 @@
 .pf-discover-row.is-selected { border-color: var(--pf-accent-border); }
 .pf-discover-community-row { cursor: default; }
 .pf-discover-slot[data-tucked] > .pf-discover-community-row { cursor: pointer; }
-.pf-discover-slot[data-tucked] .pf-community-attribution { visibility: hidden; }
 .pf-discover-community-row .pf-community-attribution {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--pf-text-secondary);
 }
-.pf-discover-community-row .pf-community-attribution:hover { color: var(--pf-discover-community-accent-ink); }
+.pf-discover-community-row .pf-community-attribution:hover { color: var(--pf-discover-accent-ink); }
 
 .pf-discover-active-rule {
   pointer-events: none;
@@ -403,7 +399,7 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 2px;
+  gap: 7px;
   min-width: 0;
   min-height: 0;
   border-radius: 4px;
@@ -461,7 +457,7 @@
   border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--pf-org-tint) 25%, var(--pf-border));
   background: color-mix(in srgb, var(--pf-org-tint) 8%, transparent);
-  color: color-mix(in srgb, var(--pf-org-tint) 75%, var(--pf-text-primary));
+  color: color-mix(in srgb, var(--pf-org-tint) 55%, var(--pf-text-primary));
   font: 650 9px/1 var(--pf-font-mono);
   overflow: hidden;
 }
@@ -504,6 +500,15 @@
   flex: none;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.pf-discover-version-pill {
+  flex: none;
+  padding-inline: 5px;
+  border-radius: 4px;
+  background: var(--pf-bg-hover);
+  color: var(--pf-text-secondary);
+  font: 500 10px/16px var(--pf-font-mono);
 }
 
 .pf-discover-venue {
@@ -599,48 +604,79 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  justify-content: space-between;
+  gap: 12px;
   margin-block-start: auto;
+  padding-block-start: 9px;
+  border-top: 1px solid color-mix(in srgb, var(--pf-border) 50%, transparent);
 }
 
-.pf-discover-signal {
-  color: var(--pf-text-en);
-  font: 500 10.5px/1.4 var(--pf-font-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.pf-discover-signal + .pf-discover-signal::before { content: "·"; margin-inline-end: 8px; color: var(--pf-text-muted); }
-
-.pf-discover-community-rating {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  color: var(--pf-discover-community-accent-ink);
-  font-size: 11px;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
+.pf-discover-signals,
+.pf-discover-community-meta,
 .pf-discover-topics {
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 6px;
   min-width: 0;
 }
 
-.pf-discover-topic-tag {
-  font-size: 11px;
-  color: color-mix(in srgb, var(--pf-text-en) 62%, var(--pf-text-muted));
-  overflow-wrap: anywhere;
+.pf-discover-signals,
+.pf-discover-topics {
+  flex-wrap: wrap;
 }
 
-.pf-discover-topic-tag::before {
-  content: "#";
-  opacity: 0.58;
-  margin-inline-end: 1px;
+.pf-discover-signal,
+.pf-discover-topic-tag {
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pf-text-secondary);
+  font-size: 11px;
+}
+
+.pf-discover-signal {
+  height: 22px;
+  line-height: 20px;
+  border: 1px solid color-mix(in srgb, var(--pf-border) 72%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pf-bg-sheet) 60%, transparent);
+}
+
+.pf-discover-signal-value {
+  color: var(--pf-text-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-discover-signal-star {
+  color: color-mix(in srgb, var(--pf-sem-star) 65%, var(--pf-text-primary));
+}
+
+.pf-discover-community-meta {
+  min-height: 22px;
+  gap: 8px;
+}
+
+.pf-discover-attribution-divider {
+  flex: none;
+  width: 1px;
+  height: 11px;
+  background: var(--pf-border-strong);
+}
+
+.pf-discover-topics {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+
+.pf-discover-topic-tag {
+  height: 21px;
+  line-height: 21px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pf-bg-hover) 70%, var(--pf-bg-sheet));
 }
 
 .pf-discover-action-col {
@@ -665,7 +701,7 @@
   border-radius: 999px;
   border: 1px solid var(--pf-border);
   background: var(--pf-accent-soft);
-  color: var(--pf-accent-ink);
+  color: var(--pf-discover-accent-ink);
   font-size: 11.5px;
   font-weight: 560;
   text-decoration: none;
@@ -705,7 +741,7 @@
 
 .pf-discover-community-row .pf-discover-action-btn:is(.is-import, .is-progress) {
   border-color: var(--pf-accent-border);
-  color: var(--pf-discover-community-accent-ink);
+  color: var(--pf-discover-accent-ink);
 }
 
 .pf-discover-action-btn.is-ready {
@@ -718,21 +754,18 @@
 }
 
 .pf-discover-slot[data-focal] .pf-discover-action-btn:not(:disabled),
-.pf-discover-row:is(:hover, :focus-within, .is-selected) .pf-discover-action-btn:not(:disabled) {
+.pf-discover-row:is(:focus-within, .is-selected) .pf-discover-action-btn:not(:disabled),
+.pf-discover-list:not([data-fan-scrolling]) .pf-discover-row:hover .pf-discover-action-btn:not(:disabled) {
   background: var(--pf-accent);
   border-color: transparent;
   color: var(--pf-on-accent);
 }
 
-.pf-discover-row .pf-discover-action-btn:hover:not(:disabled) {
+.pf-discover-list:not([data-fan-scrolling]) .pf-discover-row .pf-discover-action-btn:hover:not(:disabled) {
   background: var(--pf-accent-hover);
   color: var(--pf-on-accent-hover);
 }
-.pf-discover-list[data-fan-scrolling] .pf-discover-action-btn { transition-property: transform; }
-.pf-discover-list[data-fan-scrolling] > :not([data-fan-hidden])
-  :is([data-fan-body], [data-fan-actions], [data-fan-summary], [data-fan-colophon]) {
-  will-change: opacity;
-}
+.pf-discover-list[data-fan-scrolling] > :not([data-fan-hidden]) .pf-discover-action-btn { transition-property: transform; }
 
 /* The pagination row fills the scroll runway after the list, so its controls follow the last folio. */
 .pf-discover-canvas:has(.pf-discover-list[data-fan]) { overflow-anchor: none; }
@@ -742,7 +775,7 @@
   z-index: 1;
   display: grid;
   align-content: start;
-  min-height: var(--pf-fan-tail);
+  min-height: max(0px, calc(var(--pf-fan-tail) - var(--pf-fan-last-overflow, 0px)));
   margin-block-start: 0;
   pointer-events: none;
 }
@@ -753,28 +786,25 @@
 .pf-discover-pagination > button { pointer-events: auto; }
 
 .pf-discover-list { position: relative; }
-.pf-discover-list[data-fan] { display: block; }
+.pf-discover-list[data-fan] { margin-block-end: var(--pf-fan-last-overflow, 0px); }
 .pf-discover-slot { min-width: 0; }
 .pf-discover-list[data-fan] .pf-discover-row {
-  height: 100%;
   overflow: clip;
   contain: layout style paint;
   pointer-events: auto;
   transform-origin: top center;
   transition-property: border-color;
 }
+/* Keep culled cards measurable when their summaries or fonts change. */
+.pf-discover-list[data-fan] > [data-fan-hidden] > .pf-discover-row { visibility: hidden; }
 .pf-discover-list[data-fan] .pf-discover-rail { flex: 0 0 var(--pf-discover-rail-height); }
 .pf-discover-list[data-fan] .pf-discover-row-main:focus-visible { outline-offset: -2px; }
 .pf-discover-list[data-fan] :is(.pf-discover-tldr, .pf-discover-abstract-snippet, .pf-discover-reason) {
   animation: none;
 }
-.pf-discover-list[data-fan] .pf-discover-colophon {
-  flex: none;
+.pf-discover-list[data-fan] :is(.pf-discover-colophon, .pf-discover-signals, .pf-discover-topics) {
   flex-wrap: nowrap;
-  margin-block-start: 10px;
-  overflow: hidden;
 }
-.pf-discover-list[data-fan] .pf-discover-topics { flex-wrap: nowrap; white-space: nowrap; }
 .pf-discover-canvas:not(:has(.pf-discover-list[data-fan])) > .pf-fan-ruler { display: none; }
 
 /* ==================== Skeleton & Empty States ==================== */

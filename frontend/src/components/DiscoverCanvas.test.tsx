@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
 import { displayDiscoverTitle } from "../lib/labels";
-import { FAN_MEDIA, STICKY_TOP } from "../lib/libraryFan";
+import { FAN_MEDIA, FOCAL_GAP, STICKY_TOP } from "../lib/libraryFan";
 import { bundle, data, edition, prefix } from "../testFixtures/communityEdition";
 import type { DiscoverFeedResponse, DiscoverPaperItem, PaperSummary } from "../types/api";
 import type { CommunityCatalogItem, CommunityCatalogResponse, CommunityImportResult } from "../types/community";
@@ -187,8 +187,25 @@ describe("DiscoverCanvas", () => {
     expect(list().children).toHaveLength(2);
     expect(folio(0).textContent).toContain(communityEdition.title);
     expect(folio(0).textContent).toContain(communityEdition.one_line_summary);
-    expect(folio(0).textContent).toContain("AI 推荐 4.5 / 5");
-    expect(folio(0).querySelector("[data-fan-provenance]")?.textContent).toContain("v2");
+    const provenance = folio(0).querySelector("[data-fan-provenance]")!;
+    expect([...provenance.children].map((node) => node.textContent)).toEqual(["Example Lab", "·", "2026", "·", "v2"]);
+    expect(provenance.querySelector(".pf-discover-version-pill")?.textContent).toBe("v2");
+    const colophon = folio(0).querySelector("[data-fan-colophon]")!;
+    expect([...colophon.children].map((node) => node.className)).toEqual([
+      "pf-discover-community-meta", "pf-discover-topics",
+    ]);
+    const rating = colophon.querySelector('[role="img"][aria-label="AI 推荐 4.5 / 5"]')!;
+    expect(rating.querySelectorAll(".pf-rating-star")).toHaveLength(5);
+    expect(rating.querySelectorAll(".pf-rating-empty, .pf-rating-fill")).toHaveLength(10);
+    expect([...rating.querySelectorAll(".pf-rating-mask")].map((mask) => mask.getAttribute("width")))
+      .toEqual(["24", "24", "24", "24", "12"]);
+    expect(rating.querySelector(".pf-rating-score")?.textContent).toBe("4.5");
+    expect(rating.querySelector("button, [tabindex]")).toBeNull();
+    const divider = rating.nextElementSibling;
+    expect(divider?.className).toBe("pf-discover-attribution-divider");
+    expect(divider?.nextElementSibling?.textContent).toBe("由 @alice 共享");
+    expect(colophon.querySelectorAll(".pf-discover-topic-tag")).toHaveLength(2);
+    expect(colophon.querySelector(".pf-discover-topics")?.textContent).not.toContain("#");
     expect(folio(0).querySelector("img")?.src).toBe(`${data}/${prefix}/assets/icon.webp`);
     expect(folio(0).querySelector(".pf-community-attribution")?.textContent).toBe("由 @alice 共享");
     expect(folio(1).querySelector(".pf-community-attribution, img")).toBeNull();
@@ -329,6 +346,40 @@ describe("DiscoverCanvas", () => {
     expect(onScrollStateChange).toHaveBeenLastCalledWith("scrolled");
   });
 
+  it("groups source metrics separately from up to three unprefixed topics", async () => {
+    const withSignals: DiscoverPaperItem = {
+      ...paper, github_url: "https://github.com/example/paper", github_stars: 86,
+      topics: ["#agentic-frameworks", "agents", "cs.CV", "extra"],
+      sources: [
+        ...paper.sources,
+        { source: "hf", label: "HF 258", url: null, score: 258, comments: null },
+        { source: "hn", label: "HN 34", url: null, score: 34, comments: 3 },
+        { source: "media", label: "Research Lab 2026", url: null, score: 1, comments: null },
+      ],
+    };
+    const fromGitHub: DiscoverPaperItem = {
+      ...withSignals, canonical_key: "arxiv:2601.12346", hot_score: 0,
+      sources: [{ source: "github", label: "GitHub ★ 86", url: withSignals.github_url, score: 86, comments: null }],
+    };
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([withSignals, fromGitHub]));
+    await render();
+    const colophon = folio(0).querySelector("[data-fan-colophon]")!;
+    expect([...colophon.children].map((node) => node.className)).toEqual(["pf-discover-signals", "pf-discover-topics"]);
+    const signals = [...colophon.querySelectorAll(".pf-discover-signal")];
+    expect(signals.map((signal) => signal.textContent)).toEqual([
+      "alphaXiv 1.8k", "HF 258", "HN 34", "Research Lab 2026", "GitHub ★ 86",
+    ]);
+    expect(signals.map((signal) => signal.querySelector(".pf-discover-signal-label")?.textContent))
+      .toEqual(["alphaXiv", "HF", "HN", undefined, "GitHub"]);
+    expect(signals.map((signal) => signal.querySelector(".pf-discover-signal-value")?.textContent))
+      .toEqual(["1.8k", "258", "34", undefined, "86"]);
+    expect(signals[2]?.getAttribute("title")).toBe("3 条评论");
+    expect(signals[4]?.querySelector(".pf-discover-signal-star")?.textContent).toBe("★");
+    expect(folio(1).querySelector(".pf-discover-signals")?.textContent).toBe("GitHub ★ 86");
+    expect([...colophon.querySelectorAll(".pf-discover-topic-tag")].map((tag) => tag.textContent))
+      .toEqual(["agentic-frameworks", "agents", "cs.CV"]);
+  });
+
   it("puts search above the channel ribbon and preserves conference and timeframe filters", async () => {
     const onWindowChange = vi.fn();
     const onVenueChange = vi.fn();
@@ -362,7 +413,7 @@ describe("DiscoverCanvas", () => {
   });
 
   const LIST_TOP = 230;
-  const CARD_HEIGHT = 198;
+  const CARD_HEIGHT = 180;
   const STRIDE = CARD_HEIGHT + 62;
   const firstDock = LIST_TOP - STICKY_TOP;
 
@@ -374,14 +425,15 @@ describe("DiscoverCanvas", () => {
     return scrollTo;
   }
 
-  function mockFanGeometry(viewportHeight = 600) {
+  function mockFanGeometry(viewportHeight = 600, cardHeights: Record<string, number> = {}) {
     const media = Object.assign(new EventTarget(), { matches: true, media: FAN_MEDIA });
     vi.stubGlobal("matchMedia", (query: string) => query === FAN_MEDIA ? media :
       Object.assign(new EventTarget(), { matches: false, media: query }));
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(viewportHeight);
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(4500);
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
-      return this.matches(".pf-discover-list") ? (this.children.length - 1) * STRIDE + CARD_HEIGHT : CARD_HEIGHT;
+      if (this.matches(".pf-discover-list")) return (this.children.length - 1) * STRIDE + CARD_HEIGHT;
+      return cardHeights[this.dataset.fanCard ?? ""] ?? CARD_HEIGHT;
     });
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const y = this.matches(".pf-discover-list") ? LIST_TOP - (this.closest(".pf-discover-canvas")?.scrollTop ?? 0) : 0;
@@ -501,6 +553,36 @@ describe("DiscoverCanvas", () => {
     }
     expect(first.parentElement?.hasAttribute("data-tucked")).toBe(false);
     expect([spine.inert, preview.inert, actions.inert]).toEqual([true, false, false]);
+  });
+
+  it("places the next card below the actual focal card height at the same scroll stride", async () => {
+    vi.useFakeTimers();
+    const shortHeight = 162;
+    const longHeight = 223;
+    mockFanGeometry(600, { [paper.canonical_key]: shortHeight, [article.canonical_key]: longHeight });
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([
+      paper, article, { ...paper, canonical_key: "third", hot_score: -1 },
+    ]));
+    await render();
+    const nextCardOffset = (height: number) => `translate3d(0, ${(height + FOCAL_GAP).toFixed(2)}px, 0)`;
+    expect(folio(1).style.transform).toContain(nextCardOffset(shortHeight));
+
+    scroll(firstDock + STRIDE);
+    time(1500);
+    expect(focalId()).toBe(article.canonical_key);
+    expect(folio(2).style.transform).toContain(nextCardOffset(longHeight));
+  });
+
+  it("reserves overflow clearance for a tall final card so pagination does not overlap it", async () => {
+    vi.useFakeTimers();
+    const tallLastHeight = 223;
+    const media = mockFanGeometry(600, { [article.canonical_key]: tallLastHeight });
+    vi.spyOn(api, "getDiscoverFeed").mockResolvedValue(feedResponse([paper, article]));
+    await render();
+    expect(canvas().style.getPropertyValue("--pf-fan-last-overflow")).toBe(`${tallLastHeight - CARD_HEIGHT}px`);
+    // Clearing fan mode removes the overflow property.
+    act(() => { media.matches = false; media.dispatchEvent(new Event("change")); });
+    expect(canvas().style.getPropertyValue("--pf-fan-last-overflow")).toBe("");
   });
 
   it("culls lower cards and writes nothing to culled or settled slots", async () => {

@@ -48,11 +48,11 @@ export function PaperOrgMark({ paper }: { paper: PaperSummary }) {
     <span className={`pf-library-org-mark${loaded ? " is-loaded" : ""}`} aria-hidden="true">
       {!loaded && <span>{monogram || "PF"}</span>}
       {iconUrl && loaded !== false && (
-        <img key={iconUrl} src={iconUrl} alt="" loading="lazy" referrerPolicy="no-referrer"
+        <img key={iconUrl} src={iconUrl} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
           onLoad={async ({ currentTarget }) => {
             const { naturalWidth, naturalHeight } = currentTarget;
             const isSvg = /^[^?#]*\.svg(?:[?#]|$)/i.test(iconUrl);
-            const validSize = isSvg || Math.min(naturalWidth, naturalHeight) >= 32;
+            const validSize = isSvg || Math.min(naturalWidth, naturalHeight) >= 24;
             const hasPaint = !isSvg || !isAllowedPaperAssetUrl(iconUrl) || await hasStandaloneSvgPaint(iconUrl);
             if (currentTarget.isConnected) setImage({ url: iconUrl, loaded: validSize && hasPaint });
           }}
@@ -73,7 +73,7 @@ export function PaperSpecimenPlate({ paper, domains }: {
   return (
     <span className={`pf-specimen-plate ${hasFigure ? "pf-specimen-mat" : "pf-specimen-colophon"}`}>
       {hasFigure ? (
-        <img key={url} src={url} alt="" loading="lazy"
+        <img key={url} src={url} alt="" loading="lazy" decoding="async"
           data-raster={/\.(?:avif|gif|jpe?g|png|webp)(?:[?#]|$)/i.test(url) || undefined}
           referrerPolicy="no-referrer" onError={() => setFailedUrl(url)} />
       ) : (

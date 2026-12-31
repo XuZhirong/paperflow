@@ -11,6 +11,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import AsyncMock
 
 import httpx
 import pymupdf
@@ -35,9 +36,10 @@ from backend.community.bundle import (
 from backend.community.export import export_paper_bundle
 from backend.community.privacy import scrub_text, scrub_value
 from backend.community.seed_export import seed_export
-from backend.community.share import SubmissionIneligible, check_gateway, share_paper
+from backend.community.share import ShareResult, SubmissionIneligible, check_gateway, share_paper
 from backend.db import Database
 from backend.main import create_app
+from backend.routes import community as community_routes
 from backend.schemas import (
     AnnotationCreate,
     DiagramResponse,
@@ -1020,6 +1022,67 @@ def share_events(response):
     frames = response.text.removesuffix("\n\n").split("\n\n")
     assert all(frame.startswith("data: ") for frame in frames)
     return [json.loads(frame.removeprefix("data: ")) for frame in frames]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(("catalog_state", "version", "rejected"), [
+    ("same", "v10", "社区书库已收录该版本，无需重复提交"),
+    ("downgrade", "v11", "社区书库已有更新版本 v11，无需提交旧版本"),
+    ("new", None, None),
+    ("upgrade", "v2", None),
+    ("unreachable", None, None),
+    ("unconfigured", None, None),
+])
+async def test_share_checks_catalog_version_before_submission(
+    app_env, public_dns, monkeypatch, stream, catalog_state, version, rejected,
+):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    settings = {} if catalog_state == "unconfigured" else {"community_source_url": SOURCE_URL}
+    if rejected is None:
+        monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+        settings["community_gateway_url"] = GATEWAY
+    assert (await client.patch("/api/settings", json=settings)).status_code == 200
+
+    slug = canonical_slug(paper.canonical_key)
+    revision = "abc123456789"
+    result = ShareResult(
+        pr_number=42, pr_url="https://github.com/owner/paperflow-library/pull/42",
+        branch=f"submit/{slug}-{revision}", slug=slug, revision=revision,
+    )
+    submit = AsyncMock(return_value=result)
+    monkeypatch.setattr(community_routes, "share_paper", submit)
+
+    with respx.mock as routes:
+        if catalog_state == "unreachable":
+            routes.get(f"{SOURCE_URL}/catalog.json").mock(return_value=httpx.Response(503))
+        elif version is not None:
+            mock_catalog(routes, {
+                "canonical_key": paper.canonical_key, "slug": slug, "arxiv_version": version,
+                "revision": revision, "contributor": LOGIN, "title": "Published edition",
+            })
+        elif catalog_state == "new":
+            mock_catalog(routes)
+        shared = await client.post(
+            f"/api/papers/{paper.id}/community-share", headers=SSE_HEADERS if stream else {}, json={"anonymous": True},
+        )
+        preview = await client.post(f"/api/papers/{paper.id}/community-preview")
+
+    assert preview.status_code == 200
+    assert preview.json()["eligible"] is True
+    assert preview.json()["version_action"] == (catalog_state if version is not None else "new")
+    assert preview.json()["existing_community_version"] == version
+    if rejected is not None:
+        submit.assert_not_awaited()
+        assert shared.status_code == 409
+        assert shared.json() == {"eligible": False, "reason": rejected, "detail": rejected}
+    else:
+        submit.assert_awaited_once()
+        assert shared.status_code == 200
+        if stream:
+            assert share_events(shared) == [{"type": "done", "result": result.model_dump()}]
+        else:
+            assert shared.json() == result.model_dump()
 
 
 @pytest.mark.parametrize(("failure", "status", "detail"), [

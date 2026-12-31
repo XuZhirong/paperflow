@@ -14,6 +14,7 @@ const paper = {
   id: "paper-1", title: "A useful paper", title_zh: "一篇有用的论文",
   primary_org: "Example Lab", venue: "ICML", year: 2026, arxiv_id: "2602.12345",
 } as PaperSummary;
+const previewPath = `/api/papers/${paper.id}/community-preview`;
 const sharePath = `/api/papers/${paper.id}/community-share`;
 const deviceStart = "/api/community/github/device-start";
 const devicePoll = "/api/community/github/device-poll";
@@ -52,7 +53,7 @@ function mockRequests({
   poll?: (init: RequestInit) => Promise<Response>;
 } = {}) {
   const fetch = vi.fn(async (path: string, init: RequestInit) => {
-    if (path === `/api/papers/${paper.id}/community-preview`) return Response.json({
+    if (path === previewPath) return Response.json({
       eligible: true, arxiv_version: "v2", version_action: "new", estimated_size_bytes: 39.7 * 1024 ** 2,
       stripped_private_counts: { annotations: 0, chats: 0 }, ...preview,
     });
@@ -71,9 +72,9 @@ function mockRequests({
   return fetch;
 }
 
-const mount = (gateway = officialGateway) => act(async () => root.render(
+const mount = (gateway = officialGateway, onClose = vi.fn()) => act(async () => root.render(
   <LazyMotion features={domAnimation}>
-    <CommunityShareModal paper={paper} gateway={gateway} onClose={vi.fn()} />
+    <CommunityShareModal paper={paper} gateway={gateway} onClose={onClose} />
   </LazyMotion>,
 ));
 const card = () => container.querySelector(".pf-share-card")!;
@@ -392,14 +393,40 @@ it("offers anonymous sharing after GitHub expiry when OAuth is unconfigured", as
   expect(fetch).toHaveBeenCalledWith(sharePath, payload(true));
 });
 
-it("previews a newer community edition and omits zero-count privacy items", async () => {
-  mockRequests({ preview: {
-    version_action: "downgrade", existing_community_version: "v3",
+it.each([
+  {
+    versionAction: "same" as const, existingVersion: "v2", badge: "同版本", gateway: officialGateway,
+    message: "社区书库已收录该版本，无需重复上传；若论文后续发布新版本，更新后再分享即可。",
+  },
+  {
+    versionAction: "downgrade" as const, existingVersion: "v3", badge: "社区已有 v3", gateway: officialGateway,
+    message: "社区书库已有更新版本（v3），无需上传旧版本。",
+  },
+  {
+    versionAction: "downgrade" as const, existingVersion: null, badge: "社区已有 更新版本", gateway: "",
+    message: "社区书库已有更新版本（更新版本），无需上传旧版本。",
+  },
+])("closes a $versionAction preview with community version $existingVersion without submitting", async ({
+  versionAction, existingVersion, badge, gateway, message,
+}) => {
+  const fetch = mockRequests({ connected: true, preview: {
+    version_action: versionAction, existing_community_version: existingVersion,
     stripped_private_counts: { annotations: 3, chats: 0 },
   } });
-  await mount();
-  expect(card().textContent).toContain("社区已有 v3");
+  const onClose = vi.fn();
+  await mount(gateway, onClose);
+  expect(card().querySelector(".pf-share-badge")?.textContent).toBe(badge);
   expect(card().textContent).toContain("已过滤 3 条笔记");
   expect(card().textContent).not.toContain("段对话");
-  expect(primary().disabled).toBe(true);
+  expect(card().nextElementSibling?.getAttribute("role")).toBe("status");
+  expect(card().nextElementSibling?.textContent?.trim()).toBe(message);
+  expect(credit()).toBeNull();
+  expect(container.textContent).not.toContain("配置 HTTPS 提交网关");
+  expect(primary().textContent).toBe("完成");
+  expect(primary().disabled).toBe(false);
+  expect(fetch.mock.calls.filter(([, init]) => init.method === "POST").map(([path]) => path)).toEqual([previewPath]);
+  const requestCount = fetch.mock.calls.length;
+  await click(primary());
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledTimes(requestCount);
 });

@@ -2,11 +2,12 @@ export const STICKY_TOP = 156;
 export const TUCKED_SPINE_STEP = 31;
 export const FAN_STEP = 140;
 export const DISCOVER_FAN_STEP = 126;
+export const FAN_SLOT_GAP = 62;
 export const FOCAL_GAP = 14;
 export const HOVER_INTENT_MS = 85;
 export const FAN_MEDIA = "(min-width: 860px) and (pointer: fine) and (hover: hover) and (prefers-reduced-motion: no-preference)";
-export const FAN_SCROLL_OMEGA = 22;
-export const FAN_SCROLL_EPSILON_PX = 0.75;
+export const FAN_SCROLL_OMEGA = 15;
+export const FAN_SCROLL_EPSILON_PX = 0.2;
 
 export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const lerp = (from: number, to: number, t: number) => from + (to - from) * t;

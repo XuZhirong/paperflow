@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import socket
 import struct
@@ -19,6 +20,7 @@ import httpx
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from backend import security
 from backend.companion import AICompanionService
@@ -50,6 +52,16 @@ from backend.translator.llm_client import _LLM_PRIORITY, LLMRequestError, llm_pr
 from backend.translator.pipeline import TranslationPipeline, build_prescan_input
 
 _PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+B9p0AAAAASUVORK5CYII=")
+_CLASS_ONLY_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red}.b{fill:blue}</style>'
+    b'<path class="a" d="M0 0h10v10z"/><polygon class="b" points="0,10 10,0 10,10"/></svg>'
+)
+_EXAMPLE_ICON_SERVICE_URLS = [
+    "https://www.google.com/s2/favicons?domain=example.org&sz=128",
+    "https://www.google.com/s2/favicons?domain=www.example.org&sz=128",
+    "https://icons.duckduckgo.com/ip3/example.org.ico",
+    "https://icons.duckduckgo.com/ip3/www.example.org.ico",
+]
 _TOKEN = "paper-card-metadata-test-token"
 _HEADERS = {"X-PF-Token": _TOKEN, "Origin": "http://127.0.0.1:8765"}
 
@@ -388,14 +400,15 @@ async def test_org_icon_uses_ssrf_guard_magic_bytes_and_fallback(
         return httpx.Response(200, content=_PNG)
 
     async def public_dns(host: str, port: int) -> list[str]:
-        assert host in {"example.org", "www.example.org"} and port == 443
+        assert host in {"example.org", "www.example.org", "www.google.com", "icons.duckduckgo.com"} and port == 443
         return ["93.184.215.14"]
 
     real_safe_fetch = security.safe_fetch
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         async def guarded_fetch(url: str, **kwargs: Any) -> security.SafeFetchResult:
             expected_cap = 2 * 1024 * 1024 if url.endswith("example.org/") else 512 * 1024
-            assert kwargs["max_bytes"] == expected_cap and kwargs["timeout"] == 3.0
+            assert kwargs["max_bytes"] == expected_cap
+            assert kwargs["timeout"] == (2.0 if url in _EXAMPLE_ICON_SERVICE_URLS else 3.0)
             return await real_safe_fetch(url, client=client, resolver=public_dns, **kwargs)
 
         monkeypatch.setattr(security, "safe_fetch", guarded_fetch)
@@ -409,7 +422,9 @@ async def test_org_icon_uses_ssrf_guard_magic_bytes_and_fallback(
     elif scenario == "cached":
         assert urls == apex_urls
     else:
-        assert urls == apex_urls + [url.replace("//example.org/", "//www.example.org/") for url in apex_urls]
+        assert urls == apex_urls + [
+            url.replace("//example.org/", "//www.example.org/") for url in apex_urls
+        ] + _EXAMPLE_ICON_SERVICE_URLS
     assets = get_paper_assets_dir(paper.id, data_dir=tmp_path)
     if scenario == "cached":
         sha8 = hashlib.sha256(_PNG).hexdigest()[:8]
@@ -589,7 +604,7 @@ async def test_org_icon_accepts_only_an_unambiguous_verified_publisher(
     async def fetch(url: str, **kwargs: Any) -> security.SafeFetchResult:
         if url.startswith(("https://example.org/", "https://www.example.org/")):
             return security.SafeFetchResult(url, url, 403, {}, "", b"")
-        if url == urls["huggingface"]:
+        if url == urls["huggingface"] or url in _EXAMPLE_ICON_SERVICE_URLS:
             return security.SafeFetchResult(url, url, 404, {}, "", b"")
         if url == urls["github"] and account:
             payload = json.dumps({"type": account, "avatar_url": urls["avatar"]}).encode()
@@ -607,7 +622,9 @@ async def test_org_icon_accepts_only_an_unambiguous_verified_publisher(
     accepted = "avatar" in requests
     assert bool(result) == accepted
     assert list(assets.iterdir()) == ([assets / "org_icon.png"] if accepted else [])
-    assert [call.args[0] for call in network.await_args_list[6:]] == [urls[request] for request in requests]
+    assert [call.args[0] for call in network.await_args_list[6:]] == (
+        [urls[request] for request in requests] + ([] if accepted else _EXAMPLE_ICON_SERVICE_URLS)
+    )
 
 
 @pytest.mark.parametrize("has_website_icon", [False, True])
@@ -673,7 +690,7 @@ async def test_org_icon_rejects_invalid_avatar_image(
     assert await fetch_org_icon(
         "pap_icon", "example.org", data_dir=tmp_path, links=["https://huggingface.co/owner/model"],
     ) is None
-    assert network.await_args.args[0] == avatar
+    assert [call.args[0] for call in network.await_args_list[-5:]] == [avatar, *_EXAMPLE_ICON_SERVICE_URLS]
     assert not list(assets.iterdir())
 
 
@@ -699,7 +716,7 @@ async def test_org_icon_shares_total_deadline_with_avatar_fallback(
     result = await asyncio.wait_for(fetch_org_icon(
         "pap_icon", "example.org", data_dir=tmp_path, links=["https://huggingface.co/owner/model"],
     ), timeout=1)
-    assert calls == ["https://example.org/", api, avatar]
+    assert calls == ["https://example.org/", api, avatar] + (_EXAMPLE_ICON_SERVICE_URLS if avatar_stalls else [])
     assert bool(result) == (not avatar_stalls)
     assert list(assets.iterdir()) == ([] if avatar_stalls else [assets / "org_icon.png"])
 
@@ -725,13 +742,15 @@ async def test_late_org_icon_does_not_recreate_deleted_paper_dir(
     assert not paper_dir.exists()
 
 
-@pytest.mark.parametrize("svg_valid", [False, True])
+@pytest.mark.parametrize(("svg_content", "svg_valid"), [
+    (_PNG[:8], False), (_CLASS_ONLY_SVG, False),
+    (b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="16" height="16"/></svg>', True),
+], ids=["invalid-image", "class-only-svg", "standalone-svg"])
 async def test_homepage_icon_uses_redirect_base_and_prefers_vector_then_largest_png(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, svg_valid: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, svg_content: bytes, svg_valid: bool,
 ) -> None:
     assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
     assets.mkdir(parents=True)
-    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="16" height="16"/></svg>'
     redirected = "https://www.example.org/department/home"
     home = b"<html><head><!--" + b"x" * (600 * 1024) + b"""-->
       <link rel="icon" type="image/svg+xml" href="/department/home">
@@ -748,7 +767,7 @@ async def test_homepage_icon_uses_redirect_base_and_prefers_vector_then_largest_
         calls.append(url)
         content = {
             "https://example.org/": home,
-            "https://www.example.org/branding/mark": svg if svg_valid else _PNG[:8],
+            "https://www.example.org/branding/mark": svg_content,
             "https://media.example.org/large": _PNG + b"\0padding",
         }[url]
         assert len(content) <= kwargs["max_bytes"]
@@ -793,6 +812,109 @@ async def test_org_icon_checks_redirected_and_candidate_root_paths_once(
         home, "https://www.example.org/apple-touch-icon.png", "https://www.example.org/favicon.ico",
         home + "apple-touch-icon.png", home + "favicon.ico",
     ]
+
+
+async def test_org_icon_checks_www_homepage_before_guessing_paths_on_a_stalled_apex(tmp_path, monkeypatch):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    home = "https://www.example.org/"
+    icon = home + "brand/apple.png"
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        if url == "https://example.org/":
+            raise httpx.ConnectTimeout("homepage stalled")
+        if url == home:
+            return security.SafeFetchResult(url, url, 200, {}, "text/html", b'<link rel="apple-touch-icon" href="/brand/apple.png">')
+        assert url == icon
+        return security.SafeFetchResult(url, url, 200, {}, "image/png", _PNG)
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    assert await fetch_org_icon("pap_icon", "example.org", data_dir=tmp_path)
+    assert calls == ["https://example.org/", home, icon]
+    assert (assets / "org_icon.png").read_bytes() == _PNG
+
+
+async def test_org_icon_tries_parent_after_exact_origins_and_accepts_a_small_direct_ico(tmp_path, monkeypatch):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    buffer = io.BytesIO()
+    Image.new("RGB", (24, 24), "navy").save(buffer, format="ICO", sizes=[(24, 24)])
+    ico = buffer.getvalue()
+    parent_home = "https://example.edu.cn/"
+    icon = parent_home + "favicon.ico"
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        if url == icon:
+            return security.SafeFetchResult(url, url, 200, {}, "image/x-icon", ico)
+        if url == parent_home:
+            homepage = b'<link rel="icon" href="/favicon.ico" sizes="24x24">'
+            return security.SafeFetchResult(url, url, 200, {}, "text/html", homepage)
+        return security.SafeFetchResult(url, url, 403, {}, "", b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    result = await fetch_org_icon("pap_icon", "dept.example.edu.cn", data_dir=tmp_path)
+    assert result and "/org_icon.ico?v=" in result
+    assert calls == [
+        f"https://{host}/{path}"
+        for host in ("dept.example.edu.cn", "www.dept.example.edu.cn")
+        for path in ("", "apple-touch-icon.png", "favicon.ico")
+    ] + [parent_home, icon]
+    assert (assets / "org_icon.ico").read_bytes() == ico
+
+
+@pytest.mark.parametrize("suffix", [
+    "github.io", "pages.dev", "netlify.app", "vercel.app", "edu.cn", "ac.cn", "org.cn", "com.cn", "gov.cn",
+    "ac.uk", "co.uk", "ac.ae", "co.jp", "ne.jp", "or.jp", "edu.au", "edu.hk", "edu.sg",
+])
+def test_icon_parent_skips_hosting_and_public_suffixes(suffix):
+    assert paper_identity._parent_icon_domain(f"lab.{suffix}") is None
+    assert paper_identity._parent_icon_domain(f"www.lab.{suffix}") is None
+    assert paper_identity._parent_icon_domain("www.lab.anl.gov") == "anl.gov"
+
+
+@pytest.mark.parametrize("source", ["google", "duckduckgo", "miss"])
+async def test_favicon_service_rejects_small_rasters_and_uses_only_site_candidates(tmp_path, monkeypatch, source):
+    assets = get_paper_assets_dir("pap_icon", data_dir=tmp_path)
+    assets.mkdir(parents=True)
+    raster = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(raster, format="PNG")
+    placeholder = raster.getvalue()
+    raster = io.BytesIO()
+    Image.new("RGB", (48, 48), "navy").save(raster, format="ICO", sizes=[(48, 48)])
+    ico = raster.getvalue()
+    raster = io.BytesIO()
+    Image.new("RGB", (48, 48), "navy").save(raster, format="PNG")
+    png = raster.getvalue()
+    hosts = ["aps.anl.gov", "www.aps.anl.gov", "anl.gov", "www.anl.gov"]
+    google_urls = [f"https://www.google.com/s2/favicons?domain={host}&sz=128" for host in hosts]
+    duckduckgo_urls = [f"https://icons.duckduckgo.com/ip3/{host}.ico" for host in hosts]
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        if url in google_urls:
+            data = png if source == "google" and url == google_urls[-1] else placeholder
+            return security.SafeFetchResult(url, url, 200, {}, "image/png", data)
+        if url in duckduckgo_urls:
+            data = ico if source == "duckduckgo" and url == duckduckgo_urls[-1] else placeholder
+            return security.SafeFetchResult(url, url, 200, {}, "", data)
+        return security.SafeFetchResult(url, url, 403, {}, "", b"")
+
+    monkeypatch.setattr(security, "safe_fetch", fetch)
+    result = await fetch_org_icon("pap_icon", "aps.anl.gov", data_dir=tmp_path)
+    assert calls == [
+        f"https://{host}/{path}" for host in hosts for path in ("", "apple-touch-icon.png", "favicon.ico")
+    ] + google_urls + ([] if source == "google" else duckduckgo_urls)
+    if source == "miss":
+        assert result is None and not list(assets.iterdir())
+    else:
+        ext, expected = ("png", png) if source == "google" else ("ico", ico)
+        assert result and f"/org_icon.{ext}?v=" in result
+        assert (assets / f"org_icon.{ext}").read_bytes() == expected
 
 
 def test_padded_icon_images_require_a_complete_png_and_jpeg_header() -> None:
@@ -1108,9 +1230,9 @@ async def test_card_icon_retries_when_front_matter_gains_a_publisher(
     monkeypatch.setattr(security, "safe_fetch", network)
     service = AICompanionService(db, None, data_dir=tmp_path)
     assert (await service.ensure_paper_card_metadata(paper.id)).icon_url is None
-    assert network.await_count == 6
+    assert network.await_count == 6 + len(_EXAMPLE_ICON_SERVICE_URLS)
     assert (await service.ensure_paper_card_metadata(paper.id)).icon_url is None
-    assert network.await_count == 6
+    assert network.await_count == 6 + len(_EXAMPLE_ICON_SERVICE_URLS)
 
     await db.update_paper(paper.id, front_matter=PaperFrontMatter(links=[report_link, publisher_link]))
     updated = await service.ensure_paper_card_metadata(paper.id)
@@ -1129,6 +1251,14 @@ def test_svg_icon_is_recognized_and_sanitized() -> None:
     assert b"<circle" in image[1] and b"<script" not in image[1] and b"onload" not in image[1]
     assert b"DOCTYPE" not in image[1]
     assert _icon_image(b"<html><svg/></html>") is None
+
+
+@pytest.mark.parametrize("paint", [b'fill="red"', b'stroke="blue"', b'style="fill:green"'])
+def test_class_shapes_keep_safe_standalone_svg_paint(paint: bytes) -> None:
+    assert _icon_image(_CLASS_ONLY_SVG) is None
+    assert _icon_image(b'<svg><g class="a"><ellipse class="b"/></g></svg>') is None
+    assert _icon_image(b'<svg><g class="a"><ellipse/></g></svg>') is not None
+    assert _icon_image(_CLASS_ONLY_SVG.replace(b"<path ", b"<path " + paint + b" ")) is not None
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])

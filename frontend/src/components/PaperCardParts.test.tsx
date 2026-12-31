@@ -47,6 +47,19 @@ it("renders valid GitHub attribution and suppresses ambiguous handles", () => {
   expect(links[0]?.textContent).toBe("由 @Alice-2 共享");
 });
 
+it("keeps the monogram when one raster icon dimension is below 24 pixels", async () => {
+  vi.stubEnv("VITE_APP_MODE", "local");
+  mount(<PaperOrgMark paper={paper({ primary_org: "Tsinghua University", icon_url: "/api/papers/pap_23/assets/favicon.ico" })} />);
+  const image = container.querySelector("img")!;
+  Object.defineProperties(image, { naturalWidth: { value: 32 }, naturalHeight: { value: 23 } });
+  await act(async () => image.dispatchEvent(new Event("load")));
+
+  const mark = container.querySelector(".pf-library-org-mark")!;
+  expect(mark.classList.contains("is-loaded")).toBe(false);
+  expect(mark.querySelector("img")).toBeNull();
+  expect(mark.textContent).toBe("TU");
+});
+
 it.each([
   { mode: "local", path: "/api/papers/pap_23/assets/seal.svg", credentials: "same-origin" },
   { mode: "public", path: "https://data.example.com/published/paper/rev/assets/seal.svg", credentials: "omit" },
