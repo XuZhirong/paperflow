@@ -48,6 +48,7 @@ interface HomeLibraryCanvasProps {
   onSearchDiscover: (query: string) => void;
   onOpenBatchIngest: () => void;
   onFocalPaperChange: (paper: PaperSummary | null) => void;
+  onFocalScrollChange?: (scrolling: boolean) => void;
   onCommunityImported?: CommunityImported;
   onIngested: (items: PaperIngestResultItem[]) => Promise<void>;
   onToast: (kind: "info" | "success" | "error", text: string) => void;
@@ -149,11 +150,10 @@ function LibraryPaperActions({ paper, status, pending, actions }: Pick<Presentat
 
 const LibraryPaperCard = memo(function LibraryPaperCard({
   paper, domainKeys, jobProgress, pending, completed, savingRating, actions,
-  active, resume, index, onMove,
+  resume, index, onMove,
 }: Omit<PresentationProps, "status"> & {
   domainKeys: readonly PaperDomain[];
   jobProgress: number | undefined;
-  active: boolean;
   resume: boolean;
   index: number;
   onMove: (index: number) => void;
@@ -172,7 +172,7 @@ const LibraryPaperCard = memo(function LibraryPaperCard({
   const openLabel = status.attention ? "查看状态" : status.running ? "查看进度" :
     paper.last_opened_at || status.percent ? "继续精读" : "开始精读";
   return (
-    <div className="pf-library-slot" data-focal={active || undefined}>
+    <div className="pf-library-slot">
       <article className="pf-library-card" id={`pf-library-paper-${paper.id}`} data-paper-id={paper.id} data-fan-card={paper.id}
         onClick={(event) => {
           if (!(event.target instanceof Element) || event.target.closest("button, a, .pf-paper-rating") ||
@@ -181,10 +181,10 @@ const LibraryPaperCard = memo(function LibraryPaperCard({
           else openPaper();
         }}>
         <header className="pf-library-rail">
-          <div className="pf-library-byline">
+          <div className="pf-library-byline" data-fan-byline>
             <PaperOrgMark paper={paper} />
             <div className="pf-library-rail-labels">
-              <span className="pf-library-provenance" title={provenance || undefined}>
+              <span className="pf-library-provenance" data-fan-provenance title={provenance || undefined}>
                 {org && <span className="pf-library-org-name">{org}</span>}
                 {paper.year && <span className="pf-library-year">
                   {org && <span className="pf-library-year-dot" aria-hidden="true">·</span>}{paper.year}
@@ -221,8 +221,8 @@ const LibraryPaperCard = memo(function LibraryPaperCard({
               </h2>
               {original && original !== title && <p className="pf-library-original" lang="en" title={original}>{original}</p>}
             </div>
-            {paper.one_line_summary && <p className="pf-library-summary" lang="zh-CN">{paper.one_line_summary}</p>}
-            <div className="pf-library-colophon">
+            <p className="pf-library-summary" data-fan-summary hidden={!paper.one_line_summary} lang="zh-CN">{paper.one_line_summary}</p>
+            <div className="pf-library-colophon" data-fan-colophon>
               {domains.length > 0 && <span className="pf-library-domain-text">{domains.join(" · ")}</span>}
               <CommunityAttribution handle={paper.community_contributor} className="pf-library-credit" />
               <button type="button" className="pf-library-open-cue" onClick={openPaper}>
@@ -233,10 +233,9 @@ const LibraryPaperCard = memo(function LibraryPaperCard({
           <div className="pf-library-plate"><PaperSpecimenPlate paper={paper} domains={domains} /></div>
         </div>
 
-        {status.percent > 0 && (
-          <span className="pf-library-filament" aria-hidden="true" data-complete={status.percent === 100 || undefined}
-            style={{ "--pf-library-read-ratio": status.percent / 100 } as CSSProperties} />
-        )}
+        <span className="pf-library-filament" data-fan-filament hidden={status.percent <= 0} aria-hidden="true"
+          data-complete={status.percent === 100 || undefined}
+          style={{ "--pf-library-read-ratio": status.percent / 100 } as CSSProperties} />
       </article>
     </div>
   );
@@ -246,11 +245,11 @@ export function HomeLibraryCanvas({
   papers, sort, scope, scopeOptions, onScopeChange, processingByPaper, pendingPaperActions,
   justCompletedPaperIds, savingRatings, scrollToTopRequest, shortcutsPaused, onSortChange, onSelectPaper, onToggleStar,
   onDeletePaper, onCancelPaperJob, onRatePaper, onDropFiles,
-  onIngested, onCommunityImported, onToast, onScrollStateChange, onOpenBatchIngest, onFocalPaperChange,
+  onIngested, onCommunityImported, onToast, onScrollStateChange, onOpenBatchIngest, onFocalPaperChange, onFocalScrollChange,
   omniInputRef, onOmniVisibilityChange, onAskLibrary, onSearchDiscover,
 }: HomeLibraryCanvasProps) {
   const [selectedDomain, setSelectedDomain] = useState<PaperDomain | "">("");
-  const [focalIndex, setFocalIndex] = useState(0);
+  const [settledFocalIndex, setSettledFocalIndex] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [input, setInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -304,8 +303,9 @@ export function HomeLibraryCanvas({
 
   const paperOrder = useMemo(() => JSON.stringify(filteredPapers.map(({ id }) => id)), [filteredPapers]);
   const viewKey = JSON.stringify([scope, domain, sort]);
-  const { navigation, focal, requested } = useOverlapFan({
-    canvasRef, listRef, paperOrder, viewKey, onFocalChange: setFocalIndex, scrollToTopRequest, paused: shortcutsPaused,
+  const { navigation, focal, requested, fanFocus } = useOverlapFan({
+    canvasRef, listRef, paperOrder, viewKey, onFocalSettled: setSettledFocalIndex, onFocalScrollChange,
+    scrollToTopRequest, paused: shortcutsPaused,
   });
   const rulerPapers = useMemo(() => filteredPapers.map((paper) => ({ id: paper.id, title: paperTitle(paper) })), [filteredPapers]);
   useLayoutEffect(() => {
@@ -314,8 +314,7 @@ export function HomeLibraryCanvas({
   }, [viewKey, onScrollStateChange]);
   useSearchBarVisibility(canvasRef, formRef, onOmniVisibilityChange);
 
-  const currentIndex = Math.min(focalIndex, Math.max(0, filteredPapers.length - 1));
-  const focalPaper = filteredPapers[currentIndex] ?? null;
+  const focalPaper = filteredPapers[Math.min(settledFocalIndex, filteredPapers.length - 1)] ?? null;
   useLayoutEffect(() => { onFocalPaperChange(focalPaper); }, [focalPaper, onFocalPaperChange]);
   const actions = useMemo(() => ({ onSelectPaper, onToggleStar, onDeletePaper, onCancelPaperJob, onRatePaper }),
     [onSelectPaper, onToggleStar, onDeletePaper, onCancelPaperJob, onRatePaper]);
@@ -494,12 +493,12 @@ export function HomeLibraryCanvas({
               jobProgress={processingByPaper?.[paper.id]}
               pending={pendingPaperActions.has(paper.id)} completed={justCompletedPaperIds.has(paper.id)}
               savingRating={Object.hasOwn(savingRatings, paper.id)} actions={actions}
-              active={index === currentIndex} resume={paper.id === resumePaper?.id} index={index} onMove={moveToCard} />)}
+              resume={paper.id === resumePaper?.id} index={index} onMove={moveToCard} />)}
             {!filteredPapers.length && <p className="pf-library-no-results" role="status">暂无符合条件的论文</p>}
           </div>
         </> : <p className="pf-library-no-results">书库还没有论文</p>}
       </section>
-      <FanRuler papers={rulerPapers} focalIndex={currentIndex} onMove={moveToCard} />
+      <FanRuler papers={rulerPapers} focus={fanFocus} onMove={moveToCard} />
       {!publicMode && <div className="pf-library-drop-overlay" role="status" data-active={dragging || undefined} aria-hidden={!dragging}>
         <Upload size={26} aria-hidden="true" />松开以导入 PDF
       </div>}

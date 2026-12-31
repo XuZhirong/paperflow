@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { parseNotesBackup } from "../lib/notesBackup";
 import { exportBackupJson, importBackupJson, publicStore } from "../lib/publicStore";
-import { getCustomSource, setCustomSource } from "../lib/runtime";
+import { getCustomSource, getGatewayUrl, getOfficialDataUrl, setCustomSource } from "../lib/runtime";
 import type { Settings } from "../types/api";
 import type { CommunityGithubStatus } from "../types/community";
 import { GlassDialog } from "./GlassDialog";
@@ -139,11 +139,13 @@ export function LocalCommunitySettings({ draft, onChange, onBackupImported, onTo
 
   return <div className="pf-community-fields">
     <label className="pf-community-field">社区数据源
-      <input className="pf-input" value={draft.community_source_url ?? ""} placeholder="https://data.your-domain.com/published"
+      <input className="pf-input" value={draft.community_source_url ?? ""}
+        placeholder={`例如 ${getOfficialDataUrl() || "https://data.your-domain.com/published"}`}
         onChange={(event) => onChange({ community_source_url: event.target.value })} />
     </label>
     <label className="pf-community-field">社区提交网关
-      <input className="pf-input" value={draft.community_gateway_url ?? ""} placeholder="https://gw.your-domain.com"
+      <input className="pf-input" value={draft.community_gateway_url ?? ""}
+        placeholder={`例如 ${getGatewayUrl() || "https://gw.your-domain.com"}`}
         onChange={(event) => onChange({ community_gateway_url: event.target.value })} />
     </label>
     <div className="pf-community-actions">

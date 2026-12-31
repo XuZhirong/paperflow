@@ -11,7 +11,8 @@ export function CommunityHitPrompt({ hit, onImported, onParse }: {
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const details = [communityVersion(hit.arxiv_version), hit.contributor && `@${hit.contributor}`].filter(Boolean).join(" · ");
+  const contributor = hit.contributor ? `@${hit.contributor}` : "匿名提交";
+  const details = [communityVersion(hit.arxiv_version), contributor].filter(Boolean).join(" · ");
   const slug = hit.slug;
   if (!slug) return null;
   return <PopoverSurface className="pf-community-hit" offsetY={-3}>

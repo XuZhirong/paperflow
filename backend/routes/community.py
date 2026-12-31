@@ -31,7 +31,10 @@ from ..community.github_auth import (
 )
 from ..community.importer import ImportResult, import_paper_bundle
 from ..community.share import (
+    GatewayAnonymousDisabled,
     GatewayApprovalRequired,
+    GatewayAuthExpired,
+    GatewayRateLimited,
     ShareResult,
     SubmissionIneligible,
     check_gateway,
@@ -87,6 +90,7 @@ class PollRequest(BaseModel):
 
 class ShareRequest(BaseModel):
     allow_custom_gateway: bool = False
+    anonymous: bool = False
 
 
 class PrivateCounts(BaseModel):
@@ -118,7 +122,7 @@ def _github(request: Request) -> GitHubAuth:
     return request.app.state.community_github
 
 
-def _login(item: CatalogItem) -> str:
+def _login(item: CatalogItem) -> str | None:
     return item.contributor if isinstance(item.contributor, str) else item.contributor.github_login
 
 
@@ -290,14 +294,41 @@ async def community_share(
     try:
         check_gateway(settings.community_gateway_url, allow_custom)
     except GatewayApprovalRequired as exc:
-        raise HTTPException(403, str(exc)) from None
+        return JSONResponse(status_code=403, content={"detail": str(exc), "code": "custom_gateway_approval_required"})
     except CommunityError as exc:
         raise HTTPException(409, str(exc)) from None
-    credential = _github(request).credential()
-    if credential is None:
-        raise HTTPException(401, "Connect GitHub before sharing")
+
     try:
-        return await share_paper(db, paper_id, settings.community_gateway_url, credential, allow_custom_gateway=allow_custom)
+        if payload and payload.anonymous:
+            return await share_paper(
+                db, paper_id, settings.community_gateway_url, credential=None, allow_custom_gateway=allow_custom,
+            )
+        github = _github(request)
+        if github.credential() is None:
+            raise HTTPException(401, "未连接 GitHub")
+        credential = await github.valid_credential()
+        if credential is None:
+            raise HTTPException(401, "GitHub 授权已过期，请重新连接 GitHub")
+        retried = False
+        while True:
+            try:
+                return await share_paper(
+                    db, paper_id, settings.community_gateway_url, credential, allow_custom_gateway=allow_custom,
+                )
+            except GatewayAuthExpired:
+                token = credential.token.get_secret_value()
+                if not retried:
+                    refreshed = await github.refresh(force=True, expected_token=token)
+                    if refreshed is not None:
+                        credential = refreshed
+                        retried = True
+                        continue
+                await github.invalidate(expected_token=token)
+                raise HTTPException(401, "GitHub 授权已过期或已失效，请重新连接 GitHub") from None
+    except GatewayAnonymousDisabled as exc:
+        raise HTTPException(403, str(exc)) from None
+    except GatewayRateLimited as exc:
+        raise HTTPException(429, str(exc)) from None
     except SubmissionIneligible as exc:
         return _rejected_submission(str(exc))
     except BundleLimitError as exc:

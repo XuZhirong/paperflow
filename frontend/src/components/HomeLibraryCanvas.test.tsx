@@ -101,6 +101,11 @@ function mockLibraryGeometry({ fan = false, maxScroll = 1000 } = {}) {
   vi.stubGlobal("getComputedStyle", (element: Element) => {
     const style = computedStyle(element);
     if (element.matches(".pf-library-list[data-fan] > .pf-library-slot:not(:last-child)")) style.marginBlockEnd = "62px";
+    if (element.matches(".pf-library-card")) {
+      style.borderTopWidth = "1px";
+      style.paddingTop = "16px";
+    }
+    if (element.matches(".pf-library-rail")) style.minHeight = "30px";
     return style;
   });
 }
@@ -626,9 +631,9 @@ describe("HomeLibraryCanvas", () => {
     const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
     const translate = (card: HTMLElement) => Number(card.style.transform.match(/, (-?[\d.]+)px/)?.[1]);
     const initial = cards.map(translate);
-    const reveal = (name: string) => cards.map((card) => card.style.getPropertyValue(`--pf-fan-${name}-reveal`));
-    expect(reveal("thesis")).toEqual(["1.000", "0.000", "1.000"]);
-    expect(reveal("footer")).toEqual(["1.000", "0.000", "1.000"]);
+    const reveal = (name: string) => cards.map((card) => Number(card.querySelector<HTMLElement>(`[data-fan-${name}]`)!.style.opacity || "1"));
+    expect(reveal("summary")).toEqual([1, 0, 1]);
+    expect(reveal("colophon")).toEqual([1, 0, 1]);
 
     move(cards[1]!);
     time(84);
@@ -645,8 +650,8 @@ describe("HomeLibraryCanvas", () => {
     const gap = FAN_STEP + shiftBelow + 2 - CARD_HEIGHT * 1.006;
     expect(gap).toBeGreaterThanOrEqual(12);
     expect(gap).toBeLessThan(14);
-    expect(reveal("thesis")[1]).toBe("1.000");
-    expect(reveal("footer")[1]).toBe("1.000");
+    expect(reveal("summary")[1]).toBe(1);
+    expect(reveal("colophon")[1]).toBe(1);
     const frames = animation.mock.calls.length;
     time(1000);
     expect(animation).toHaveBeenCalledTimes(frames);
@@ -690,7 +695,9 @@ describe("HomeLibraryCanvas", () => {
     expect(first.parentElement?.hasAttribute("data-tucked")).toBe(true);
     expect(tucked.inert).toBe(false);
     expect(first.querySelector<HTMLElement>("[data-fan-actions]")?.inert).toBe(true);
-    expect(Number.parseFloat(first.style.getPropertyValue("--pf-fan-spine-center")) * 0.968).toBeCloseTo(15.5, 1);
+    const byline = first.querySelector<HTMLElement>("[data-fan-byline]")!;
+    const shift = Number(byline.style.transform.match(/translateY\((-?[\d.]+)px\)/)?.[1]);
+    expect((32 + shift) * 0.968).toBeCloseTo(15.5, 1);
 
     const added = paper("new", "Newly imported", { created_at: "2026-01-02" });
     render(<HomeLibraryCanvas {...libraryProps} papers={[added, ...libraryProps.papers]} onSelectPaper={onSelectPaper} />);
@@ -722,8 +729,44 @@ describe("HomeLibraryCanvas", () => {
     act(() => vi.advanceTimersByTime(1500));
     const card = host.querySelector<HTMLElement>(".pf-library-slot[data-focal] > .pf-library-card")!;
     expect(card.dataset.paperId).toBe("draft");
-    expect(card.style.getPropertyValue("--pf-fan-thesis-reveal")).toBe("1.000");
-    expect(card.style.getPropertyValue("--pf-fan-footer-reveal")).toBe("1.000");
+    expect(card.querySelector<HTMLElement>("[data-fan-summary]")!.style.opacity || "1").toBe("1");
+    expect(card.querySelector<HTMLElement>("[data-fan-colophon]")!.style.opacity || "1").toBe("1");
+  });
+
+  it("tracks the ruler during a scroll and reports only the settled focal paper", () => {
+    vi.useFakeTimers();
+    mockLibraryGeometry({ fan: true, maxScroll: 2400 });
+    const papers = Array.from({ length: 8 }, (_, index) => paper(`p-${index}`, `Paper ${index}`, {
+      created_at: `2026-01-1${7 - index}`,
+    }));
+    const onFocalPaperChange = vi.fn();
+    const onFocalScrollChange = vi.fn();
+    render(<HomeLibraryCanvas {...libraryProps} papers={papers} onFocalPaperChange={onFocalPaperChange}
+      onFocalScrollChange={onFocalScrollChange} />);
+    const time = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+    expect(onFocalPaperChange).toHaveBeenCalledExactlyOnceWith(papers[0]);
+    onFocalPaperChange.mockClear();
+
+    for (let step = 1; step <= 5; step += 1) {
+      scrollLibrary(FIRST_DOCK + step * FAN_STRIDE);
+      time(100);
+    }
+    expect(focalId()).not.toBe(papers[0]!.id);
+    expect(host.querySelector(".pf-fan-ruler [aria-current]")?.getAttribute("aria-label"))
+      .toBe(`定位论文：${papers.find(({ id }) => id === focalId())!.title}`);
+    expect(onFocalPaperChange).not.toHaveBeenCalled();
+    expect(onFocalScrollChange.mock.calls).toEqual([[true]]);
+    expect(host.querySelector(".pf-library-list")?.hasAttribute("data-fan-scrolling")).toBe(true);
+
+    time(350);
+    expect(focalId()).toBe(papers[5]!.id);
+    expect(onFocalPaperChange).toHaveBeenCalledExactlyOnceWith(papers[5]);
+    expect(onFocalScrollChange.mock.calls).toEqual([[true], [false]]);
+    expect(host.querySelector(".pf-library-list")?.hasAttribute("data-fan-scrolling")).toBe(false);
+
+    expect(pressLibraryKey("ArrowUp").defaultPrevented).toBe(true);
+    time(450);
+    expect(onFocalPaperChange.mock.calls).toEqual([[papers[5]], [papers[4]]]);
   });
 
   it("renders a single folio with figure fallback, thesis and independently clickable actions", () => {

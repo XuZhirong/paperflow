@@ -3,12 +3,14 @@ import { useIsPresent } from "motion/react";
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { ChromeButton, ModalSurface } from "./MotionSurfaces";
 
-export function GlassDialog({ title, close, busy, children, footer }: {
+export function GlassDialog({ title, close, busy, children, footer, className, footerClassName }: {
   title: string;
   close: () => void;
   busy?: boolean;
   children: ReactNode;
   footer?: ReactNode;
+  className?: string;
+  footerClassName?: string;
 }) {
   const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
@@ -48,7 +50,8 @@ export function GlassDialog({ title, close, busy, children, footer }: {
     };
   }, [present]);
 
-  return <ModalSurface className="pf-modal pf-community-modal" onClick={() => { if (!busy) close(); }}>
+  return <ModalSurface className={["pf-modal pf-community-modal", className].filter(Boolean).join(" ")}
+    onClick={() => { if (!busy) close(); }}>
     <div ref={dialog} className="pf-community-dialog-content" role="dialog" aria-modal="true"
       aria-labelledby={titleId} tabIndex={-1}>
       <header className="pf-modal-head">
@@ -56,7 +59,7 @@ export function GlassDialog({ title, close, busy, children, footer }: {
         <ChromeButton type="button" className="pf-icon-btn" aria-label="关闭" onClick={close} disabled={busy}><X size={16} /></ChromeButton>
       </header>
       <div className="pf-modal-body pf-community-fields">{children}</div>
-      {footer && <footer className="pf-modal-foot pf-community-actions">{footer}</footer>}
+      {footer && <footer className={["pf-modal-foot pf-community-actions", footerClassName].filter(Boolean).join(" ")}>{footer}</footer>}
     </div>
   </ModalSurface>;
 }

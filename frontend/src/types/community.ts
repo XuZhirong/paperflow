@@ -1,7 +1,7 @@
 import type { AnnotationBase, PaperBlock, PaperDetail, PaperLayoutHints, DiagramResponse, FocusMapResponse, ReadingStatus } from "./api";
 
 interface Contributor {
-  github_login: string;
+  github_login: string | null;
   submitted_at: string;
   app_version: string;
   models_used?: Record<string, string> | null;
@@ -23,7 +23,7 @@ export interface CommunityCatalogItem extends AssetPaths {
   canonical_key: string;
   slug: string;
   revision: string;
-  contributor: Contributor | { github_login: string } | string;
+  contributor: Contributor | { github_login: string | null } | string;
   title: string;
   title_zh?: string | null;
   arxiv_id?: string | null;
@@ -85,7 +85,7 @@ export interface CommunityCheckItem {
   slug?: string;
   revision?: string;
   arxiv_version?: string | number;
-  contributor?: string;
+  contributor?: string | null;
   title?: string;
   title_zh?: string;
   ai_rating?: number;

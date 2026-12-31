@@ -336,6 +336,10 @@ describe("DiscoverCanvas", () => {
     act(() => { media.matches = false; media.dispatchEvent(new Event("change")); });
     expect(list().hasAttribute("data-fan")).toBe(false);
     expect(first.style.transform).toBe("");
+    for (const node of first.querySelectorAll<HTMLElement>("[data-fan-byline], [data-fan-org], [data-fan-provenance], [data-fan-spine], [data-fan-body], [data-fan-actions], [data-fan-summary], [data-fan-colophon]")) {
+      expect(node.style.transform).toBe("");
+      expect(node.style.opacity).toBe("");
+    }
     expect(first.parentElement?.hasAttribute("data-tucked")).toBe(false);
     expect([spine.inert, preview.inert, actions.inert]).toEqual([true, false, false]);
   });
@@ -352,8 +356,8 @@ describe("DiscoverCanvas", () => {
     const cards = [...list().querySelectorAll<HTMLElement>("[data-fan-card]")];
     const isHidden = (card: HTMLElement) => card.parentElement?.hasAttribute("data-fan-hidden");
     expect(cards.filter((card) => !isHidden(card))).toHaveLength(4);
-    expect(cards.slice(0, 4).map((card) => card.style.getPropertyValue("--pf-fan-thesis-reveal")))
-      .toEqual(["1.000", "0.000", "0.000", "0.000"]);
+    expect(cards.slice(0, 4).map((card) => card.querySelector<HTMLElement>("[data-fan-summary]")!.style.opacity || "1"))
+      .toEqual(["1", "0", "0", "0"]);
     expect(cards[6]!.inert).toBe(true);
     expect(cards[6]!.style.transform).toBe("");
 
@@ -370,7 +374,12 @@ describe("DiscoverCanvas", () => {
     expect(cards[6]!.inert).toBe(false);
     expect(cards[6]!.style.transform).toContain("translate3d");
     expect(focalId()).toBe("fixture-6");
-    expect(styleWrites.mock.contexts.some((style) => style === farCard.style)).toBe(false);
+    const animatedStyles = (card: HTMLElement) => [card, ...card.querySelectorAll<HTMLElement>(
+      "[data-fan-byline], [data-fan-org], [data-fan-provenance], [data-fan-spine], [data-fan-body], [data-fan-actions], [data-fan-summary], [data-fan-colophon]",
+    )].map((node) => node.style);
+    const offscreenStyles = animatedStyles(farCard);
+    expect(styleWrites.mock.contexts.some((style) => offscreenStyles.includes(style as CSSStyleDeclaration))).toBe(false);
+    expect(styleWrites.mock.calls.every(([property]) => property === "opacity" || property === "transform")).toBe(true);
     expect(farAttributes).not.toHaveBeenCalled();
     expect(inertWrite).not.toHaveBeenCalled();
 
@@ -378,7 +387,8 @@ describe("DiscoverCanvas", () => {
     const attributeWrites = vi.spyOn(Element.prototype, "toggleAttribute");
     scroll(firstDock + 6 * STRIDE);
     time(48);
-    expect(styleWrites.mock.contexts.some((style) => cards.some((card) => card.style === style))).toBe(false);
+    const cardStyles = new Set(cards.flatMap(animatedStyles));
+    expect(styleWrites.mock.contexts.some((style) => cardStyles.has(style as CSSStyleDeclaration))).toBe(false);
     expect(attributeWrites.mock.contexts.some((element) => cards.some((card) => card.parentElement === element))).toBe(false);
     expect(inertWrite).not.toHaveBeenCalled();
   });

@@ -1,9 +1,10 @@
+import { hashJson, issueChallenge, issueSubmissionToken, requireAnonymous, verifyChallenge, verifySubmissionToken } from "./anonymous";
 import { previewHeaders, privateHeaders, submissionHeaders } from "./cors";
 import { bearerToken, githubUser, openSubmission } from "./githubApp";
 import { matchesSecret, verifyPreviewToken } from "./hmac";
 import { StagingBucket, UPLOAD_EXPIRY, streamObject } from "./s3";
 import { HttpError } from "./types";
-import type { Env, PreviewIndex } from "./types";
+import type { Env, PreviewIndex, UploadFile } from "./types";
 import {
   REVISION, configInteger, fileType, hex, isInternalKey, isSlug, readJson,
   validatePresign, validatePreviewIndex, validateSubmission,
@@ -11,6 +12,7 @@ import {
 
 const DAY = 86400;
 const PREVIEW_INDEX_TTL = 30;
+const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 function json(data: unknown, status = 200, headers: HeadersInit = privateHeaders) {
   return Response.json(data, { status, headers });
@@ -145,7 +147,22 @@ async function readCounter(kv: KVNamespace, key: string): Promise<number> {
   return Number(value);
 }
 
-async function presign(request: Request, env: Env, headers: Headers) {
+async function clientIpHash(request: Request) {
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (!ip || !/^[a-f0-9:.]{2,45}$/i.test(ip) || !/[.:]/.test(ip)) {
+    throw new HttpError(503, "client IP unavailable");
+  }
+  return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ip)));
+}
+
+async function presignUploads(env: Env, stagingId: string, [first, ...remaining]: [UploadFile, ...UploadFile[]]) {
+  const bucket = new StagingBucket(env);
+  // Prime aws4fetch's date/region key cache before signing the remaining files in parallel.
+  const firstUpload = await bucket.presign(stagingId, first);
+  return [firstUpload, ...await Promise.all(remaining.map((file) => bucket.presign(stagingId, file)))];
+}
+
+async function presignWithGitHub(request: Request, env: Env, headers: Headers) {
   const token = bearerToken(request);
   const { files, totalBytes } = await validatePresign(await readJson(request, 400));
   const minAge = configInteger(env.MIN_ACCOUNT_AGE_DAYS, 7, 0);
@@ -157,11 +174,7 @@ async function presign(request: Request, env: Env, headers: Headers) {
   if ((Date.now() - user.createdAt) / (DAY * 1000) < minAge) {
     throw new HttpError(403, "GitHub account is too new");
   }
-  const ip = request.headers.get("CF-Connecting-IP");
-  if (!ip || !/^[a-f0-9:.]{2,45}$/i.test(ip) || !/[.:]/.test(ip)) {
-    throw new HttpError(503, "client IP unavailable");
-  }
-  const ipHash = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ip)));
+  const ipHash = await clientIpHash(request);
   const date = new Date().toISOString().slice(0, 10);
   const userKey = `submissions:${date}:user:${user.id}`;
   const ipKey = `submissions:${date}:ip:${ipHash}`;
@@ -177,11 +190,7 @@ async function presign(request: Request, env: Env, headers: Headers) {
   if (totalBytes > globalLimit - globalBytes) throw new HttpError(429, "daily global staging limit reached");
 
   const stagingId = `${user.login.toLowerCase()}/${crypto.randomUUID()}`;
-  const bucket = new StagingBucket(env);
-  // Prime aws4fetch's date/region key cache before signing the remaining files in parallel.
-  const [first, ...remaining] = files;
-  const uploads = [await bucket.presign(stagingId, first)];
-  uploads.push(...await Promise.all(remaining.map((file) => bucket.presign(stagingId, file))));
+  const uploads = await presignUploads(env, stagingId, files);
   try {
     // KV has no transactions. Write the shared budget first and only release
     // signed URLs after all writes succeed.
@@ -194,13 +203,76 @@ async function presign(request: Request, env: Env, headers: Headers) {
   return json({ staging_id: stagingId, github_login: user.login, expires_in: UPLOAD_EXPIRY, uploads }, 200, headers);
 }
 
+async function presignAnonymously(request: Request, env: Env, headers: Headers) {
+  requireAnonymous(env);
+  const { files, totalBytes, slug, pow } = await validatePresign(await readJson(request, 400));
+  const { replayKey, ttl } = await verifyChallenge(env, pow, nowSeconds());
+  const kv = env.SUBMISSION_LIMITS;
+  if (await kv.get(replayKey) !== null) throw new HttpError(409, "challenge already used");
+
+  const anonIpLimit = configInteger(env.MAX_ANON_SUBMISSIONS_PER_IP_DAY, 20);
+  const globalLimit = configInteger(env.MAX_GLOBAL_DAILY_BYTES, 1610612736);
+  const ipHash = await clientIpHash(request);
+  const date = new Date().toISOString().slice(0, 10);
+  const anonIpKey = `submissions:${date}:anon-ip:${ipHash}`;
+  const globalKey = `submissions:${date}:bytes`;
+  const [anonIpCount, globalBytes] = await Promise.all([readCounter(kv, anonIpKey), readCounter(kv, globalKey)]);
+  if (anonIpCount >= anonIpLimit) throw new HttpError(429, "daily anonymous IP submission limit reached");
+  if (totalBytes > globalLimit - globalBytes) throw new HttpError(429, "daily global staging limit reached");
+
+  const stagingId = `_anon/${crypto.randomUUID()}`;
+  const filesDigest = await hashJson(files);
+  const submissionToken = await issueSubmissionToken(env, stagingId, slug, filesDigest, nowSeconds() + UPLOAD_EXPIRY);
+  const uploads = await presignUploads(env, stagingId, files);
+  try {
+    await kv.put(replayKey, "1", { expirationTtl: ttl });
+    await kv.put(globalKey, String(globalBytes + totalBytes), { expirationTtl: DAY });
+    await kv.put(anonIpKey, String(anonIpCount + 1), { expirationTtl: DAY });
+  } catch {
+    throw new HttpError(503, "submission limit temporarily unavailable");
+  }
+  return json({
+    staging_id: stagingId, github_login: null, submission_token: submissionToken, expires_in: UPLOAD_EXPIRY, uploads,
+  }, 200, headers);
+}
+
 async function submit(request: Request, env: Env, headers: Headers) {
-  const token = bearerToken(request);
+  const bearer = request.headers.has("Authorization") ? bearerToken(request) : null;
+  const submissionToken = request.headers.get("X-Submission-Token");
+  if (bearer === null) {
+    if (submissionToken === null) {
+      throw new HttpError(401, "GitHub bearer token or anonymous submission token required");
+    }
+    requireAnonymous(env);
+  }
   const manifest = await validateSubmission(await readJson(request, 400));
-  const { login } = await githubUser(token);
-  const owner = login.toLowerCase();
-  if (!manifest.staging_id.startsWith(`${owner}/`) || manifest.contributor.github_login.toLowerCase() !== owner) {
-    throw new HttpError(403, "staging owner mismatch");
+  let login: string | null = null;
+  if (bearer !== null) {
+    ({ login } = await githubUser(bearer));
+    const owner = login.toLowerCase();
+    if (!manifest.staging_id.startsWith(`${owner}/`) || manifest.contributor.github_login?.toLowerCase() !== owner) {
+      throw new HttpError(403, "staging owner mismatch");
+    }
+  } else {
+    const filesDigest = await hashJson(manifest.files);
+    await verifySubmissionToken(env, manifest.staging_id, manifest.slug, filesDigest, submissionToken ?? "", nowSeconds());
+    if (!manifest.staging_id.startsWith("_anon/") || manifest.contributor.github_login !== null) {
+      throw new HttpError(403, "anonymous submission cannot claim a GitHub login");
+    }
+    const prKey = `anon-pr:${manifest.staging_id}`;
+    const manifestHash = await hashJson(manifest);
+    const kv = env.SUBMISSION_LIMITS;
+    const existing = await kv.get(prKey);
+    if (existing !== null && existing !== manifestHash) {
+      throw new HttpError(409, "submission already bound to another manifest");
+    }
+    if (existing === null) {
+      try {
+        await kv.put(prKey, manifestHash, { expirationTtl: DAY });
+      } catch {
+        throw new HttpError(503, "submission limit temporarily unavailable");
+      }
+    }
   }
   const object = await new StagingBucket(env).read(`staging/${manifest.staging_id}/bundle.json`, "HEAD");
   if (object.status === 404) throw new HttpError(404, "staging bundle not found");
@@ -213,7 +285,8 @@ export default {
     const url = new URL(request.url);
     // Validate the path as received where the runtime retains its original form.
     const path = /^https?:\/\/[^/?#]+(\/[^?#]*)/i.exec(request.url)?.[1] ?? url.pathname;
-    const isSubmission = path === "/api/submit/presign" || path === "/api/submit/pr";
+    const isChallenge = path === "/api/submit/challenge";
+    const isSubmission = isChallenge || path === "/api/submit/presign" || path === "/api/submit/pr";
     const submitCors = isSubmission ? submissionHeaders(request, env) : undefined;
     try {
       if (path === "/health") {
@@ -232,8 +305,13 @@ export default {
       }
       if (submitCors) {
         if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: submitCors });
-        return requireMethod(request, ["POST", "OPTIONS"], submitCors) ??
-          await (path === "/api/submit/presign" ? presign(request, env, submitCors) : submit(request, env, submitCors));
+        const methodError = requireMethod(request, [isChallenge ? "GET" : "POST", "OPTIONS"], submitCors);
+        if (methodError) return methodError;
+        if (isChallenge) return json(await issueChallenge(env, nowSeconds()), 200, submitCors);
+        if (path === "/api/submit/pr") return await submit(request, env, submitCors);
+        return await (request.headers.has("Authorization")
+          ? presignWithGitHub(request, env, submitCors)
+          : presignAnonymously(request, env, submitCors));
       }
       throw new HttpError(404, "route not found");
     } catch (error) {

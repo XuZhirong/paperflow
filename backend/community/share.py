@@ -1,12 +1,15 @@
-"""Share a portable edition through the authenticated submission gateway."""
+"""Share a portable edition through the community submission gateway."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import json
 import re
 import tempfile
 from collections.abc import AsyncIterator, Iterable
+from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,11 +25,26 @@ from .bundle import BundleFile, CommunityError, GitHubLogin, Revision, Slug, pap
 from .export import eligible_key, export_paper_bundle
 from .github_auth import Credential
 
-_STAGING = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+_STAGING = re.compile(r"(?:_anon|[a-z0-9]+(?:-[a-z0-9]+)*)/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+_CHALLENGE = re.compile(r"[0-9]{1,15}\.([0-9]{2})\.[a-f0-9]{32}\.[a-f0-9]{64}")
+_ANONYMOUS_DISABLED = "anonymous submissions are disabled"
+_ANONYMOUS_IP_LIMIT = "daily anonymous IP submission limit reached"
 
 
 class GatewayApprovalRequired(CommunityError):
     """The configured gateway needs the user's explicit authorization."""
+
+
+class GatewayAuthExpired(CommunityError):
+    """The submission gateway rejected the GitHub access token."""
+
+
+class GatewayRateLimited(CommunityError):
+    """The gateway exhausted a submission quota."""
+
+
+class GatewayAnonymousDisabled(CommunityError):
+    """The gateway does not accept anonymous submissions."""
 
 
 class SubmissionIneligible(CommunityError):
@@ -41,8 +59,14 @@ class _Upload(BaseModel):
 
 class _Presign(BaseModel):
     staging_id: str
-    github_login: GitHubLogin
+    github_login: GitHubLogin | None
+    submission_token: str | None = Field(default=None, min_length=1, max_length=80)
     uploads: list[_Upload]
+
+
+class _Challenge(BaseModel):
+    challenge: str = Field(max_length=116)
+    difficulty: int = Field(ge=12, le=24, strict=True)
 
 
 class _PullRequest(BaseModel):
@@ -92,25 +116,80 @@ def check_gateway(gateway: str, allow_custom_gateway: bool) -> str:
     if not target:
         raise CommunityError("Community gateway is not configured")
     official = config.validate_community_url(config.OFFICIAL_COMMUNITY_GATEWAY_URL)
-    if target != official and not allow_custom_gateway:
-        raise GatewayApprovalRequired("Confirm this custom gateway before sharing your GitHub credential")
     if urlsplit(target).scheme != "https":
         raise CommunityError("The community gateway must use HTTPS")
+    if not allow_custom_gateway and httpx.URL(target) != httpx.URL(official):
+        raise GatewayApprovalRequired("请确认使用自定义社区提交网关")
     return target
 
 
-async def _gateway_post(gateway: str, route: str, token: str, data: dict) -> bytes:
+def _gateway_error(response: security.SafeFetchResult, *, attributed: bool) -> CommunityError:
+    status = response.status_code
+    try:
+        payload = json.loads(response.content)
+        error = payload.get("error") if isinstance(payload, dict) else None
+    except (ValueError, RecursionError):
+        error = None
+    if status == 401 and attributed:
+        return GatewayAuthExpired("Community gateway rejected GitHub authorization")
+    if status == 403 and error == _ANONYMOUS_DISABLED:
+        return GatewayAnonymousDisabled("社区暂未开放匿名分享，请勾选 GitHub 署名后提交")
+    if status == 429:
+        if error == _ANONYMOUS_IP_LIMIT:
+            return GatewayRateLimited("当前 IP 今日匿名分享次数已达上限，勾选 GitHub 署名可继续提交")
+        if error == "daily global staging limit reached":
+            return GatewayRateLimited("社区今日上传容量已达上限，请明天再试")
+        return GatewayRateLimited("社区今日提交次数已达上限，请明天再试")
+    if (status, error) in (
+        (400, "invalid or expired proof-of-work challenge"),
+        (409, "challenge already used"),
+        (401, "invalid or expired submission token"),
+    ):
+        return CommunityError("本次匿名分享凭证已失效，请重新提交")
+    return CommunityError(f"Community gateway returned HTTP {status}")
+
+
+async def _gateway_request(
+    gateway: str, route: str, *, headers: dict[str, str], data: dict | None = None,
+) -> bytes:
     try:
         response = await security.safe_fetch(
-            f"{gateway}/api/submit/{route}", method="POST", json_body=data,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            f"{gateway}/api/submit/{route}", method="GET" if data is None else "POST", json_body=data,
+            headers={"Accept": "application/json", **headers}, max_redirects=0,
             strict_public=True, max_bytes=512 * 1024,
         )
     except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, ValueError):
         raise CommunityError("Community gateway request failed") from None
     if response.status_code not in {200, 201}:
-        raise CommunityError(f"Community gateway returned HTTP {response.status_code}")
+        raise _gateway_error(response, attributed="Authorization" in headers)
     return response.content
+
+
+def _solve_pow(challenge: str, difficulty: int) -> str:
+    whole_bytes, remaining_bits = divmod(difficulty, 8)
+    zero_prefix = bytes(whole_bytes)
+    limit = 1 << (8 - remaining_bits)
+    prefix = f"{challenge}:".encode("ascii")
+    for nonce in count():
+        solution = str(nonce)
+        digest = hashlib.sha256(prefix + solution.encode("ascii")).digest()
+        if digest.startswith(zero_prefix) and digest[whole_bytes] < limit:
+            return solution
+
+
+async def _anonymous_proof(gateway: str) -> dict[str, str]:
+    raw = await _gateway_request(gateway, "challenge", headers={})
+    try:
+        proof = _Challenge.model_validate_json(raw)
+    except ValidationError:
+        raise CommunityError("社区网关返回了无效的匿名分享挑战") from None
+    match = _CHALLENGE.fullmatch(proof.challenge)
+    if not match or int(match[1]) != proof.difficulty:
+        raise CommunityError("社区网关返回了无效的匿名分享挑战")
+    return {
+        "challenge": proof.challenge,
+        "solution": await asyncio.to_thread(_solve_pow, proof.challenge, proof.difficulty),
+    }
 
 
 def _upload_headers(upload: _Upload, spec: BundleFile) -> dict[str, str]:
@@ -153,28 +232,36 @@ async def _put_file(upload: _Upload, headers: dict[str, str], output: Path, limi
 
 
 async def share_paper(
-    db: Database, paper_id: str, gateway: str, credential: Credential, *, allow_custom_gateway: bool = False,
+    db: Database, paper_id: str, gateway: str, credential: Credential | None = None, *, allow_custom_gateway: bool = False,
 ) -> ShareResult:
     gateway = check_gateway(gateway, allow_custom_gateway)
-    token = credential.token.get_secret_value()
+    headers = {"Authorization": f"Bearer {credential.token.get_secret_value()}"} if credential else {}
     with tempfile.TemporaryDirectory(prefix="paperflow-share-") as tmp:
         output = Path(tmp)
-        export = await export_paper_bundle(db, paper_id, output, contributor=credential.login)
+        export = await export_paper_bundle(db, paper_id, output, contributor=credential.login if credential else None)
         bundle = export.bundle
         # Recheck the exact snapshot being uploaded in case it changed after preflight.
         if reason := _quality_issue(bundle.paper, bundle.blocks):
             raise SubmissionIneligible(reason)
-        raw = await _gateway_post(gateway, "presign", token, {
+        data = {
             "canonical_key": bundle.canonical_key, "slug": bundle.slug, "files": export.manifest["files"],
-        })
+        }
+        if credential is None:
+            data["pow"] = await _anonymous_proof(gateway)
+        raw = await _gateway_request(gateway, "presign", headers=headers, data=data)
         try:
             presign = _Presign.model_validate_json(raw)
         except ValidationError:
             raise CommunityError("Invalid gateway upload response") from None
-        if (
-            presign.github_login.casefold() != credential.login.casefold()
-            or not _STAGING.fullmatch(presign.staging_id)
-            or presign.staging_id.split("/")[0] != credential.login.lower()
+        if not _STAGING.fullmatch(presign.staging_id):
+            raise CommunityError("Gateway returned an invalid staging ID")
+        if credential is None:
+            if presign.github_login is not None or not presign.staging_id.startswith("_anon/") or not presign.submission_token:
+                raise CommunityError("Gateway returned an invalid anonymous submission identity")
+            headers = {"X-Submission-Token": presign.submission_token}
+        elif (
+            presign.github_login is None or presign.github_login.casefold() != credential.login.casefold()
+            or not presign.staging_id.startswith(f"{credential.login.lower()}/")
         ):
             raise CommunityError("Gateway upload identity does not match GitHub login")
         specs = {file.path: file for file in export.files}
@@ -189,7 +276,7 @@ async def share_paper(
         for result in uploads:
             if isinstance(result, BaseException):
                 raise result
-        raw = await _gateway_post(gateway, "pr", token, {
+        raw = await _gateway_request(gateway, "pr", headers=headers, data={
             "staging_id": presign.staging_id, "manifest": {**export.manifest, "staging_id": presign.staging_id},
         })
         try:

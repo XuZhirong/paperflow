@@ -30,8 +30,8 @@ export function previewHeaders(request: Request, env: Env): Headers {
 export function submissionHeaders(request: Request, env: Env): Headers {
   const headers = originHeaders(request, env);
   if (request.method === "OPTIONS") {
-    headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-    headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Submission-Token");
     headers.set("Access-Control-Max-Age", "86400");
   }
   return headers;

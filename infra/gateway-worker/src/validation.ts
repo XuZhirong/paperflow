@@ -7,7 +7,7 @@ export const LOGIN = /^[a-z\d]+(?:-[a-z\d]+)*$/i;
 const ARXIV = /^arxiv:(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Za-z]{2})?\/\d{7})$/;
 const DOI = /^doi:10\.\d{4,9}\/[^\s<>"{}|\\^\x60\u0000-\u001f\u007f-\u009f]+$/u;
 const SHA256 = /^[a-f0-9]{64}$/;
-const STAGING_ID = /^[a-z\d]+(?:-[a-z\d]+)*\/[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/;
+const STAGING_ID = /^(?:_anon|[a-z\d]+(?:-[a-z\d]+)*)\/[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/;
 const ASSET = /^assets\/[A-Za-z0-9_][A-Za-z0-9._-]*\.(webp|png|jpg|jpeg|svg)$/;
 const MAX_FILE_BYTES = 150 * 1024 * 1024;
 const MAX_BUNDLE_BYTES = 250 * 1024 * 1024;
@@ -99,7 +99,7 @@ export async function validatePresign(value: unknown) {
   if (!record(value) || !isSlug(value.slug) || !await matchesSlug(value.canonical_key, value.slug)) {
     throw new HttpError(400, "invalid canonical_key or slug");
   }
-  return validateFiles(value.files);
+  return { ...validateFiles(value.files), slug: value.slug, pow: value.pow };
 }
 
 export async function validateSubmission(value: unknown): Promise<SubmissionManifest> {
@@ -109,7 +109,8 @@ export async function validateSubmission(value: unknown): Promise<SubmissionMani
   const manifest = value.manifest;
   if (manifest.staging_id !== value.staging_id || !isSlug(manifest.slug) ||
       typeof manifest.revision !== "string" || !REVISION.test(manifest.revision) ||
-      !record(manifest.contributor) || !isLogin(manifest.contributor.github_login)) {
+      !record(manifest.contributor) ||
+      (manifest.contributor.github_login !== null && !isLogin(manifest.contributor.github_login))) {
     throw new HttpError(400, "invalid manifest");
   }
   if (typeof manifest.canonical_key !== "string" || !await matchesSlug(manifest.canonical_key, manifest.slug)) {

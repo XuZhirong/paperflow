@@ -1,10 +1,12 @@
-import type { CSSProperties } from "react";
+import { useSyncExternalStore, type CSSProperties } from "react";
+import type { FanFocus } from "../hooks/useOverlapFan";
 
-export function FanRuler({ papers, focalIndex, onMove }: {
+export function FanRuler({ papers, focus, onMove }: {
   papers: readonly { id: string; title: string }[];
-  focalIndex: number;
+  focus: FanFocus;
   onMove: (index: number) => void;
 }) {
+  const focalIndex = useSyncExternalStore(focus.subscribe, focus.getIndex);
   if (papers.length < 5) return null;
   const count = Math.min(24, papers.length);
   const sampled = Array.from({ length: count }, (_, i) => Math.round(i * (papers.length - 1) / (count - 1)));

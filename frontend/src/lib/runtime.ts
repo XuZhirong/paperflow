@@ -118,8 +118,10 @@ export function normalizePublicSource(raw: string | null | undefined): string | 
 const CUSTOM_SOURCE_KEY = "pf_custom_source_url";
 let sessionSource: string | null | undefined;
 
-export const getOfficialDataUrl = () => normalizePublicSource(import.meta.env.VITE_PUBLIC_DATA_URL) ?? "";
-export const getGatewayUrl = () => normalizePublicSource(import.meta.env.VITE_SUBMIT_GATEWAY_URL) ?? "";
+export const getOfficialDataUrl = () =>
+  normalizePublicSource(import.meta.env.VITE_PUBLIC_DATA_URL ?? "https://paperflow-cdn.nowlab.app/published") ?? "";
+export const getGatewayUrl = () =>
+  normalizePublicSource(import.meta.env.VITE_SUBMIT_GATEWAY_URL ?? "https://paperflow-api.nowlab.app") ?? "";
 export const getCustomSource = () => sessionSource !== undefined
   ? sessionSource
   : normalizePublicSource(readLocalValue(CUSTOM_SOURCE_KEY));

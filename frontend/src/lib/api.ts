@@ -76,12 +76,14 @@ import type {
 export class ApiError extends Error {
   status: number;
   detail: string;
+  code?: string;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code?: string) {
     super(detail || `HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.code = code;
   }
 }
 
@@ -127,8 +129,10 @@ async function request<T>(
 
   if (!res.ok) {
     let detail = "";
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { detail?: unknown; message?: unknown };
+      const data = (await res.json()) as { detail?: unknown; message?: unknown; code?: unknown };
+      if (typeof data.code === "string") code = data.code;
       if (typeof data.detail === "string") {
         detail = data.detail;
       } else if (Array.isArray(data.detail)) {
@@ -162,7 +166,7 @@ async function request<T>(
         detail = "请求未能完成，请稍后重试";
       }
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, detail, code);
   }
 
   if (res.status === 204) {
@@ -475,17 +479,21 @@ export const api = {
   importCommunity: (slug: string, upgrade = false) =>
     request<CommunityImportResult>("/api/community/import", { method: "POST", body: { slug, upgrade } }),
   getCommunityGithubStatus: () => request<CommunityGithubStatus>("/api/community/github/status"),
-  startCommunityGithubDevice: () =>
-    request<CommunityDeviceStart>("/api/community/github/device-start", { method: "POST" }),
+  startCommunityGithubDevice: (signal?: AbortSignal) =>
+    request<CommunityDeviceStart>("/api/community/github/device-start", { method: "POST", signal }),
   pollCommunityGithubDevice: (deviceCode: string, signal?: AbortSignal) =>
     request<CommunityDevicePoll>("/api/community/github/device-poll", { method: "POST", body: { device_code: deviceCode }, signal }),
   disconnectCommunityGithub: () =>
     request<CommunityGithubStatus>("/api/community/github/disconnect", { method: "DELETE" }),
   previewCommunityShare: (paperId: string) =>
     request<CommunitySharePreview>(`/api/papers/${encodeURIComponent(paperId)}/community-preview`, { method: "POST" }),
-  shareCommunity: (paperId: string, allowCustomGateway: boolean) =>
+  shareCommunity: (paperId: string, options?: { allowCustomGateway?: boolean; anonymous?: boolean } | boolean) =>
     request<CommunityShareResult>(`/api/papers/${encodeURIComponent(paperId)}/community-share`, {
-      method: "POST", body: { allow_custom_gateway: allowCustomGateway },
+      method: "POST",
+      body: {
+        allow_custom_gateway: typeof options === "boolean" ? options : options?.allowCustomGateway ?? false,
+        anonymous: typeof options === "object" ? options.anonymous ?? false : false,
+      },
     }),
   importLibraryNotes: (backup: NotesBackup) =>
     request<NotesImportResult>("/api/library/import-notes", { method: "POST", body: backup }),

@@ -1,7 +1,18 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { getGithubRepo } from "./runtime";
+import { getGatewayUrl, getGithubRepo, getOfficialDataUrl } from "./runtime";
 
 afterEach(() => vi.unstubAllEnvs());
+
+it.each([
+  [undefined, undefined, "https://paperflow-cdn.nowlab.app/published", "https://paperflow-api.nowlab.app"],
+  ["", "", "", ""],
+  ["https://data.example.com/published/", "https://gateway.example.com/", "https://data.example.com/published", "https://gateway.example.com"],
+])("resolves community URLs with source %s and gateway %s", (source, gateway, expectedSource, expectedGateway) => {
+  vi.stubEnv("VITE_PUBLIC_DATA_URL", source);
+  vi.stubEnv("VITE_SUBMIT_GATEWAY_URL", gateway);
+  expect(getOfficialDataUrl()).toBe(expectedSource);
+  expect(getGatewayUrl()).toBe(expectedGateway);
+});
 
 it.each([
   "project-owner/Reader_App",

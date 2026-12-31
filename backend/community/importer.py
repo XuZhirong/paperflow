@@ -110,7 +110,8 @@ async def import_paper_bundle(db: Database, source: str, item: CatalogItem, *, u
         catalog_login = item.contributor
     else:
         catalog_login = item.contributor.github_login
-    if bundle.contributor.github_login.casefold() != catalog_login.casefold():
+    bundle_login = bundle.contributor.github_login
+    if (bundle_login.casefold() if bundle_login else None) != (catalog_login.casefold() if catalog_login else None):
         raise CommunityError("Community contributor does not match its catalog entry")
 
     candidate_id = existing.id if existing else new_id("pap_")

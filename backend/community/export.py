@@ -173,13 +173,13 @@ def _build_export(
     blocks: list[dict[str, Any]],
     diagram: dict[str, Any] | None,
     *,
-    contributor: str,
+    contributor: str | None = None,
 ) -> ExportResult:
     key = eligible_key(paper["arxiv_id"], paper["doi"], paper["pipeline_state"], paper["canonical_key"])
     if key is None:
         raise CommunityError("Only completed or partial papers with an arXiv ID or DOI can be shared")
     slug = canonical_slug(key)
-    login = Contributor(
+    attribution = Contributor(
         github_login=contributor, submitted_at=paper["updated_at"], app_version=__version__,
         models_used=scrub_value(paper.get("models_used")),
     )
@@ -269,7 +269,7 @@ def _build_export(
         "slug": slug,
         "arxiv_version": public_paper.arxiv_version,
         "exported_at": paper["updated_at"],
-        "contributor": login.model_dump(mode="json"),
+        "contributor": attribution.model_dump(mode="json"),
         "paper": public_paper.model_dump(mode="json", include=set(PAPER_FIELDS)),
         "blocks": [block.model_dump(mode="json", exclude={"paper_id"}) for block in public_blocks],
         "diagram": public_diagram.model_dump(mode="json", exclude={"paper_id"}) if public_diagram else None,
@@ -304,7 +304,7 @@ def _build_export(
     return ExportResult(bundle, manifest, files, raw_size + len(wire))
 
 
-async def export_paper_bundle(db: Database, paper_id: str, output: Path, *, contributor: str) -> ExportResult:
+async def export_paper_bundle(db: Database, paper_id: str, output: Path, *, contributor: str | None = None) -> ExportResult:
     """Export into an empty directory owned by the caller."""
     async with read_snapshot(db.db_path) as conn:
         columns = {row["name"] for row in await conn.execute_fetchall("PRAGMA table_info(papers)")}

@@ -428,6 +428,9 @@
   min-width: 0;
 }
 
+.pf-discover-byline > [data-fan-org] { display: flex; flex: none; }
+.pf-discover-byline > [data-fan-org]:empty { display: none; }
+
 .pf-discover-org-mark {
   --pf-org-tint: var(--pf-text-muted);
   position: relative;
@@ -573,7 +576,7 @@
   white-space: nowrap;
 }
 
-.pf-discover-colophon {
+.pf-discover-colophon:not([hidden]) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -690,6 +693,11 @@
   background: var(--pf-accent-hover);
   color: var(--pf-on-accent-hover);
 }
+.pf-discover-list[data-fan-scrolling] .pf-discover-action-btn { transition-property: transform; }
+.pf-discover-list[data-fan-scrolling] > :not([data-fan-hidden])
+  :is([data-fan-body], [data-fan-actions], [data-fan-summary], [data-fan-colophon]) {
+  will-change: opacity;
+}
 
 /* The pagination row fills the scroll runway after the list, so its controls follow the last folio. */
 .pf-discover-canvas:has(.pf-discover-list[data-fan]) { overflow-anchor: none; }
@@ -721,18 +729,8 @@
   transition-property: border-color;
 }
 .pf-discover-list[data-fan] .pf-discover-rail { flex: 0 0 var(--pf-discover-rail-height); }
-.pf-discover-provenance { opacity: var(--pf-fan-provenance-reveal); }
-.pf-discover-list[data-fan] .pf-discover-byline {
-  translate: 0 calc((var(--pf-fan-spine-center, 15.5px) - 1px - var(--pf-discover-card-top) -
-    var(--pf-discover-rail-height) / 2) * var(--pf-fan-tucked));
-}
-.pf-discover-byline > .pf-discover-org-mark { scale: calc(1 - 0.18 * var(--pf-fan-tucked)); }
-.pf-discover-list[data-fan] :is(.pf-discover-row-main, .pf-discover-action-col) {
-  opacity: var(--pf-fan-body-reveal, 1);
-}
 .pf-discover-list[data-fan] .pf-discover-row-main:focus-visible { outline-offset: -2px; }
 .pf-discover-list[data-fan] :is(.pf-discover-tldr, .pf-discover-abstract-snippet, .pf-discover-reason) {
-  opacity: var(--pf-fan-thesis-reveal, 1);
   animation: none;
 }
 .pf-discover-list[data-fan] .pf-discover-colophon {
@@ -740,7 +738,6 @@
   flex-wrap: nowrap;
   margin-block-start: 10px;
   overflow: hidden;
-  opacity: var(--pf-fan-footer-reveal, 1);
 }
 .pf-discover-list[data-fan] .pf-discover-topics { flex-wrap: nowrap; white-space: nowrap; }
 .pf-discover-canvas:not(:has(.pf-discover-list[data-fan])) > .pf-fan-ruler { display: none; }

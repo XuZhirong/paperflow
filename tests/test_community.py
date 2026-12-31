@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -30,6 +31,7 @@ from backend.community.bundle import (
 from backend.community.export import export_paper_bundle
 from backend.community.privacy import scrub_text, scrub_value
 from backend.community.seed_export import seed_export
+from backend.community.share import SubmissionIneligible, check_gateway, share_paper
 from backend.db import Database
 from backend.main import create_app
 from backend.schemas import (
@@ -45,6 +47,7 @@ TOKEN_HEADER = {"X-PF-Token": "community-test-local-client-token"}
 SOURCE_URL = "https://community.example/published"
 GATEWAY = "https://gw.example.org"
 LOGIN = "wave1-tester"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 
 
 @pytest.mark.parametrize("url", [
@@ -529,6 +532,29 @@ async def test_import_idempotency_upgrade_and_search(app_env, source_db, public_
         assert any(hit["paper_id"] == paper_id for hit in queried.json()["hits"])
 
 
+@pytest.mark.parametrize(("bundle_login", "catalog_login"), [(None, None), (None, LOGIN), (LOGIN, None)])
+async def test_import_checks_anonymous_catalog_attribution(app_env, source_db, public_dns, tmp_path, bundle_login, catalog_login):
+    _, client, target = app_env
+    paper, _ = await populate_paper(source_db)
+    output = tmp_path / "export"
+    exported = await export_paper_bundle(source_db, paper.id, output, contributor=bundle_login)
+    await client.patch("/api/settings", json={"community_source_url": SOURCE_URL})
+    with respx.mock(assert_all_called=False) as routes:
+        item, _ = mock_edition(routes, exported, output)
+        item["contributor"] = {"github_login": catalog_login}
+        mock_catalog(routes, item)
+        hit = (await client.post("/api/community/check", json={"input": paper.arxiv_id})).json()["items"][0]
+        assert hit["status"] == "community_hit" and hit.get("contributor") == catalog_login
+        result = await client.post("/api/community/import", json={"slug": item["slug"]})
+        if bundle_login != catalog_login:
+            assert result.status_code == 502
+            assert result.json()["detail"] == "Community contributor does not match its catalog entry"
+        else:
+            assert result.status_code == 200, result.text
+            imported = await target.get_paper(result.json()["paper_id"])
+            assert imported.source_origin == "community" and imported.community_contributor is None
+
+
 async def test_import_only_discovers_structured_asset_references(app_env, source_db, public_dns, tmp_path):
     _, client, target = app_env
     paper, directory = await populate_paper(source_db)
@@ -701,19 +727,24 @@ async def test_github_device_flow_and_token_mode(app_env, public_dns, monkeypatc
     app, client, db = app_env
     monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
     current = 100.0
-    monkeypatch.setattr(github_auth, "time", type("Clock", (), {"monotonic": lambda: current}))
+    monkeypatch.setattr(github_auth, "time", type("Clock", (), {
+        "monotonic": lambda: current, "time": lambda: 1_800_000_000 + current,
+    }))
     start_url = "https://github.com/login/device/code"
-    poll_url = "https://github.com/login/oauth/access_token"
     token = "gho_offline_test_token_1234"
+    refresh_token = "ghr_offline_test_token_1234"
     with respx.mock as routes:
         start = routes.post(start_url).mock(return_value=httpx.Response(200, json={
             "device_code": "remote-secret-code", "user_code": "AAAA-BBBB", "verification_uri": "https://github.com/login/device",
             "expires_in": 600, "interval": 5,
         }))
-        poll = routes.post(poll_url).mock(side_effect=[
+        poll = routes.post(GITHUB_TOKEN_URL).mock(side_effect=[
             httpx.Response(200, json={"error": "authorization_pending"}),
             httpx.Response(200, json={"error": "slow_down"}),
-            httpx.Response(200, json={"access_token": token, "scope": "read:user", "token_type": "bearer"}),
+            httpx.Response(200, json={
+                "access_token": token, "scope": "read:user", "token_type": "bearer", "expires_in": 28_800,
+                "refresh_token": refresh_token, "refresh_token_expires_in": 15_811_200,
+            }),
         ])
         user = routes.get("https://api.github.com/user").mock(return_value=httpx.Response(200, json={
             "login": LOGIN, "avatar_url": "https://avatars.githubusercontent.com/u/1",
@@ -737,35 +768,262 @@ async def test_github_device_flow_and_token_mode(app_env, public_dns, monkeypatc
         assert poll.call_count == 3
     token_path = db.asset_data_dir / ".github_token"
     assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
-    assert app.state.community_github.credential().login == LOGIN
+    stored = app.state.community_github.credential()
+    assert stored.login == LOGIN and stored.refresh_token.get_secret_value() == refresh_token
+    assert stored.expires_at == 1_800_000_000 + current + 28_800
+    assert stored.refresh_token_expires_at == 1_800_000_000 + current + 15_811_200
     status = await client.get("/api/community/github/status")
-    assert status.json()["login"] == LOGIN and token not in status.text
+    assert status.json()["login"] == LOGIN
+    assert token not in status.text and refresh_token not in status.text and refresh_token not in connected.text
     assert not (await client.delete("/api/community/github/disconnect")).json()["connected"]
     assert not token_path.exists()
 
 
-@pytest.mark.parametrize("custom", [False, True])
-async def test_community_share_upload_contract(app_env, public_dns, monkeypatch, custom):
+async def test_github_loads_legacy_credential(tmp_path):
+    path = tmp_path / ".github_token"
+    path.write_text(json.dumps({"token": "gho_legacy_offline_token", "login": LOGIN}), encoding="utf-8")
+    path.chmod(0o600)
+    auth = github_auth.GitHubAuth(tmp_path)
+    with respx.mock:
+        credential = await auth.valid_credential()
+    assert auth.status().connected and credential.login == LOGIN
+    assert credential.refresh_token is credential.expires_at is credential.refresh_token_expires_at is None
+
+
+async def test_github_refresh_rotates_before_expiry_and_reuses_new_token(tmp_path, public_dns, monkeypatch):
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    now = 1_800_000_000.0
+    monkeypatch.setattr(github_auth, "time", type("Clock", (), {"time": lambda: now}))
+    auth = github_auth.GitHubAuth(tmp_path)
+    original = github_auth.Credential(
+        token="gho_original_offline_token", login=LOGIN, avatar_url="https://avatars.githubusercontent.com/u/1",
+        expires_at=now + 300, refresh_token="ghr_original_offline_token", refresh_token_expires_at=now + 10_000,
+    )
+    auth._save(original)
+    refresh_tokens = iter(["ghr_original_offline_token", "ghr_rotated_offline_token_1"])
+    rotations = iter([1, 2])
+
+    async def exchange(request):
+        assert request.headers["accept"] == "application/json"
+        assert request.content.decode() == (
+            f"client_id=unit-test-client&grant_type=refresh_token&refresh_token={next(refresh_tokens)}"
+        )
+        await asyncio.sleep(0)
+        rotation = next(rotations)
+        return httpx.Response(200, json={
+            "access_token": f"gho_rotated_offline_token_{rotation}", "expires_in": 28_800,
+            "refresh_token": f"ghr_rotated_offline_token_{rotation}", "refresh_token_expires_in": 15_811_200,
+        })
+
+    with respx.mock as routes:
+        refresh = routes.post(GITHUB_TOKEN_URL).mock(side_effect=exchange)
+        assert await auth.valid_credential() == original and not refresh.called
+        now += 240
+        first, concurrent = await asyncio.gather(auth.valid_credential(), auth.valid_credential())
+        assert refresh.call_count == 1
+        assert first == concurrent == auth.credential()
+        assert first.login == LOGIN and first.avatar_url == original.avatar_url
+        assert first.expires_at == now + 28_800 and first.refresh_token_expires_at == now + 15_811_200
+        assert stat.S_IMODE((tmp_path / ".github_token").stat().st_mode) == 0o600
+        await auth.invalidate(expected_token=original.token.get_secret_value())
+        assert auth.credential() == first
+        now = first.expires_at
+        assert auth.status().connected
+        second, concurrent = await asyncio.gather(auth.refresh(force=True), auth.refresh(force=True))
+        assert second == concurrent == auth.credential()
+        assert refresh.call_count == 2
+        assert second.refresh_token.get_secret_value() == "ghr_rotated_offline_token_2"
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(401), httpx.Response(200, json={"error": "bad_refresh_token"}),
+    httpx.Response(400, json={"error": "invalid_grant"}), httpx.Response(401, json={"error": "access_denied"}),
+    httpx.Response(401, json={"message": "Bad credentials"}),
+], ids=["bare-401", "bad-refresh-token", "invalid-grant", "access-denied", "bad-credentials-401"])
+async def test_github_refresh_clears_definitively_rejected_credential(tmp_path, public_dns, monkeypatch, failure):
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    auth = github_auth.GitHubAuth(tmp_path)
+    auth._save(github_auth.Credential(
+        token="gho_expired_offline_token", login=LOGIN, expires_at=0, refresh_token="ghr_expired_offline_token",
+    ))
+    with respx.mock as routes:
+        routes.post(GITHUB_TOKEN_URL).mock(return_value=failure)
+        assert await auth.valid_credential() is None
+    assert not (tmp_path / ".github_token").exists()
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(400),
+    httpx.Response(401, json={"error": "temporarily_unavailable"}),
+    httpx.Response(401, json={"error": "incorrect_client_credentials"}),
+    httpx.Response(401, json={"message": "Private upstream response"}),
+    httpx.Response(400, json={"error": "new_unknown_error"}),
+    httpx.Response(503, text="<html>Private upstream response</html>"),
+    httpx.ConnectError("Private upstream response"),
+    httpx.Response(200, json={"error": "temporarily_unavailable", "error_description": "Private upstream response"}),
+    httpx.Response(200, json={"access_token": "gho_unsafe_scope_token", "scope": "read:user,repo"}),
+    httpx.Response(200, json={"access_token": "Private upstream response", "scope": "read:user"}),
+    httpx.Response(200, json={"access_token": "gho_offline_test_token", "refresh_token": "Private upstream response"}),
+], ids=[
+    "bare-400", "transient-401", "incorrect-client", "unknown-401", "unknown-error", "http-503", "network",
+    "transient-oauth-error", "scope", "access-token-format", "refresh-token-format",
+])
+async def test_github_refresh_preserves_credential_on_unusable_response(tmp_path, public_dns, monkeypatch, failure):
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    auth = github_auth.GitHubAuth(tmp_path)
+    original = github_auth.Credential(
+        token="gho_current_offline_token", login=LOGIN,
+        expires_at=github_auth.time.time() + 300, refresh_token="ghr_current_offline_token",
+    )
+    auth._save(original)
+    with respx.mock as routes:
+        routes.post(GITHUB_TOKEN_URL).mock(side_effect=[failure])
+        with pytest.raises(github_auth.GitHubAuthError) as err:
+            await auth.refresh(force=True)
+    assert "Private upstream response" not in str(err.value)
+    assert auth.credential() == original
+
+
+async def test_github_refresh_saves_rotation_after_the_waiter_is_cancelled(tmp_path, public_dns, monkeypatch):
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    auth = github_auth.GitHubAuth(tmp_path)
+    auth._save(github_auth.Credential(
+        token="gho_expired_offline_token", login=LOGIN, expires_at=0, refresh_token="ghr_current_offline_token",
+    ))
+    exchanging = asyncio.Event()
+    finish_exchange = asyncio.Event()
+
+    async def exchange(request):
+        assert b"refresh_token=ghr_current_offline_token" in request.content
+        exchanging.set()
+        await finish_exchange.wait()
+        return httpx.Response(200, json={
+            "access_token": "gho_rotated_offline_token", "refresh_token": "ghr_rotated_offline_token",
+            "scope": None, "expires_in": 28_800,
+        })
+
+    with respx.mock as routes:
+        refresh = routes.post(GITHUB_TOKEN_URL).mock(side_effect=exchange)
+        pending = asyncio.create_task(auth.valid_credential())
+        await asyncio.wait_for(exchanging.wait(), timeout=2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        next_call = asyncio.create_task(auth.valid_credential())
+        finish_exchange.set()
+        updated = await asyncio.wait_for(next_call, timeout=2)
+    assert updated == auth.credential()
+    assert updated.refresh_token.get_secret_value() == "ghr_rotated_offline_token"
+    assert refresh.call_count == 1
+
+
+async def test_forced_github_refresh_uses_newer_refresh_token_if_its_access_token_expired(tmp_path, public_dns, monkeypatch):
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    auth = github_auth.GitHubAuth(tmp_path)
+    auth._save(github_auth.Credential(
+        token="gho_newer_offline_token", login=LOGIN, expires_at=0, refresh_token="ghr_newer_offline_token",
+    ))
+
+    def exchange(request):
+        assert b"refresh_token=ghr_newer_offline_token" in request.content
+        return httpx.Response(200, json={"access_token": "gho_rotated_offline_token"})
+
+    with respx.mock as routes:
+        routes.post(GITHUB_TOKEN_URL).mock(side_effect=exchange)
+        updated = await auth.refresh(force=True, expected_token="gho_replaced_offline_token")
+    assert updated == auth.credential()
+    assert updated.token.get_secret_value() == "gho_rotated_offline_token"
+
+
+async def test_attributed_share_without_a_github_credential_is_distinct_from_expiry(app_env, monkeypatch):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    shared = await client.post(f"/api/papers/{paper.id}/community-share")
+    assert shared.status_code == 401
+    assert shared.json()["detail"] == "未连接 GitHub"
+
+
+def test_equivalent_official_gateway_url_does_not_require_consent():
+    gateway = "https://PAPERFLOW-api.nowlab.app:443"
+    assert check_gateway(f"{gateway}/", allow_custom_gateway=False) == gateway
+
+
+@pytest.mark.parametrize("refresh_token", [None, "ghr_expired_offline_token"])
+async def test_community_share_rejects_expired_credential_before_upload(app_env, monkeypatch, refresh_token):
+    app, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    app.state.community_github._save(github_auth.Credential(
+        token="gho_expired_offline_token", login=LOGIN, expires_at=0,
+        refresh_token=refresh_token, refresh_token_expires_at=0 if refresh_token else None,
+    ))
+    with respx.mock:
+        status = await client.get("/api/community/github/status")
+        shared = await client.post(f"/api/papers/{paper.id}/community-share")
+    assert status.json() == {"connected": False, "login": None, "avatar_url": None, "oauth_configured": True}
+    assert shared.status_code == 401
+    assert shared.json()["detail"] == "GitHub 授权已过期，请重新连接 GitHub"
+
+
+@pytest.mark.parametrize(("custom", "reject_at"), [
+    (False, None), (True, None), (False, "presign"), (False, "pr"), (False, "concurrent-refresh"),
+    (False, "anonymous"), (True, "anonymous"),
+])
+async def test_community_share_upload_contract(app_env, public_dns, monkeypatch, custom, reject_at):
     app, client, db = app_env
     paper, _ = await populate_paper(db)
     await add_private_data(db, paper.id)
     token = "gho_mocked_local_token"
-    credential = github_auth.Credential(token=token, login=LOGIN)
-    app.state.community_github._save(credential)
+    new_token = "gho_refreshed_offline_token"
+    credential = github_auth.Credential(
+        token=token, login=LOGIN, refresh_token="ghr_mocked_local_token" if reject_at in {"presign", "pr"} else None,
+    )
+    anonymous = reject_at == "anonymous"
+    if anonymous:
+        reject_at = None
+        def unexpected_credential():
+            pytest.fail("Anonymous submission must not read the GitHub credential")
+        monkeypatch.setattr(app.state.community_github, "credential", unexpected_credential)
+    else:
+        app.state.community_github._save(credential)
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
     monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", "https://official.example.org" if custom else GATEWAY)
     await client.patch("/api/settings", json={"community_gateway_url": GATEWAY, "community_source_url": SOURCE_URL})
     upload_root = "https://bucket.example.net/s3"
-    staged = f"{LOGIN}/ba56e88a-b72a-4fa1-91e3-8133a63d8305"
+    uploader = None if anonymous else LOGIN
+    staged = f"{uploader or '_anon'}/ba56e88a-b72a-4fa1-91e3-8133a63d8305"
+    challenge = f"1800000300.12.{'a' * 32}.{'b' * 64}"
+    submission_token = f"1800000900.{'c' * 64}"
     uploaded = {}
     expected_files = {}
 
+    def issue_challenge(request):
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json={"challenge": challenge, "difficulty": 12, "expires_in": 300})
+
     def presign(request):
-        assert request.headers["authorization"] == f"Bearer {token}"
+        auth_header = request.headers.get("authorization")
+        if auth_header == f"Bearer {token}" and reject_at in {"presign", "concurrent-refresh"}:
+            if reject_at == "concurrent-refresh":
+                app.state.community_github._save(github_auth.Credential(token=new_token, login=LOGIN))
+            return httpx.Response(401, text="<html>Rejected</html>")
         body = json.loads(request.content)
+        if anonymous:
+            assert auth_header is None
+            proof = body["pow"]
+            assert proof["challenge"] == challenge
+            assert hashlib.sha256(f"{challenge}:{proof['solution']}".encode()).hexdigest().startswith("000")
+        else:
+            assert auth_header in {f"Bearer {token}", f"Bearer {new_token}"} and "pow" not in body
         assert body["canonical_key"] == paper.canonical_key and body["slug"] == "arxiv_2501.12948"
         expected_files.update({file["path"]: file for file in body["files"]})
         return httpx.Response(200, json={
-            "staging_id": staged, "github_login": LOGIN,
+            "staging_id": staged, "github_login": uploader,
+            **({"submission_token": submission_token} if anonymous else {}),
             "uploads": [{
                 "path": path, "url": f"{upload_root}/{path}?X-Amz-Signature=signed",
                 "headers": {
@@ -789,12 +1047,19 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
         return httpx.Response(200)
 
     def create_pr(request):
-        assert request.headers["authorization"] == f"Bearer {token}"
+        auth_header = request.headers.get("authorization")
+        if anonymous:
+            assert auth_header is None and request.headers["x-submission-token"] == submission_token
+        else:
+            assert auth_header in {f"Bearer {token}", f"Bearer {new_token}"}
         body = json.loads(request.content)
         manifest = body["manifest"]
         assert body["staging_id"] == manifest["staging_id"] == staged
         assert {entry["path"] for entry in manifest["files"]} == uploaded.keys() == expected_files.keys()
         assert manifest["translatable_blocks"] == 1 and b"PRIVATE" not in uploaded["bundle.json"]
+        assert manifest["contributor"]["github_login"] == json.loads(uploaded["bundle.json"])["contributor"]["github_login"] == uploader
+        if auth_header == f"Bearer {token}" and reject_at == "pr":
+            return httpx.Response(401)
         return httpx.Response(201, json={
             "pr_number": 42, "pr_url": "https://github.com/owner/paperflow-library/pull/42",
             "branch": f"submit/{manifest['slug']}-{manifest['revision']}",
@@ -805,19 +1070,102 @@ async def test_community_share_upload_contract(app_env, public_dns, monkeypatch,
             "canonical_key": paper.canonical_key, "slug": "arxiv_2501.12948",
             "arxiv_version": "v2", "revision": "abc123456789", "contributor": {"github_login": LOGIN}, "title": "Previous",
         })
+        challenge_route = routes.get(f"{GATEWAY}/api/submit/challenge").mock(side_effect=issue_challenge)
         presign_route = routes.post(f"{GATEWAY}/api/submit/presign").mock(side_effect=presign)
-        routes.put(url__regex=re.compile(r"^https://bucket\.example\.net/s3/")).mock(side_effect=put)
-        routes.post(f"{GATEWAY}/api/submit/pr").mock(side_effect=create_pr)
+        put_route = routes.put(url__regex=re.compile(r"^https://bucket\.example\.net/s3/")).mock(side_effect=put)
+        pr_route = routes.post(f"{GATEWAY}/api/submit/pr").mock(side_effect=create_pr)
+        refresh = routes.post(GITHUB_TOKEN_URL).mock(return_value=httpx.Response(200, json={
+            "access_token": new_token, "refresh_token": "ghr_rotated_offline_token", "scope": "",
+        }))
         preview = await client.post(f"/api/papers/{paper.id}/community-preview")
         assert preview.json()["version_action"] == "upgrade"
         assert preview.json()["stripped_private_counts"] == {"annotations": 1, "chats": 1}
         if custom:
-            guarded = await client.post(f"/api/papers/{paper.id}/community-share")
-            assert guarded.status_code == 403 and not presign_route.called
-        shared = await client.post(f"/api/papers/{paper.id}/community-share", json={"allow_custom_gateway": custom})
+            guarded = await client.post(f"/api/papers/{paper.id}/community-share", json={"anonymous": anonymous})
+            assert guarded.status_code == 403 and not challenge_route.called and not presign_route.called
+            assert guarded.json()["code"] == "custom_gateway_approval_required"
+        shared = await client.post(
+            f"/api/papers/{paper.id}/community-share", json={"allow_custom_gateway": custom, "anonymous": anonymous},
+        )
         assert shared.status_code == 200, shared.text
         assert shared.json()["pr_number"] == 42 and len(shared.json()["revision"]) == 12 and token not in shared.text
         assert (await db.get_paper(paper.id)).community_pr_url == shared.json()["pr_url"]
+        assert challenge_route.call_count == int(anonymous)
+        assert refresh.call_count == int(reject_at in {"presign", "pr"})
+        assert presign_route.call_count == (2 if reject_at else 1)
+        assert pr_route.call_count == (2 if reject_at == "pr" else 1)
+        assert put_route.call_count == pr_route.call_count * len(expected_files)
+        if not anonymous:
+            assert pr_route.calls.last.request.headers["authorization"] == f"Bearer {new_token if reject_at else token}"
+
+
+@pytest.mark.parametrize(("upstream_status", "error", "expected_status", "detail"), [
+    (403, "anonymous submissions are disabled", 403, "社区暂未开放匿名分享，请勾选 GitHub 署名后提交"),
+    (429, "daily anonymous IP submission limit reached", 429, "当前 IP 今日匿名分享次数已达上限，勾选 GitHub 署名可继续提交"),
+    (429, "daily global staging limit reached", 429, "社区今日上传容量已达上限，请明天再试"),
+    (409, "challenge already used", 502, "本次匿名分享凭证已失效，请重新提交"),
+    (403, "Private upstream response", 502, "Community gateway returned HTTP 403"),
+])
+async def test_anonymous_gateway_errors_have_safe_messages(app_env, public_dns, monkeypatch, upstream_status, error, expected_status, detail):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    with respx.mock(assert_all_called=False) as routes:
+        presign = routes.post(f"{GATEWAY}/api/submit/presign").mock(return_value=httpx.Response(upstream_status, json={"error": error}))
+        challenge = httpx.Response(200, json={"challenge": f"1800000300.12.{'a' * 32}.{'b' * 64}", "difficulty": 12})
+        if error == "anonymous submissions are disabled":
+            challenge = httpx.Response(upstream_status, json={"error": error})
+        routes.get(f"{GATEWAY}/api/submit/challenge").mock(return_value=challenge)
+        result = await client.post(f"/api/papers/{paper.id}/community-share", json={"anonymous": True})
+    assert presign.call_count == int(error != "anonymous submissions are disabled")
+    assert result.status_code == expected_status and result.json() == {"detail": detail}
+
+
+@pytest.mark.parametrize("difficulty", [11, 25])
+async def test_anonymous_share_rejects_pow_outside_supported_difficulty(app_env, public_dns, monkeypatch, difficulty):
+    _, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    with respx.mock as routes:
+        routes.get(f"{GATEWAY}/api/submit/challenge").mock(return_value=httpx.Response(200, json={
+            "challenge": f"1800000300.{difficulty}.{'a' * 32}.{'b' * 64}", "difficulty": difficulty,
+        }))
+        result = await client.post(f"/api/papers/{paper.id}/community-share", json={"anonymous": True})
+    assert result.status_code == 502 and result.json()["detail"] == "社区网关返回了无效的匿名分享挑战"
+
+
+@pytest.mark.parametrize("refresh_status", [None, 200, 503], ids=["legacy", "retry-401", "refresh-unavailable"])
+async def test_community_share_handles_gateway_401(app_env, public_dns, monkeypatch, refresh_status):
+    app, client, db = app_env
+    paper, _ = await populate_paper(db)
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    monkeypatch.setenv("PAPERFLOW_GITHUB_OAUTH_CLIENT_ID", "unit-test-client")
+    await client.patch("/api/settings", json={"community_gateway_url": GATEWAY})
+    auth = app.state.community_github
+    original = github_auth.Credential(
+        token="gho_current_offline_token", login=LOGIN,
+        refresh_token="ghr_current_offline_token" if refresh_status else None,
+    )
+    auth._save(original)
+    with respx.mock(assert_all_called=False) as routes:
+        presign = routes.post(f"{GATEWAY}/api/submit/presign").mock(return_value=httpx.Response(
+            401, text=f"<html>{original.token.get_secret_value()}</html>",
+        ))
+        refresh = routes.post(GITHUB_TOKEN_URL).mock(return_value=httpx.Response(refresh_status or 500, json={
+            "access_token": "gho_rotated_offline_token", "refresh_token": "ghr_rotated_offline_token", "scope": "read:user",
+        }))
+        shared = await client.post(f"/api/papers/{paper.id}/community-share")
+    assert presign.call_count == (2 if refresh_status == 200 else 1)
+    assert refresh.call_count == int(refresh_status is not None)
+    if refresh_status == 503:
+        assert shared.status_code == 502 and shared.json()["detail"] == "GitHub authorization returned HTTP 503"
+        assert auth.credential() == original
+    else:
+        assert shared.status_code == 401
+        assert shared.json()["detail"] == "GitHub 授权已过期或已失效，请重新连接 GitHub"
+        assert not (db.asset_data_dir / ".github_token").exists()
 
 
 @pytest.mark.parametrize(("changes", "expected"), [
@@ -854,6 +1202,17 @@ async def test_share_quality_preflight_runs_before_gateway(app_env, public_dns, 
         assert rejected.status_code == 409
         assert rejected.json() == {"eligible": False, "reason": eligibility["reason"], "detail": eligibility["reason"]}
         assert not catalog.called and not gateway.called
+
+
+async def test_anonymous_share_skips_pow_if_exported_paper_fails_quality(source_db, public_dns, monkeypatch):
+    paper, _ = await populate_paper(source_db)
+    await source_db.update_paper(paper.id, one_line_summary="")
+    monkeypatch.setattr(config, "OFFICIAL_COMMUNITY_GATEWAY_URL", GATEWAY)
+    with respx.mock(assert_all_called=False) as routes:
+        challenge = routes.get(f"{GATEWAY}/api/submit/challenge").mock(return_value=httpx.Response(503))
+        with pytest.raises(SubmissionIneligible, match="one-line summary"):
+            await share_paper(source_db, paper.id, GATEWAY)
+        assert not challenge.called
 
 
 async def test_seed_and_existing_database_migration(source_db, tmp_path):

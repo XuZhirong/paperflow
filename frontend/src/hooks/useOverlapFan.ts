@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import {
-  advanceSpring, clamp, createSpring, FAN_MEDIA, FAN_STEP, fanFooterReveal, fanPose, FOCAL_GAP, HOVER_INTENT_MS,
+  advanceSpring, clamp, createSpring, FAN_MEDIA, FAN_SCROLL_EPSILON_PX, FAN_SCROLL_OMEGA, FAN_STEP,
+  fanFooterReveal, fanPose, FOCAL_GAP, HOVER_INTENT_MS,
   recedingCardReveal, smoothstep, STICKY_TOP, TUCKED_SPINE_STEP,
 } from "../lib/libraryFan";
 
@@ -8,21 +9,25 @@ const HOVER_LEAVE_MS = 120;
 const HOVER_SCALE = 1.006;
 const FIRST_CARD_PEEK = 2;
 const VIEWPORT_OVERSCAN = 160;
+const SCROLL_IDLE_MS = 120;
+const MIN_VISIBLE_TILT = 0.1;
 
 const FAN_CARD = "[data-fan-card]";
 const FAN_SPINE = "[data-fan-spine]";
-const CARD_STYLES = [
-  "transform", "opacity", "--pf-fan-tucked", "--pf-fan-spine-center", "--pf-fan-body-reveal",
-  "--pf-fan-thesis-reveal", "--pf-fan-footer-reveal", "--pf-fan-visible-edge",
-] as const;
-type CardStyle = typeof CARD_STYLES[number];
+type AnimatedProperty = "transform" | "opacity";
+
+export interface FanFocus {
+  subscribe: (listener: () => void) => () => void;
+  getIndex: () => number;
+}
 
 interface OverlapFanOptions {
   canvasRef: RefObject<HTMLElement | null>;
   listRef: RefObject<HTMLElement | null>;
   paperOrder: string;
   viewKey: string;
-  onFocalChange: (index: number) => void;
+  onFocalSettled?: (index: number) => void;
+  onFocalScrollChange?: (scrolling: boolean) => void;
   active?: boolean;
   scrollToTopRequest?: number;
   paused?: boolean;
@@ -35,11 +40,21 @@ function scrollBehavior(instant = false): ScrollBehavior {
 }
 
 export function useOverlapFan({
-  canvasRef, listRef, paperOrder, viewKey, onFocalChange, active = true, scrollToTopRequest = 0, paused, releaseAtEnd,
+  canvasRef, listRef, paperOrder, viewKey, onFocalSettled, onFocalScrollChange,
+  active = true, scrollToTopRequest = 0, paused, releaseAtEnd,
   fanStep = FAN_STEP,
 }: OverlapFanOptions) {
   const navigation = useRef<{ moveTo: (index: number, instant?: boolean) => void; clearHover: () => void } | null>(null);
   const focal = useRef(0);
+  const focalListeners = useRef(new Set<() => void>());
+  const fanFocus = useMemo<FanFocus>(() => ({
+    subscribe(listener) {
+      const listeners = focalListeners.current;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getIndex: () => focal.current,
+  }), []);
   const requested = useRef<number | null>(null);
   const savedAnchor = useRef<{
     id: string;
@@ -58,14 +73,15 @@ export function useOverlapFan({
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     const list = listRef.current;
+    let focalSlot: HTMLElement | null = null;
     if (previousView.current !== viewKey) {
       previousView.current = viewKey;
       savedAnchor.current = null;
       if (canvas) canvas.scrollTop = 0;
     }
     if (!active || !canvas || !list?.isConnected || list.closest("[data-exiting], [inert]")) {
-      focal.current = 0;
-      onFocalChange(0);
+      report(0, null);
+      onFocalSettled?.(0);
       return;
     }
 
@@ -78,9 +94,13 @@ export function useOverlapFan({
         focusTarget: card.querySelector<HTMLElement>("[data-fan-focus]")!,
         body: card.querySelector<HTMLElement>("[data-fan-body]")!,
         actions: card.querySelector<HTMLElement>("[data-fan-actions]")!,
-        plate: card.querySelector<HTMLElement>(".pf-library-plate"),
+        byline: card.querySelector<HTMLElement>("[data-fan-byline]")!,
+        orgMark: card.querySelector<HTMLElement>("[data-fan-org], [data-fan-byline] > .pf-library-org-mark"),
+        provenance: card.querySelector<HTMLElement>("[data-fan-provenance]"),
+        summary: card.querySelector<HTMLElement>("[data-fan-summary]"),
+        colophon: card.querySelector<HTMLElement>("[data-fan-colophon]"),
+        filament: card.querySelector<HTMLElement>("[data-fan-filament]"),
         part: createSpring(), lift: createSpring(), hidden: false, tucked: false, parted: false,
-        styles: {} as Partial<Record<CardStyle, string>>,
       }];
     });
     const indices = new Map(slots.map(({ card }, index) => [card, index]));
@@ -88,11 +108,13 @@ export function useOverlapFan({
     const media = window.matchMedia?.(FAN_MEDIA);
     const front = createSpring();
     const flatTops: number[] = [];
+    const styles = new Map<HTMLElement, Partial<Record<AnimatedProperty, string>>>();
     let enabled = false;
     let listTop = 0;
     let listBottom = 0;
     let height = 0;
     let viewportHeight = 0;
+    let railCenter = 0;
     let stride = 1;
     let scrollTop = 0;
     let rawFront = 0;
@@ -103,10 +125,51 @@ export function useOverlapFan({
     let intentOrigin: { x: number; y: number } | null = null;
     let hovered = -1;
     let pointer: { index: number; x: number; y: number } | null = null;
+    let settledFocal: number | undefined;
+    let scrolling = false;
+    let scrollIdleTimer: number | undefined;
 
-    function report(index: number) {
+    function report(index: number, slot: HTMLElement | null) {
+      if (focalSlot !== slot) {
+        focalSlot?.removeAttribute("data-focal");
+        focalSlot = slot;
+        focalSlot?.setAttribute("data-focal", "");
+      }
+      if (focal.current === index) return;
       focal.current = index;
-      onFocalChange(index);
+      for (const listener of focalListeners.current) listener();
+    }
+
+    function stopWaitingForScroll() {
+      if (!scrolling) return;
+      window.clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = undefined;
+      scrolling = false;
+      if (enabled) list!.removeAttribute("data-fan-scrolling");
+      onFocalScrollChange?.(false);
+    }
+
+    function settleFocal() {
+      if (scrollIdleTimer !== undefined || (enabled && front.value !== rawFront)) return;
+      stopWaitingForScroll();
+      if (onFocalSettled && settledFocal !== focal.current) {
+        settledFocal = focal.current;
+        onFocalSettled(settledFocal);
+      }
+    }
+
+    function waitForScrollIdle() {
+      if (!enabled && !onFocalSettled && !onFocalScrollChange) return;
+      if (!scrolling) {
+        scrolling = true;
+        if (enabled) list!.setAttribute("data-fan-scrolling", "");
+        onFocalScrollChange?.(true);
+      }
+      window.clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = window.setTimeout(() => {
+        scrollIdleTimer = undefined;
+        settleFocal();
+      }, SCROLL_IDLE_MS);
     }
 
     function readFront() {
@@ -133,15 +196,32 @@ export function useOverlapFan({
       entry.card.inert = hidden;
     }
 
-    function writeStyle(entry: typeof slots[number], property: CardStyle, value: string) {
-      if (entry.styles[property] === value) return;
-      entry.styles[property] = value;
-      const target = property === "--pf-fan-visible-edge" ? entry.plate : entry.card;
-      target?.style.setProperty(property, value);
+    function writeStyle(target: HTMLElement | null, property: AnimatedProperty, value: string) {
+      if (!target) return;
+      let cached = styles.get(target);
+      if ((cached?.[property] ?? "") === value) return;
+      if (!cached) {
+        cached = {};
+        styles.set(target, cached);
+      }
+      cached[property] = value;
+      if (value) target.style.setProperty(property, value);
+      else target.style.removeProperty(property);
+    }
+
+    function writeOpacity(target: HTMLElement | null, opacity: number, base = 1) {
+      const rounded = Math.round(opacity * 1000) / 1000;
+      writeStyle(target, "opacity", rounded === base ? "" : String(rounded));
+    }
+
+    function paintFooter(entry: typeof slots[number], visibleEdge: number, isFocal: boolean) {
+      const opacity = fanFooterReveal(visibleEdge, height, isFocal);
+      writeOpacity(entry.colophon, opacity);
+      writeOpacity(entry.filament, opacity);
     }
 
     function paintFan(dt: number) {
-      let moving = advanceSpring(front, rawFront, dt, 9.2, 0.5 / stride);
+      let moving = advanceSpring(front, rawFront, dt, FAN_SCROLL_OMEGA, FAN_SCROLL_EPSILON_PX / stride);
       const dock = Math.max(STICKY_TOP, listTop - scrollTop);
       const anchor = releaseAtEnd ? Math.min(dock, listBottom - scrollTop - height) : dock;
       const passing = Math.floor(front.value);
@@ -155,7 +235,7 @@ export function useOverlapFan({
       let nextVisualTop = Infinity;
       for (let index = lastIndex; index >= 0; index -= 1) {
         const entry = slots[index]!;
-        const { slot, railLink, focusTarget, body, actions, part, lift } = entry;
+        const { slot, card, railLink, focusTarget, body, actions, byline, orgMark, provenance, summary, part, lift } = entry;
         const distance = index - front.value;
         const partTarget = index > partAfter ? partOffset : 0;
         // Beyond the folded spines and lower viewport, the pose cannot affect a visible card.
@@ -203,29 +283,30 @@ export function useOverlapFan({
           }
           frontEdges.push({ index, edge: visibleEdge });
         } else {
-          writeStyle(entry, "--pf-fan-footer-reveal", fanFooterReveal(visibleEdge, height, false).toFixed(3));
+          paintFooter(entry, visibleEdge, false);
         }
         nextVisualTop = visualTop;
         // Keep the folio legible until the next card physically covers it.
         const reveal = distance < 0 ? recedingCardReveal(visibleEdge - peek * lift.value / scale) : null;
-        const tucked = (reveal?.spine ?? 0) >= 0.5;
-        const bodyInert = (reveal?.body ?? 1) < 0.5;
+        const spine = reveal?.spine ?? 0;
+        const bodyOpacity = reveal?.body ?? 1;
+        const tucked = spine >= 0.5;
+        const bodyInert = bodyOpacity < 0.5;
         if (body.inert !== bodyInert) body.inert = actions.inert = bodyInert;
-        const transform = `translate3d(0, ${dy.toFixed(2)}px, 0)${Math.abs(tilt) >= 0.005
+        const transform = `translate3d(0, ${dy.toFixed(2)}px, 0)${Math.abs(tilt) >= MIN_VISIBLE_TILT
           ? ` perspective(1450px) rotateX(${tilt.toFixed(2)}deg)` : ""}${scale === 1 ? "" : ` scale(${scale.toFixed(4)})`}`;
-        writeStyle(entry, "transform", transform);
-        writeStyle(entry, "opacity", pose.opacity.toFixed(3));
-        writeStyle(entry, "--pf-fan-tucked", (reveal?.spine ?? 0).toFixed(3));
-        writeStyle(entry, "--pf-fan-body-reveal", (reveal?.body ?? 1).toFixed(3));
-        if (entry.plate) {
-          // Clip the figure at the same edge so its text cannot show through the sheet above it.
-          writeStyle(entry, "--pf-fan-visible-edge", `${Math.min(height, Math.round(visibleEdge))}px`);
-        }
-        if (reveal && reveal.spine > 0) {
-          // Convert the exposed strip's midpoint back into the scaled card's coordinates.
-          writeStyle(entry, "--pf-fan-spine-center", `${(Math.min(visibleEdge, TUCKED_SPINE_STEP / scale) / 2).toFixed(2)}px`);
-        }
-        writeStyle(entry, "--pf-fan-thesis-reveal", smoothstep(fanStep + 12, height - 38, visibleEdge).toFixed(3));
+        writeStyle(card, "transform", transform);
+        writeOpacity(card, pose.opacity);
+        // Keep the byline centered on the exposed strip in the scaled card's coordinates.
+        const spineCenter = Math.min(visibleEdge, TUCKED_SPINE_STEP / scale) / 2;
+        writeStyle(byline, "transform", spine ? `translateY(${((spineCenter - railCenter) * spine).toFixed(2)}px)` : "");
+        writeStyle(orgMark, "transform", spine ? `scale(${(1 - 0.18 * spine).toFixed(4)})` : "");
+        writeOpacity(provenance, Math.max(0, 1 - 2 * spine));
+        writeOpacity(railLink, spine, 0);
+        writeStyle(railLink, "transform", spine ? `translateY(${(3 * (1 - spine)).toFixed(2)}px)` : "");
+        writeOpacity(body, bodyOpacity);
+        writeOpacity(actions, bodyOpacity);
+        writeOpacity(summary, smoothstep(fanStep + 12, height - 38, visibleEdge));
         if (entry.tucked !== tucked) {
           entry.tucked = tucked;
           slot.toggleAttribute("data-tucked", tucked);
@@ -241,9 +322,10 @@ export function useOverlapFan({
         }
       }
       for (const { index, edge } of frontEdges) {
-        writeStyle(slots[index]!, "--pf-fan-footer-reveal", fanFooterReveal(edge, height, index === focalIndex).toFixed(3));
+        paintFooter(slots[index]!, edge, index === focalIndex);
       }
-      if (focalIndex !== focal.current) report(focalIndex);
+      report(focalIndex, slots[focalIndex]?.slot ?? null);
+      settleFocal();
       if (!moving && requested.current === focalIndex) requested.current = null;
       return moving;
     }
@@ -323,15 +405,21 @@ export function useOverlapFan({
 
     function onScroll() {
       if (!slots.length) return;
+      const didScroll = scrollTop !== canvas!.scrollTop;
       if (enabled) {
         rawFront = readFront();
+        if (didScroll) waitForScrollIdle();
         schedule();
       } else if (requested.current !== null) {
+        scrollTop = canvas!.scrollTop;
         const maxScroll = Math.max(0, canvas!.scrollHeight - canvas!.clientHeight);
-        if (Math.abs(canvas!.scrollTop - Math.min(maxScroll, scrollTarget(requested.current))) < 1) requested.current = null;
+        if (Math.abs(scrollTop - Math.min(maxScroll, scrollTarget(requested.current))) < 1) requested.current = null;
       } else {
+        scrollTop = canvas!.scrollTop;
+        if (didScroll) waitForScrollIdle();
         const index = flatFocal();
-        if (index !== focal.current) report(index);
+        report(index, slots[index]?.slot ?? null);
+        settleFocal();
       }
     }
 
@@ -361,11 +449,14 @@ export function useOverlapFan({
       requested.current = atTarget ? null : index;
       canvas!.scrollTo({ top, behavior: scrollBehavior(instant || atTarget) });
       if (enabled && instant) {
+        stopWaitingForScroll();
         front.value = rawFront = readFront();
         front.velocity = 0;
         paintFan(0);
       } else if (!enabled) {
-        report(index);
+        stopWaitingForScroll();
+        report(index, slots[index]?.slot ?? null);
+        settleFocal();
       }
     }
 
@@ -384,6 +475,10 @@ export function useOverlapFan({
       listTop = canvas!.scrollTop + listRect.top - canvas!.getBoundingClientRect().top;
       if (enabled) {
         const slot = slots[0]!.slot;
+        const cardStyle = getComputedStyle(slots[0]!.card);
+        const railStyle = getComputedStyle(slots[0]!.byline.parentElement!);
+        railCenter = (Number.parseFloat(cardStyle.borderTopWidth) || 0) +
+          (Number.parseFloat(cardStyle.paddingTop) || 0) + (Number.parseFloat(railStyle.minHeight) || 0) / 2;
         height = slot.offsetHeight;
         stride = Math.max(1, height + (Number.parseFloat(getComputedStyle(slot).marginBlockEnd) || 0));
         viewportHeight = canvas!.clientHeight;
@@ -394,6 +489,7 @@ export function useOverlapFan({
         listBottom = listTop + list!.offsetHeight;
         rawFront = readFront();
       } else {
+        scrollTop = canvas!.scrollTop;
         for (let index = 0; index < slots.length; index += 1) flatTops[index] = slots[index]!.slot.offsetTop;
       }
     }
@@ -402,6 +498,8 @@ export function useOverlapFan({
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
       previousTime = null;
+      stopWaitingForScroll();
+      settledFocal = undefined;
       cancelIntent();
       cancelLeave();
       pointer = null;
@@ -409,15 +507,16 @@ export function useOverlapFan({
       requested.current = null;
       list!.removeAttribute("data-fan");
       canvas!.style.removeProperty("--pf-fan-viewport-height");
+      focalSlot?.removeAttribute("data-focal");
+      focalSlot = null;
+      for (const [element, properties] of styles) {
+        if (properties.transform) element.style.removeProperty("transform");
+        if (properties.opacity) element.style.removeProperty("opacity");
+      }
+      styles.clear();
       for (const entry of slots) {
-        const { card, slot, railLink, focusTarget, body, actions, plate, part, lift } = entry;
+        const { slot, railLink, focusTarget, body, actions, part, lift } = entry;
         setHidden(entry, false);
-        for (const property of CARD_STYLES) {
-          if (entry.styles[property] === undefined) continue;
-          const target = property === "--pf-fan-visible-edge" ? plate : card;
-          target?.style.removeProperty(property);
-        }
-        entry.styles = {};
         if (body.inert) body.inert = actions.inert = false;
         if (entry.tucked) {
           entry.tucked = false;
@@ -447,7 +546,12 @@ export function useOverlapFan({
         front.value = spring ? clamp(restored + spring.value, 0, lastIndex) : rawFront;
         front.velocity = spring?.velocity ?? 0;
         if (paintFan(0)) schedule();
-      } else report(flatFocal());
+      } else {
+        scrollTop = canvas!.scrollTop;
+        const index = flatFocal();
+        report(index, slots[index]?.slot ?? null);
+        settleFocal();
+      }
     }
 
     function onResize() {
@@ -492,7 +596,7 @@ export function useOverlapFan({
       list.removeEventListener("focusin", onFocus);
       navigation.current = null;
     };
-  }, [active, canvasRef, fanStep, listRef, onFocalChange, paperOrder, releaseAtEnd, viewKey]);
+  }, [active, canvasRef, fanStep, listRef, onFocalScrollChange, onFocalSettled, paperOrder, releaseAtEnd, viewKey]);
 
   useLayoutEffect(() => {
     if (previousTopRequest.current === scrollToTopRequest) return;
@@ -503,5 +607,5 @@ export function useOverlapFan({
     else canvas.scrollTo({ top: 0, behavior: scrollBehavior() });
   }, [canvasRef, scrollToTopRequest]);
 
-  return { navigation, focal, requested };
+  return { navigation, focal, requested, fanFocus };
 }

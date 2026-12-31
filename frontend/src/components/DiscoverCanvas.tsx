@@ -507,13 +507,12 @@ interface DiscoverCanvasProps {
 }
 
 const DiscoverRow = memo(function DiscoverRow({
-  item, index, title, status, active, isSelected, reduced, profileHash, onMove, onSelectPreview, onImportItem, onOpenPaper,
+  item, index, title, status, isSelected, reduced, profileHash, onMove, onSelectPreview, onImportItem, onOpenPaper,
 }: Pick<DiscoverCanvasProps, "profileHash" | "onSelectPreview" | "onImportItem" | "onOpenPaper"> & {
   item: DiscoverPaperItem;
   index: number;
   title: string;
   status: DiscoverResolvedStatus;
-  active: boolean;
   isSelected: boolean;
   reduced: boolean;
   onMove: (index: number) => void;
@@ -536,7 +535,7 @@ const DiscoverRow = memo(function DiscoverRow({
   };
 
   return (
-    <li className="pf-discover-slot" data-focal={active || undefined}>
+    <li className="pf-discover-slot">
       <article
         className={`pf-discover-row${isSelected ? " is-selected" : ""}${status.justCompleted ? " is-newly-ready" : ""}`}
         data-fan-card={item.canonical_key}
@@ -548,10 +547,12 @@ const DiscoverRow = memo(function DiscoverRow({
         {isSelected && <m.span className="pf-discover-active-rule" aria-hidden="true"
           layoutId={reduced ? undefined : "discover-active-row"} transition={MOTION.spatialSpring} />}
         <header className="pf-discover-rail">
-          <div className="pf-discover-byline">
-            <DiscoverOrgMark org={item.primary_org} iconUrl={item.org_icon_url} />
+          <div className="pf-discover-byline" data-fan-byline>
+            <span data-fan-org aria-hidden="true">
+              <DiscoverOrgMark org={item.primary_org} iconUrl={item.org_icon_url} />
+            </span>
             <div className="pf-discover-rail-labels">
-              <div className="pf-discover-provenance">
+              <div className="pf-discover-provenance" data-fan-provenance>
                 {item.primary_org && (
                   <span className="pf-discover-org-name" title={item.primary_org}>{item.primary_org}</span>
                 )}
@@ -608,39 +609,40 @@ const DiscoverRow = memo(function DiscoverRow({
         >
           <div className="pf-discover-folio-body">
             <DiscoverTitle item={item} />
-            {item.tldr_zh ? (
-              <p className="pf-discover-tldr">{item.tldr_zh}</p>
-            ) : item.abstract ? (
-              <p className="pf-discover-abstract-snippet" lang="en">{item.abstract}</p>
-            ) : null}
-            {highRelevance && item.relevance_reason && (
-              <p className="pf-discover-reason">{item.relevance_reason}</p>
-            )}
-          </div>
-
-          {(signalSources.length > 0 || showCode || visibleTopics.length > 0) && (
-            <div className="pf-discover-colophon">
-              {signalSources.map((src, idx) => (
-                <span
-                  key={`${src.source}-${src.label}-${idx}`}
-                  className="pf-discover-signal"
-                  title={src.comments == null ? undefined : `${src.comments} 条评论`}
-                >
-                  {src.label}
-                </span>
-              ))}
-              {showCode && (
-                <span className="pf-discover-signal">{ghStars ? `GitHub ★ ${ghStars}` : "GitHub"}</span>
-              )}
-              {visibleTopics.length > 0 && (
-                <span className="pf-discover-topics">
-                  {visibleTopics.map((topic) => (
-                    <span key={topic} className="pf-discover-topic-tag">{displayTagLabel(topic)}</span>
-                  ))}
-                </span>
+            <div data-fan-summary>
+              {item.tldr_zh ? (
+                <p className="pf-discover-tldr">{item.tldr_zh}</p>
+              ) : item.abstract ? (
+                <p className="pf-discover-abstract-snippet" lang="en">{item.abstract}</p>
+              ) : null}
+              {highRelevance && item.relevance_reason && (
+                <p className="pf-discover-reason">{item.relevance_reason}</p>
               )}
             </div>
-          )}
+          </div>
+
+          <div className="pf-discover-colophon" data-fan-colophon
+            hidden={signalSources.length === 0 && !showCode && visibleTopics.length === 0}>
+            {signalSources.map((src, idx) => (
+              <span
+                key={`${src.source}-${src.label}-${idx}`}
+                className="pf-discover-signal"
+                title={src.comments == null ? undefined : `${src.comments} 条评论`}
+              >
+                {src.label}
+              </span>
+            ))}
+            {showCode && (
+              <span className="pf-discover-signal">{ghStars ? `GitHub ★ ${ghStars}` : "GitHub"}</span>
+            )}
+            {visibleTopics.length > 0 && (
+              <span className="pf-discover-topics">
+                {visibleTopics.map((topic) => (
+                  <span key={topic} className="pf-discover-topic-tag">{displayTagLabel(topic)}</span>
+                ))}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="pf-discover-action-col" data-fan-actions>
@@ -775,7 +777,6 @@ export function DiscoverCanvas({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const searchBarRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
-  const [focalIndex, setFocalIndex] = useState(0);
   const scrollState = useRef<DiscoverScrollState>("top");
   const mountedRef = useRef(true);
   const feedControllerRef = useRef<AbortController | null>(null);
@@ -1083,8 +1084,8 @@ export function DiscoverCanvas({
     processingByPaper, justCompletedPaperIds, importingKeys, importedKeyToPaperId, deletedPaperIds,
   )), [visibleItems, paperIndices, processingByPaper, justCompletedPaperIds, importingKeys, importedKeyToPaperId, deletedPaperIds]);
   const viewKey = JSON.stringify([sliceKey, sort, localQuery, activeInterest, interests]);
-  const { navigation } = useOverlapFan({
-    canvasRef: scrollRef, listRef, paperOrder, viewKey, onFocalChange: setFocalIndex, scrollToTopRequest,
+  const { navigation, fanFocus } = useOverlapFan({
+    canvasRef: scrollRef, listRef, paperOrder, viewKey, scrollToTopRequest,
     // The previous list can stay mounted during its exit animation.
     active: visibleItems.length > 0,
     paused: interactionPaused || Boolean(selectedPreviewKey), releaseAtEnd: true, fanStep: DISCOVER_FAN_STEP,
@@ -1536,7 +1537,7 @@ export function DiscoverCanvas({
           <ol className="pf-discover-list" ref={listRef} role="list" aria-label={headingTitle}>
             {visibleItems.map((item, index) => (
               <DiscoverRow key={item.canonical_key} item={item} index={index} title={rulerPapers[index]!.title}
-                active={index === focalIndex} isSelected={selectedPreviewKey === item.canonical_key} reduced={reduced}
+                isSelected={selectedPreviewKey === item.canonical_key} reduced={reduced}
                 status={itemStatuses[index]!} profileHash={effectiveProfileHash} onMove={moveToCard}
                 onSelectPreview={onSelectPreview} onImportItem={onImportItem} onOpenPaper={onOpenPaper} />
             ))}
@@ -1550,7 +1551,7 @@ export function DiscoverCanvas({
           {canLoadMore && !emptyInterestPage && <>{loadMoreButton}{pageError}</>}
         </div>
       </div>
-      <FanRuler papers={rulerPapers} focalIndex={focalIndex} onMove={moveToCard} />
+      <FanRuler papers={rulerPapers} focus={fanFocus} onMove={moveToCard} />
     </div>
   );
 }

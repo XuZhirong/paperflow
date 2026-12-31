@@ -98,8 +98,7 @@
   --pf-library-translucent-rest: 76%;
   --pf-library-translucent-active: 87%;
   --pf-deck-card-fill: linear-gradient(128deg,
-    rgb(255 255 255 / 0.92), rgb(255 253 249 / 0.85) 45%,
-    rgb(246 241 233 / 0.82) 82%, rgb(255 251 246 / 0.88));
+    rgb(255 255 255), rgb(255 253 249) 45%, rgb(246 241 233) 82%, rgb(255 251 246));
   --pf-deck-card-rim: inset 0 1.5px 0 rgb(255 255 255 / 0.98), inset 0 0 0 1px rgb(255 255 255 / 0.58);
   --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.57), rgb(255 255 255 / 0.12) 28%,
     transparent 50%, color-mix(in srgb, var(--pf-accent) 3%, transparent));
@@ -256,7 +255,7 @@
   --pf-library-translucent-rest: 70%;
   --pf-library-translucent-active: 84%;
   --pf-deck-card-fill: linear-gradient(132deg,
-    rgb(44 42 39 / 0.90), rgb(33 32 30 / 0.85) 52%, rgb(26 25 24 / 0.88));
+    rgb(44 42 39), rgb(33 32 30) 52%, rgb(26 25 24));
   --pf-deck-card-rim: inset 0 1px 0 rgb(255 255 255 / 0.15), inset 0 0 0 1px rgb(255 255 255 / 0.05);
   --pf-deck-card-gloss: linear-gradient(118deg, rgb(255 255 255 / 0.085), rgb(255 255 255 / 0.018) 34%,
     transparent 54%, color-mix(in srgb, var(--pf-accent) 4%, transparent));

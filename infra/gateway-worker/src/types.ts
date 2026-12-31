@@ -13,6 +13,9 @@ export interface Env {
   MIN_ACCOUNT_AGE_DAYS?: string;
   MAX_SUBMISSIONS_PER_USER_DAY?: string;
   MAX_SUBMISSIONS_PER_IP_DAY?: string;
+  ALLOW_ANONYMOUS_SUBMISSIONS?: string;
+  ANON_POW_DIFFICULTY?: string;
+  MAX_ANON_SUBMISSIONS_PER_IP_DAY?: string;
   MAX_GLOBAL_DAILY_BYTES?: string;
   GITHUB_APP_ID: string;
   GITHUB_APP_INSTALLATION_ID: string;
@@ -41,7 +44,7 @@ export interface SubmissionManifest extends Record<string, unknown> {
   revision: string;
   canonical_key: string;
   files: UploadFile[];
-  contributor: { github_login: string };
+  contributor: { github_login: string | null };
 }
 
 export class HttpError extends Error {

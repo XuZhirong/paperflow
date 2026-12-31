@@ -15,6 +15,7 @@ const SLUG = "arxiv_2512.12345";
 const LEGACY_ARXIV_KEY = "arxiv:math.AG/0601001";
 const LEGACY_ARXIV_SLUG = "arxiv_math.ag__0601001";
 const STAGING_ID = "alice/1b9e8273-c222-4e28-984c-e7c7964c905a";
+const ANON_STAGING_ID = STAGING_ID.replace("alice/", "_anon/");
 const SHA = "a".repeat(64);
 const BUNDLE = { path: "bundle.json", size: 10, sha256: SHA, content_type: "application/json" };
 const PDF = { path: "origin.pdf", size: 20, sha256: SHA, content_type: "application/pdf" };
@@ -23,6 +24,7 @@ const SUBMISSION = { canonical_key: "arxiv:2512.12345", slug: SLUG, files: [BUND
 const USER = { login: "Alice", id: 42, created_at: "2020-01-01T00:00:00Z" };
 const USER_KEY = "submissions:2026-12-30:user:42";
 const IP_KEY = "submissions:2026-12-30:ip:" + createHash("sha256").update(CLIENT_IP).digest("hex");
+const ANON_IP_KEY = IP_KEY.replace(":ip:", ":anon-ip:");
 const GLOBAL_KEY = "submissions:2026-12-30:bytes";
 const INDEX = {
   head_sha: "b".repeat(40),
@@ -51,7 +53,7 @@ const env = (get: unknown, put: unknown): Env => ({
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
 let settings: Env;
 let get: ReturnType<typeof vi.fn<(key: string) => Promise<string | null>>>;
-let put: ReturnType<typeof vi.fn<() => Promise<void>>>;
+let put: ReturnType<typeof vi.fn<(key: string, value: string, options?: KVNamespacePutOptions) => Promise<void>>>;
 let cache: Map<string, Response>;
 let cachePut: ReturnType<typeof vi.fn<(key: Request, response: Response) => Promise<void>>>;
 let waits: Promise<unknown>[];
@@ -63,7 +65,7 @@ beforeEach(() => {
   fetchMock = vi.fn<typeof fetch>();
   vi.stubGlobal("fetch", fetchMock);
   get = vi.fn<(key: string) => Promise<string | null>>().mockResolvedValue(null);
-  put = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  put = vi.fn<(key: string, value: string, options?: KVNamespacePutOptions) => Promise<void>>().mockResolvedValue(undefined);
   settings = env(get, put);
   cache = new Map();
   cachePut = vi.fn(async (key: Request, response: Response) => {
@@ -105,6 +107,43 @@ function post(path: string, body: unknown, token = "test-user-token") {
   });
 }
 
+function anonymousPost(path: string, body: unknown, submissionToken?: string) {
+  return request(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: ORIGIN,
+      "CF-Connecting-IP": CLIENT_IP,
+      ...(submissionToken === undefined ? {} : { "X-Submission-Token": submissionToken }),
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+function sign(message: string) {
+  return createHmac("sha256", settings.PREVIEW_HMAC_SECRET).update(message).digest("hex");
+}
+
+const epoch = () => Math.floor(Date.now() / 1000);
+
+function proof(exp = epoch() + 300, difficulty = 12) {
+  const nonce = "ab".repeat(16);
+  const challenge = `${exp}.${difficulty}.${nonce}.${sign(`pow-v1:${exp}:${difficulty}:${nonce}`)}`;
+  let solution = 0;
+  while (createHash("sha256").update(`${challenge}:${solution}`).digest().readUInt16BE() >> (16 - difficulty)) {
+    solution++;
+  }
+  return { challenge, solution: String(solution) };
+}
+
+function hashJson(value: object) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function anonymousToken(stagingId = ANON_STAGING_ID, slug = SLUG, exp = epoch() + 600, files = SUBMISSION.files) {
+  return `${exp}.${sign(`anon-submit-v1:${stagingId}:${slug}:${hashJson(files)}:${exp}`)}`;
+}
+
 function readyGitHub() {
   fetchMock.mockResolvedValueOnce(Response.json(USER));
 }
@@ -124,7 +163,7 @@ function calledRequest(index: number): Request {
   return input instanceof Request ? input : new Request(input, init);
 }
 
-function prBody(stagingId = STAGING_ID, contributor = "ALICE") {
+function prBody(stagingId = STAGING_ID, contributor: string | null = "ALICE") {
   return {
     staging_id: stagingId,
     manifest: {
@@ -153,6 +192,7 @@ describe("route boundaries and PDF downloads", () => {
     ["/preview/pr/42/bundle.json", "POST", "GET, HEAD, OPTIONS"],
     ["/internal/staging/preview-index/pr-42.json", "OPTIONS", "GET, HEAD"],
     ["/api/submit/presign", "GET", "POST, OPTIONS"],
+    ["/api/submit/challenge", "POST", "GET, OPTIONS"],
     ["/api/submit/pr", "GET", "POST, OPTIONS"],
   ])("rejects unsupported methods on %s", async (path, method, allow) => {
     const result = await request(path, { method });
@@ -196,21 +236,21 @@ describe("route boundaries and PDF downloads", () => {
 });
 
 describe("submission CORS", () => {
-  test.each(["/api/submit/presign", "/api/submit/pr"])("preflights %s for both configured origins without auth or KV", async (path) => {
+  test.each(["/api/submit/challenge", "/api/submit/presign", "/api/submit/pr"])("preflights %s for both configured origins without auth or KV", async (path) => {
     settings.ALLOWED_ORIGINS = ` ${ORIGIN}, ${DEV_ORIGIN} `;
     for (const origin of [ORIGIN, DEV_ORIGIN]) {
       const result = await request(path, {
         method: "OPTIONS",
         headers: {
           Origin: origin,
-          "Access-Control-Request-Method": "POST",
-          "Access-Control-Request-Headers": "authorization,content-type",
+          "Access-Control-Request-Method": path.endsWith("challenge") ? "GET" : "POST",
+          "Access-Control-Request-Headers": "authorization,content-type,x-submission-token",
         },
       });
       expect(result.status).toBe(204);
       expect(result.headers.get("Access-Control-Allow-Origin")).toBe(origin);
-      expect(result.headers.get("Access-Control-Allow-Methods")).toBe("POST, OPTIONS");
-      expect(result.headers.get("Access-Control-Allow-Headers")).toBe("Authorization, Content-Type");
+      expect(result.headers.get("Access-Control-Allow-Methods")).toBe("GET, POST, OPTIONS");
+      expect(result.headers.get("Access-Control-Allow-Headers")).toBe("Authorization, Content-Type, X-Submission-Token");
       expect(result.headers.get("Access-Control-Max-Age")).toBe("86400");
       expect(result.headers.get("Vary")).toBe("Origin");
       expect(await result.text()).toBe("");
@@ -236,7 +276,7 @@ describe("submission CORS", () => {
     settings.ALLOWED_PUBLIC_ORIGIN = ORIGIN;
     for (const path of ["/api/submit/presign", "/api/submit/pr"]) {
       const result = await request(path, { method: "POST", headers: { Origin: ORIGIN } });
-      expect(result.status).toBe(401);
+      expect(result.status).toBe(path.endsWith("pr") ? 401 : 400);
       expect(result.headers.get("Access-Control-Allow-Origin")).toBe(ORIGIN);
       expect(result.headers.get("Vary")).toBe("Origin");
     }
@@ -531,8 +571,8 @@ describe("presign", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
-  test("rejects missing and malformed bearer auth, invalid JSON and oversized bodies", async () => {
-    expect((await request(path, { method: "POST" })).status).toBe(401);
+  test("rejects requests without proof or with malformed bearer auth, invalid JSON and oversized bodies", async () => {
+    expect((await anonymousPost(path, SUBMISSION)).status).toBe(400);
     expect((await post(path, SUBMISSION, "two tokens")).status).toBe(401);
     const options = { method: "POST", headers: { Authorization: "Bearer token" } };
     expect((await request(path, { ...options, body: "{..." })).status).toBe(400);
@@ -637,6 +677,149 @@ describe("presign", () => {
   });
 });
 
+describe("anonymous submissions", () => {
+  const challengePath = "/api/submit/challenge";
+  const presignPath = "/api/submit/presign";
+  const prPath = "/api/submit/pr";
+
+  test("issues distinct five-minute HMAC challenges without contacting KV", async () => {
+    const nonces = new Set<string>();
+    for (const difficulty of [18, 18, 13]) {
+      if (difficulty !== 18) settings.ANON_POW_DIFFICULTY = String(difficulty);
+      const response = await request(challengePath, { headers: { Origin: ORIGIN } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe(ORIGIN);
+      const body = await response.json<{ challenge: string; difficulty: number; expires_in: number }>();
+      const [exp, bits, nonce, sig] = body.challenge.split(".");
+      expect(body).toMatchObject({ difficulty, expires_in: 300 });
+      expect([exp, bits]).toEqual([String(epoch() + 300), String(difficulty)]);
+      expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+      nonces.add(nonce!);
+      expect(sig).toBe(sign(`pow-v1:${exp}:${bits}:${nonce}`));
+    }
+    expect(nonces.size).toBe(3);
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("can disable all three anonymous endpoints while retaining GitHub presign", async () => {
+    settings.ALLOW_ANONYMOUS_SUBMISSIONS = "false";
+    for (const response of [
+      await request(challengePath),
+      await anonymousPost(presignPath, SUBMISSION),
+      await anonymousPost(prPath, prBody(ANON_STAGING_ID, null), anonymousToken()),
+    ]) {
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "anonymous submissions are disabled" });
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    readyGitHub();
+    expect((await post(presignPath, SUBMISSION)).status).toBe(200);
+  });
+
+  test.each([300, 0])("signs scoped uploads and enforces replay protection with %i seconds left", async (seconds) => {
+    settings.ANON_POW_DIFFICULTY = "13";
+    const pow = proof(epoch() + seconds, 13);
+    const state = new Map([[ANON_IP_KEY, "19"], [GLOBAL_KEY, "40"]]);
+    get.mockImplementation(async (key) => state.get(key) ?? null);
+    put.mockImplementation(async (key, value) => { state.set(key, value); });
+    const response = await anonymousPost(presignPath, { ...SUBMISSION, pow });
+    expect(response.status).toBe(200);
+    const body = await response.json<{
+      staging_id: string; github_login: null; expires_in: number; submission_token: string; uploads: { url: string }[];
+    }>();
+    expect(body.staging_id).toMatch(/^_anon\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    expect(body.github_login).toBeNull();
+    expect(body.submission_token).toBe(anonymousToken(body.staging_id, SLUG, epoch() + body.expires_in));
+    expect(body.uploads).toHaveLength(SUBMISSION.files.length);
+    expect(body.uploads[0]?.url).toContain(`/staging/${body.staging_id}/bundle.json?`);
+    const replayKey = `pow:${pow.challenge.split(".")[2]}`;
+    expect(get.mock.calls.flat()).toEqual([replayKey, ANON_IP_KEY, GLOBAL_KEY]);
+    expect(put.mock.calls).toEqual([
+      [replayKey, "1", { expirationTtl: Math.max(60, seconds) }],
+      [GLOBAL_KEY, "100", { expirationTtl: 86400 }],
+      [ANON_IP_KEY, "20", { expirationTtl: 86400 }],
+    ]);
+    const repeated = await anonymousPost(presignPath, { ...SUBMISSION, pow });
+    expect(repeated.status).toBe(409);
+    expect(await repeated.json()).toEqual({ error: "challenge already used" });
+    expect(put).toHaveBeenCalledTimes(3);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("rejects malformed, tampered, expired, weak, or unsolved challenges before accessing KV", async () => {
+    settings.ANON_POW_DIFFICULTY = "13";
+    const valid = proof(epoch() + 300, 13);
+    const badSolution = "unsolved";
+    expect(createHash("sha256").update(`${valid.challenge}:${badSolution}`).digest().readUInt16BE() >> 3).not.toBe(0);
+    for (const pow of [
+      undefined, { ...valid, solution: 42 }, { ...valid, solution: badSolution },
+      { ...valid, challenge: valid.challenge.replace(".13.", ".14.") }, proof(epoch() - 1, 13), proof(),
+    ]) {
+      expect((await anonymousPost(presignPath, { ...SUBMISSION, pow })).status).toBe(400);
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [ANON_IP_KEY, "20", "daily anonymous IP submission limit reached"],
+    [GLOBAL_KEY, "1610612700", "daily global staging limit reached"],
+  ])("enforces the applicable anonymous quota before issuing uploads (%s)", async (key, count, error) => {
+    settings.ANON_POW_DIFFICULTY = "12";
+    get.mockImplementation(async (requested) => requested === key ? count : null);
+    const response = await anonymousPost(presignPath, { ...SUBMISSION, pow: proof() });
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error });
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  test("rejects missing, expired, mismatched, and forged PR tokens and attribution claims before HEAD", async () => {
+    const body = prBody(ANON_STAGING_ID, null);
+    const missing = await anonymousPost(prPath, body);
+    expect(missing.status).toBe(401);
+    expect(await missing.json()).toEqual({ error: "GitHub bearer token or anonymous submission token required" });
+    for (const token of [
+      "", anonymousToken(ANON_STAGING_ID, SLUG, epoch() - 1),
+      anonymousToken(STAGING_ID), anonymousToken(ANON_STAGING_ID, "arxiv_2501.12948"),
+      `${epoch() + 60}.${"0".repeat(64)}`,
+    ]) {
+      const response = await anonymousPost(prPath, body, token);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "invalid or expired submission token" });
+    }
+    for (const [stagingId, contributor] of [[ANON_STAGING_ID, "Alice"], [STAGING_ID, null]] as const) {
+      const response = await anonymousPost(prPath, prBody(stagingId, contributor), anonymousToken(stagingId));
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "anonymous submission cannot claim a GitHub login" });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("an Authorization header takes precedence over a valid anonymous token", async () => {
+    const response = await request(prPath, {
+      method: "POST",
+      headers: { Authorization: "", "X-Submission-Token": anonymousToken() },
+      body: JSON.stringify(prBody(ANON_STAGING_ID, null)),
+    });
+    expect(response.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("rejects a valid token when the manifest files differ from the presigned list", async () => {
+    const body = prBody(ANON_STAGING_ID, null);
+    body.manifest.files = [BUNDLE, { ...PDF, sha256: "b".repeat(64) }, SVG];
+    const response = await anonymousPost(prPath, body, anonymousToken());
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "invalid or expired submission token" });
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("submit PR", () => {
   const path = "/api/submit/pr";
 
@@ -654,7 +837,7 @@ describe("submit PR", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  test.each([prBody(STAGING_ID.replace("alice", "victim")), prBody(STAGING_ID, "victim")])(
+  test.each([prBody(STAGING_ID.replace("alice", "victim")), prBody(STAGING_ID, "victim"), prBody(ANON_STAGING_ID, null)])(
     "rejects owner hijacks before S3 or GitHub App calls %#", async (body) => {
       readyGitHub();
       expect((await post(path, body)).status).toBe(403);
@@ -683,9 +866,9 @@ describe("GitHub App pull request flow", () => {
   const pr = { number: 18, html_url: "https://github.com/example/paperflow-library/pull/18" };
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 });
 
-  function appFlow(keyFormat: "pkcs1" | "pkcs8" = "pkcs1") {
+  function appFlow(keyFormat: "pkcs1" | "pkcs8" = "pkcs1", attributed = true) {
     settings.GITHUB_APP_PRIVATE_KEY = key.privateKey.export({ format: "pem", type: keyFormat }).toString();
-    readyGitHub();
+    if (attributed) readyGitHub();
     fetchMock.mockResolvedValueOnce(new Response(null))
       .mockResolvedValueOnce(Response.json({ token: "installation-token" }))
       .mockResolvedValueOnce(Response.json({ object: { sha: ref } }));
@@ -743,10 +926,53 @@ describe("GitHub App pull request flow", () => {
     expect(open.url).toBe(`${repo}/pulls`);
     expect(await open.json()).toMatchObject({
       head: branch, base: "main", title: `A paper with a 中文 title (${slug})`,
-      body: expect.stringContaining("@Alice"),
+      body: "Submitted by @Alice through PaperFlow.",
     });
     expect(fetchMock).toHaveBeenCalledTimes(8);
     expect(put).not.toHaveBeenCalled();
+  });
+
+  test("binds an anonymous token to the first manifest and returns the same PR for an exact retry", async () => {
+    const state = new Map<string, string>();
+    get.mockImplementation(async (key) => state.get(key) ?? null);
+    put.mockImplementation(async (key, value) => { state.set(key, value); });
+    appFlow("pkcs1", false);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 201 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 201 }))
+      .mockResolvedValueOnce(Response.json(pr, { status: 201 }));
+    const body = prBody(ANON_STAGING_ID, null);
+    const token = anonymousToken();
+    const response = await anonymousPost(path, body, token);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ pr_number: 18, pr_url: pr.html_url, branch });
+    expect(calledRequest(0).url).toBe(`${S3}/staging/${ANON_STAGING_ID}/bundle.json`);
+    expect(calledRequest(0).method).toBe("HEAD");
+    const payload = await calledRequest(5).json<{ content: string }>();
+    expect(JSON.parse(Buffer.from(payload.content, "base64").toString())).toEqual(body.manifest);
+    expect(await calledRequest(6).json()).toMatchObject({ body: "Submitted anonymously through PaperFlow." });
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+    const prKey = `anon-pr:${ANON_STAGING_ID}`;
+    expect(put).toHaveBeenCalledWith(prKey, hashJson(body.manifest), { expirationTtl: 86400 });
+    expect(put.mock.invocationCallOrder[0]).toBeLessThan(fetchMock.mock.invocationCallOrder[1]!);
+
+    for (const change of [{ revision: "112345abcdef" }, { title: "A different title" }]) {
+      const replay = await anonymousPost(path, { ...body, manifest: { ...body.manifest, ...change } }, token);
+      expect(replay.status).toBe(409);
+      expect(await replay.json()).toEqual({ error: "submission already bound to another manifest" });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    appFlow("pkcs1", false);
+    fetchMock.mockResolvedValueOnce(Response.json({ message: "Reference already exists" }, { status: 422 }))
+      .mockResolvedValueOnce(Response.json({ encoding: "base64", content: payload.content }))
+      .mockResolvedValueOnce(Response.json([pr]));
+    const retry = await anonymousPost(path, body, token);
+    expect(retry.status).toBe(201);
+    expect(await retry.json()).toEqual({ pr_number: 18, pr_url: pr.html_url, branch });
+    expect(calledRequest(12).url).toContain("/pulls?head=");
+    expect(fetchMock).toHaveBeenCalledTimes(13);
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   test("suffixes a branch collision and uses the existing manifest's SHA on update", async () => {

@@ -1,16 +1,18 @@
-import { ArrowUpRight } from "lucide-react";
-import { GithubIcon } from "./GithubIcon";
-import { useEffect, useState } from "react";
+import { ArrowUpRight, CheckCircle2, Lock } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { communityVersion } from "../lib/community";
-import { getGatewayUrl, normalizePublicSource } from "../lib/runtime";
+import { normalizePublicSource } from "../lib/runtime";
 import type { PaperSummary } from "../types/api";
 import type { CommunityDeviceStart, CommunityGithubStatus, CommunitySharePreview, CommunityShareResult } from "../types/community";
 import { CopyFeedbackButton } from "./CopyFeedbackButton";
+import { GithubIcon } from "./GithubIcon";
 import { GlassDialog } from "./GlassDialog";
 import { ChromeButton } from "./MotionSurfaces";
+import { PaperOrgMark } from "./PaperCardParts";
 
-const VERSION_LABEL = { new: "New", upgrade: "Upgrade", same: "同版本", downgrade: "旧版本" };
+const OFFICIAL_GATEWAY = "https://paperflow-api.nowlab.app";
+const DISCONNECTED = { connected: false, login: null, avatar_url: null, oauth_configured: true };
 
 function githubLink(raw: string): string | undefined {
   try {
@@ -21,6 +23,58 @@ function githubLink(raw: string): string | undefined {
   }
 }
 
+function versionLabel(preview: CommunitySharePreview) {
+  const version = communityVersion(preview.arxiv_version);
+  switch (preview.version_action) {
+    case "new": return version ? `${version} · 首发` : "首发";
+    case "upgrade": return version ? `升级至 ${version}` : "版本升级";
+    case "same": return "同版本";
+    case "downgrade": return `社区已有 ${communityVersion(preview.existing_community_version) || "更新版本"}`;
+  }
+}
+
+function ShareCard({ paper, preview }: { paper: PaperSummary; preview?: CommunitySharePreview }) {
+  const translatedTitle = paper.title_zh?.trim();
+  const org = paper.primary_org?.trim();
+  const venue = paper.venue?.trim();
+  const institution = org || venue;
+  const secondaryVenue = org && venue !== org ? venue : null;
+  const byline = [institution, secondaryVenue, paper.year].filter(Boolean).join(" · ");
+  const reference = paper.arxiv_id ? `arXiv ${paper.arxiv_id}` : paper.doi ? `DOI\u00a0${paper.doi}` : null;
+  const bytes = preview?.estimated_size_bytes ?? 0;
+  const size = bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+  const { annotations, chats } = preview?.stripped_private_counts ?? { annotations: 0, chats: 0 };
+  const stripped = [annotations ? `${annotations} 条笔记` : "", chats ? `${chats} 段对话` : ""].filter(Boolean).join(" · ");
+  return <article className="pf-share-card">
+    <div className="pf-share-card-top">
+      <div className="pf-share-byline">
+        <PaperOrgMark paper={paper} />
+        {byline && <div className="pf-share-byline-text" title={byline}>
+          {institution && <span className="pf-share-affiliation">{institution}</span>}
+          {(secondaryVenue || paper.year) && <span className="pf-share-edition">
+            {secondaryVenue && <span className="pf-share-venue">{secondaryVenue}</span>}
+            {paper.year && <span className="pf-share-year">{secondaryVenue && " · "}{paper.year}</span>}
+          </span>}
+        </div>}
+      </div>
+      {preview?.eligible && <span className="pf-share-badge" data-version={preview.version_action}>
+        {versionLabel(preview)}
+      </span>}
+    </div>
+    <div className="pf-share-titles">
+      <h3>{translatedTitle || paper.title}</h3>
+      {translatedTitle && translatedTitle !== paper.title.trim() && <p lang="en">{paper.title}</p>}
+    </div>
+    {preview?.eligible && <div className="pf-share-card-meta">
+      <span className="pf-share-file-meta">
+        {reference && <span className="pf-share-reference">{reference}</span>}
+        <span className="pf-share-size">{size}</span>
+      </span>
+      <span className="pf-share-privacy"><Lock size={12} />{stripped ? `已过滤 ${stripped}` : "不上传笔记与对话"}</span>
+    </div>}
+  </article>;
+}
+
 export function CommunityShareModal({ paper, gateway, onClose }: {
   paper: PaperSummary;
   gateway?: string;
@@ -28,44 +82,66 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
 }) {
   const [preview, setPreview] = useState<CommunitySharePreview>();
   const [github, setGithub] = useState<CommunityGithubStatus>();
+  const [attribution, setAttribution] = useState<boolean>();
   const [device, setDevice] = useState<CommunityDeviceStart>();
   const [submission, setSubmission] = useState<CommunityShareResult>();
   const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [copyError, setCopyError] = useState(false);
   const [consent, setConsent] = useState(false);
-  const [confirmedCustom, setConfirmedCustom] = useState(false);
   const [attempt, retry] = useState(0);
+  const deviceRequest = useRef<AbortController | null>(null);
+  const devicePolling = useRef<AbortController | null>(null);
+  const doneButton = useRef<HTMLButtonElement>(null);
   const validGateway = normalizePublicSource(gateway);
-  const customGateway = Boolean(validGateway && (confirmedCustom || validGateway !== getGatewayUrl()));
+  const customGateway = Boolean(validGateway && validGateway !== OFFICIAL_GATEWAY);
+  const useGithub = attribution ?? Boolean(github?.connected);
 
   useEffect(() => {
     let active = true;
-    void Promise.all([api.previewCommunityShare(paper.id), api.getCommunityGithubStatus()]).then(([data, status]) => {
-      if (!active) return;
-      setPreview(data);
-      setGithub(status);
-    }, (err: unknown) => { if (active) setError(err instanceof Error ? err.message : "暂时无法读取分享预览"); });
+    void api.previewCommunityShare(paper.id).then((data) => {
+      if (active) setPreview(data);
+    }, (err: unknown) => {
+      if (active) setError(err instanceof Error ? err.message : "暂时无法读取分享预览");
+    });
     return () => { active = false; };
   }, [paper.id, attempt]);
 
   useEffect(() => {
+    let active = true;
+    void api.getCommunityGithubStatus().then((status) => {
+      if (active) setGithub(status);
+    }, () => {
+      if (active) setGithub(DISCONNECTED);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => () => deviceRequest.current?.abort(), []);
+  useEffect(() => { setConsent(false); }, [validGateway]);
+  useEffect(() => { if (submission) doneButton.current?.focus(); }, [submission]);
+
+  useEffect(() => {
     if (!device) return;
     const controller = new AbortController();
+    devicePolling.current = controller;
+    const { signal } = controller;
     const expiresAt = Date.now() + device.expires_in * 1000;
     let timer: number;
     let interval = Math.max(1, device.interval);
     const end = (message: string) => { setDevice(undefined); setError(message); };
     const poll = async () => {
+      if (signal.aborted) return;
       if (Date.now() >= expiresAt) {
         end("授权码已过期，请重新获取");
         return;
       }
       try {
-        const state = await api.pollCommunityGithubDevice(device.device_code, controller.signal);
-        if (controller.signal.aborted) return;
-        if (state.connected) {
-          setGithub({ ...state, oauth_configured: true });
+        const state = await api.pollCommunityGithubDevice(device.device_code, signal);
+        if (signal.aborted) return;
+        if (state.connected && state.login) {
+          setGithub({ connected: true, login: state.login, avatar_url: state.avatar_url, oauth_configured: true });
           setDevice(undefined);
         } else if (state.status === "expired_token" || state.status === "access_denied") {
           end(state.status === "expired_token" ? "授权码已过期，请重新获取" : "GitHub 授权未完成");
@@ -74,40 +150,75 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
           schedule();
         }
       } catch (err) {
-        if (!controller.signal.aborted) end(err instanceof Error ? err.message : "暂时无法获取授权状态");
+        if (!signal.aborted) end(err instanceof Error ? err.message : "暂时无法获取授权状态");
       }
     };
     function schedule() {
       timer = window.setTimeout(() => void poll(), Math.min(interval * 1000, Math.max(0, expiresAt - Date.now())));
     }
     schedule();
-    return () => { window.clearTimeout(timer); controller.abort(); };
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      devicePolling.current = null;
+    };
   }, [device]);
 
+  function cancelAuthorization() {
+    deviceRequest.current?.abort();
+    deviceRequest.current = null;
+    devicePolling.current?.abort();
+    setStarting(false);
+    setDevice(undefined);
+    setCopyError(false);
+  }
+
   async function connect() {
+    const controller = new AbortController();
+    deviceRequest.current?.abort();
+    deviceRequest.current = controller;
     setError("");
     setCopyError(false);
-    setBusy(true);
+    setStarting(true);
     try {
-      const next = await api.startCommunityGithubDevice();
+      const next = await api.startCommunityGithubDevice(controller.signal);
+      if (controller.signal.aborted) return;
       if (!githubLink(next.verification_uri)) throw new Error("无法打开 GitHub 授权地址");
       setDevice(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "无法启动 GitHub 授权");
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "无法启动 GitHub 授权");
     } finally {
-      setBusy(false);
+      if (deviceRequest.current === controller) {
+        deviceRequest.current = null;
+        setStarting(false);
+      }
     }
+  }
+
+  function changeAttribution(checked: boolean) {
+    setAttribution(checked);
+    setConsent(false);
+    setError("");
+    if (!checked) cancelAuthorization();
+    else if (!github?.connected) void connect();
   }
 
   async function share() {
     setError("");
     setBusy(true);
     try {
-      setSubmission(await api.shareCommunity(paper.id, customGateway && consent));
+      setSubmission(await api.shareCommunity(paper.id, { allowCustomGateway: customGateway && consent, anonymous: !useGithub }));
     } catch (err) {
-      if (err instanceof ApiError && err.status === 403 && !customGateway) {
-        setConfirmedCustom(true);
+      if (useGithub && err instanceof ApiError && err.status === 401) {
+        const configured = github?.oauth_configured !== false;
+        setAttribution(configured);
+        setGithub({ ...DISCONNECTED, oauth_configured: configured });
+        setConsent(false);
+        setError(configured ? "GitHub 授权已失效，请重新授权或取消勾选匿名分享" : "GitHub 授权已失效，可直接匿名分享");
       } else {
+        if (customGateway && err instanceof ApiError && err.status === 403 && err.code === "custom_gateway_approval_required") {
+          setConsent(false);
+        }
         setError(err instanceof Error ? err.message : "提交失败，请重试");
       }
     } finally {
@@ -117,61 +228,58 @@ export function CommunityShareModal({ paper, gateway, onClose }: {
 
   const prLink = submission && githubLink(submission.pr_url);
   const verificationLink = device && githubLink(device.verification_uri);
-  const mayShare = github?.connected && preview?.eligible && validGateway && preview.version_action !== "downgrade";
-  const oauthUnavailable = github?.oauth_configured === false && !github.connected;
-  const footer = submission ? <ChromeButton type="button" className="pf-btn pf-btn-soft" onClick={onClose}>完成</ChromeButton> :
-    mayShare ? <ChromeButton type="button" className="pf-btn pf-btn-primary" disabled={busy || (customGateway && !consent)}
-      onClick={() => void share()}>{busy ? "正在提交…" : "分享到社区"}</ChromeButton> :
-    !preview && error ? <ChromeButton type="button" className="pf-btn pf-btn-soft"
-      onClick={() => { setError(""); retry(attempt + 1); }}>重试</ChromeButton> :
-    oauthUnavailable ? <ChromeButton type="button" className="pf-btn pf-community-secondary" onClick={onClose}>关闭</ChromeButton> :
-    preview?.eligible && !github?.connected && github?.oauth_configured && !device ?
-      <ChromeButton type="button" className="pf-btn pf-btn-primary" disabled={busy} onClick={() => void connect()}>
-        <GithubIcon size={14} />{busy ? "正在获取…" : "连接 GitHub"}
-      </ChromeButton> : undefined;
+  const eligible = !!preview?.eligible && preview.version_action !== "downgrade" && !!validGateway;
+  const awaitingGithub = useGithub && !github?.connected;
+  const showCredit = eligible && github && (github.connected || github.oauth_configured !== false);
+  const footer = submission ? <>
+    {prLink && <a className="pf-btn pf-btn-ghost pf-share-pr" href={prLink} target="_blank" rel="noopener noreferrer">
+      查看 PR #{submission.pr_number} <ArrowUpRight size={14} />
+    </a>}
+    <button type="button" ref={doneButton} className="pf-btn pf-btn-soft pf-share-cta pf-share-done" onClick={onClose}>完成</button>
+  </> : <>
+    {showCredit && <label className="pf-share-credit">
+      <input type="checkbox" checked={useGithub} disabled={busy} onChange={(event) => changeAttribution(event.target.checked)} />
+      <GithubIcon size={14} />
+      <span>{github.login ? `@${github.login}` : "GitHub 署名"}</span>
+    </label>}
+    {!preview && error
+      ? <ChromeButton type="button" className="pf-btn pf-btn-soft pf-share-cta"
+        onClick={() => { setError(""); retry(attempt + 1); }}>重试</ChromeButton>
+      : <ChromeButton type="button" className="pf-btn pf-btn-primary pf-share-cta"
+        disabled={busy || !github || !eligible || awaitingGithub || (customGateway && !consent)}
+        onClick={() => void share()}>{busy ? "正在提交…" : "分享到社区"}</ChromeButton>}
+  </>;
 
-  return <GlassDialog title="分享到社区" close={onClose} busy={busy} footer={footer}>
-    <p className="pf-community-paper-title">{paper.title_zh || paper.title}</p>
-    {submission ? <>
-      <p role="status">已提交，等待社区审核。</p>
-      {prLink && <a className="pf-btn pf-btn-soft pf-community-link" href={prLink} target="_blank" rel="noopener noreferrer">
-        查看 PR #{submission.pr_number} <ArrowUpRight size={14} />
-      </a>}
-    </> : preview && github ? !preview.eligible ? <p>{preview.reason || "这篇论文暂不可分享。"}</p> :
-      oauthUnavailable ? <div className="pf-community-info">
-        <p><strong>GitHub 授权尚未配置</strong></p>
-        <p>在 <code>.env</code> 中设置 <code>PAPERFLOW_GITHUB_OAUTH_CLIENT_ID</code>，载入启动环境后重启本地服务。</p>
-      </div> : !github.connected ? <>
-        <p>仅 read:user 身份署名，零仓库写权限。</p>
-        {device && verificationLink && <>
-          <div className="pf-community-code pf-community-device">
-            <code>{device.user_code}</code>
-            <CopyFeedbackButton className="pf-btn pf-btn-xs pf-btn-ghost" text={device.user_code}
-              onCopied={() => setCopyError(false)} onCopyError={() => setCopyError(true)}>复制授权码</CopyFeedbackButton>
-          </div>
-          {copyError && <small role="status">可选中授权码手动复制。</small>}
-          <a className="pf-btn pf-btn-soft pf-community-link" href={verificationLink} target="_blank" rel="noopener noreferrer">
-            前往 GitHub 授权 <ArrowUpRight size={14} />
+  return <GlassDialog title="分享到社区" className="pf-share-modal" footerClassName="pf-share-foot"
+    close={() => { cancelAuthorization(); onClose(); }} busy={busy} footer={footer}>
+    <ShareCard paper={paper} preview={preview} />
+    {submission ? <p role="status" className="pf-share-success">
+      <CheckCircle2 size={15} />已提交至社区审核，通过自动质检后上线
+    </p> : <>
+      {!preview && !error && <p role="status">正在读取分享预览…</p>}
+      {preview && !preview.eligible && <p>{preview.reason || "这篇论文暂不可分享。"}</p>}
+      {preview?.eligible && !validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
+      {awaitingGithub && starting && <p role="status" className="pf-share-auth-note">正在获取 GitHub 授权码…</p>}
+      {awaitingGithub && device && verificationLink && <div className="pf-share-auth">
+        <div className="pf-share-auth-controls">
+          <code>{device.user_code}</code>
+          <CopyFeedbackButton className="pf-btn pf-btn-xs pf-btn-ghost" text={device.user_code}
+            onCopied={() => setCopyError(false)} onCopyError={() => setCopyError(true)}>复制</CopyFeedbackButton>
+          <a className="pf-btn pf-btn-xs pf-btn-soft" href={verificationLink} target="_blank" rel="noopener noreferrer">
+            前往 GitHub <ArrowUpRight size={13} />
           </a>
-          <small role="status">等待 GitHub 授权…</small>
-        </>}
-      </> : <>
-        <dl className="pf-community-facts">
-          <dt>署名</dt><dd>@{github.login}</dd>
-          <dt>版本</dt><dd>{[communityVersion(preview.arxiv_version), VERSION_LABEL[preview.version_action]].filter(Boolean).join(" · ")}</dd>
-          <dt>预计体积</dt><dd>{preview.estimated_size_bytes >= 1024 ** 2
-            ? `${(preview.estimated_size_bytes / 1024 ** 2).toFixed(1)} MB`
-            : `${Math.ceil(preview.estimated_size_bytes / 1024)} KB`}</dd>
-          <dt>剥离的个人数据</dt><dd>{preview.stripped_private_counts.annotations} 条笔记 · {preview.stripped_private_counts.chats} 段对话</dd>
-        </dl>
-        {preview.version_action === "downgrade" &&
-          <p>社区已有更新版本 {communityVersion(preview.existing_community_version)}。</p>}
-        {!validGateway && <p>请先在设置中配置 HTTPS 提交网关。</p>}
-        {customGateway && <label className="pf-community-check">
-          <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
-          <span>允许将 GitHub 授权凭据发送到 <b>{new URL(validGateway!).host}</b></span>
-        </label>}
-      </> : !error && <p role="status">正在读取分享预览…</p>}
-    {error && <p role="alert" className="pf-community-error">{error}</p>}
+        </div>
+        <p role="status" className="pf-share-auth-note">仅读取用户名，无仓库写权限 · 等待授权…</p>
+        {copyError && <p role="status" className="pf-share-auth-note">可选中授权码手动复制。</p>}
+      </div>}
+      {eligible && github && customGateway && validGateway && <label className="pf-community-check pf-share-consent">
+        <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
+        <span>确认向自定义网关 <b>{new URL(validGateway).host}</b> 提交{useGithub && "（含 GitHub 署名验证）"}</span>
+      </label>}
+      {error && <p role="alert" className="pf-community-error">{error}</p>}
+      {awaitingGithub && !starting && !device && github?.oauth_configured !== false &&
+        <ChromeButton type="button" className="pf-btn pf-btn-xs pf-btn-soft pf-share-reauthorize"
+          onClick={() => void connect()}>重新授权</ChromeButton>}
+    </>}
   </GlassDialog>;
 }

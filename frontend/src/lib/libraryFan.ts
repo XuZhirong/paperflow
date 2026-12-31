@@ -5,6 +5,8 @@ export const DISCOVER_FAN_STEP = 126;
 export const FOCAL_GAP = 14;
 export const HOVER_INTENT_MS = 85;
 export const FAN_MEDIA = "(min-width: 860px) and (pointer: fine) and (hover: hover) and (prefers-reduced-motion: no-preference)";
+export const FAN_SCROLL_OMEGA = 22;
+export const FAN_SCROLL_EPSILON_PX = 0.75;
 
 export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const lerp = (from: number, to: number, t: number) => from + (to - from) * t;
@@ -67,6 +69,7 @@ export const createSpring = (value = 0) => ({ value, velocity: 0 });
 // Exact solution of a critically damped spring for a constant target over dt.
 export function advanceSpring(spring: ReturnType<typeof createSpring>, target: number, dt: number, omega: number, epsilon: number) {
   const offset = spring.value - target;
+  if (offset === 0 && spring.velocity === 0) return false;
   const slope = spring.velocity + omega * offset;
   const step = Math.min(dt, 0.05);
   const decay = Math.exp(-omega * step);

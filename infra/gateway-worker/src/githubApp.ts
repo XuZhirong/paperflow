@@ -107,7 +107,7 @@ async function appJwt(env: Env): Promise<string> {
   return `${payload}.${base64url(new Uint8Array(signature))}`;
 }
 
-export async function openSubmission(env: Env, manifest: SubmissionManifest, login: string) {
+export async function openSubmission(env: Env, manifest: SubmissionManifest, login: string | null) {
   const owner = env.LIBRARY_REPO_OWNER;
   const repo = env.LIBRARY_REPO_NAME;
   if (!isLogin(owner) || !/^[a-z\d_.-]{1,100}$/i.test(repo) || repo === "." || repo === ".." ||
@@ -207,7 +207,7 @@ export async function openSubmission(env: Env, manifest: SubmissionManifest, log
 
     return result(await githubJson(await githubRequest(`${base}/pulls`, token, "POST", {
       title: prTitle,
-      body: `Submitted by @${login} through PaperFlow.`,
+      body: login === null ? "Submitted anonymously through PaperFlow." : `Submitted by @${login} through PaperFlow.`,
       head: branch,
       base: "main",
     })), branch);

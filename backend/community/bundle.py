@@ -165,14 +165,14 @@ def content_type(path: str) -> str:
 
 
 class Contributor(BaseModel):
-    github_login: GitHubLogin
+    github_login: GitHubLogin | None = None
     submitted_at: str
     app_version: str
     models_used: dict[str, str] | None = None
 
 
 class CatalogContributor(BaseModel):
-    github_login: GitHubLogin
+    github_login: GitHubLogin | None = None
 
 
 class BundleFile(BaseModel):

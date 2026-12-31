@@ -230,7 +230,7 @@ export function App() {
     return stored === "slate" || stored === "adaptive" ? stored : "paper";
   });
   const sampledEmblemHues = useRef(new Map<string, number | null>());
-  const [, refreshEmblemHue] = useState(0);
+  const [accentRevision, refreshAccent] = useState(0);
   const [mobileRails, setMobileRails] = useState(() => window.matchMedia(MOBILE_RAIL_QUERY).matches);
   const [homeTab, setHomeTab] = useState<HomeTab>("library");
   const isHome = selectedPaperId === null;
@@ -241,6 +241,13 @@ export function App() {
   const libraryOmniInput = useRef<HTMLTextAreaElement>(null);
   const [libraryTopRequest, setLibraryTopRequest] = useState(0);
   const [libraryFocalPaper, setLibraryFocalPaper] = useState<PaperSummary | null>(null);
+  const libraryFocalScrolling = useRef(false);
+  const adaptiveHueDeferred = useRef(false);
+  const onLibraryFocalScrollChange = useCallback((scrolling: boolean) => {
+    libraryFocalScrolling.current = scrolling;
+    if (!scrolling && adaptiveHueDeferred.current) refreshAccent((revision) => revision + 1);
+  }, []);
+  const adaptiveProperties = useRef<string[]>([]);
   const [libraryRevision, setLibraryRevision] = useState(0);
   const [centerPane, setCenterPane] = useState<HTMLElement | null>(null);
   const { tocDocked, tocOpen, setTocOpen } = useReaderTocLayout(centerPane);
@@ -872,7 +879,8 @@ export function App() {
     void sampleEmblemHue(emblemUrl, controller.signal).then((hue) => {
       if (controller.signal.aborted) return;
       sampledEmblemHues.current.set(emblemUrl, hue);
-      refreshEmblemHue((revision) => revision + 1);
+      if (libraryFocalScrolling.current) adaptiveHueDeferred.current = true;
+      else refreshAccent((revision) => revision + 1);
     });
     return () => controller.abort();
   }, [emblemUrl]);
@@ -881,15 +889,34 @@ export function App() {
     const root = document.documentElement;
     root.dataset.theme = resolvedTheme;
     root.dataset.palette = palette;
-    if (adaptiveHue === null) return;
-    const variables = Object.entries(adaptiveAccent(adaptiveHue, resolvedTheme));
-    for (const [key, color] of variables) root.style.setProperty(key, color);
-    root.dataset.adaptiveHue = String(adaptiveHue);
+  }, [resolvedTheme, palette]);
+
+  useLayoutEffect(() => {
+    if (palette !== "adaptive") return;
+    const root = document.documentElement;
     return () => {
-      for (const [key] of variables) root.style.removeProperty(key);
+      for (const key of adaptiveProperties.current) root.style.removeProperty(key);
+      adaptiveProperties.current = [];
+      adaptiveHueDeferred.current = false;
       delete root.dataset.adaptiveHue;
     };
-  }, [resolvedTheme, palette, adaptiveHue]);
+  }, [palette]);
+
+  useLayoutEffect(() => {
+    if (adaptiveHue === null) return;
+    if (libraryFocalScrolling.current && adaptiveProperties.current.length) {
+      adaptiveHueDeferred.current = true;
+      return;
+    }
+    adaptiveHueDeferred.current = false;
+    const root = document.documentElement;
+    const variables = Object.entries(adaptiveAccent(adaptiveHue, resolvedTheme));
+    for (const [key, color] of variables) {
+      if (root.style.getPropertyValue(key) !== color) root.style.setProperty(key, color);
+    }
+    adaptiveProperties.current = variables.map(([key]) => key);
+    if (root.dataset.adaptiveHue !== String(adaptiveHue)) root.dataset.adaptiveHue = String(adaptiveHue);
+  }, [resolvedTheme, adaptiveHue, accentRevision]);
 
   useEffect(() => writePref("pf_palette", palette), [palette]);
   useEffect(() => writePref(PAPER_SORT_KEY, paperSort), [paperSort]);
@@ -2844,6 +2871,7 @@ export function App() {
             onDropFiles={(files) => void handleDropFiles(files)}
             onOpenBatchIngest={() => setIngestOpen(true)}
             onFocalPaperChange={setLibraryFocalPaper}
+            onFocalScrollChange={onLibraryFocalScrollChange}
             onIngested={handleOmniIngested}
             onCommunityImported={!publicMode && settings.community_source_url ? handleCommunityImported : undefined}
             omniInputRef={libraryOmniInput}
