@@ -679,7 +679,7 @@ async def test_transient_error_survives_text_only_fallback_and_pinned_model_neve
     assert [call.args for call in backoff.call_args_list] == [(i,) for i in range(retries)]
     if status == 429:
         assert [call.kwargs["retry_after"] for call in backoff.call_args_list] == [2, 2]
-    assert requests == (["pinned-vision"] * 3 if pinned else ["vision"] * (1 + retries) + ["text", "text"])
+    assert requests == (["pinned-vision"] * 3 if pinned else ["vision"] * (1 + retries) + ["text"])
 
 
 @pytest.mark.parametrize("malformed", ['{"elements":[', '{"elements":[]}'])
@@ -1229,7 +1229,7 @@ async def test_first_page_incompatibility_uses_babeldoc_but_auth_fails_without_f
             return
         await scheduler._run_ingest_or_resume(paper, job, asyncio.Event())
     babel.assert_awaited_once()
-    assert calls == ["primary", "primary", "fallback", "fallback"]
+    assert calls == ["primary", "fallback"]
     updated = await scheduler.db.get_paper(paper.id)
     assert updated and updated.available_modes == ["pdf_origin"]
     assert updated.quality_report and any(i.code == "pdf_vlm_failed" for i in updated.quality_report.issues)

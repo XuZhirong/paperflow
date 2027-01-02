@@ -35,8 +35,15 @@ import httpx
 from ..credentials import redact_secret_text
 from .provenance import UsageStats, normalize_llm_usage
 from .provider import (
+    DEFAULT_REASONING_EFFORT,
     FALLBACK_SERVER_ERRORS,
     FALLBACK_TRANSIENT_RETRIES,
+    OPTIONAL_CHAT_PARAMETERS,
+    ChatParameterProbe,
+    ChatParameterSupport,
+    chat_error_text,
+    is_dashscope_content_filter,
+    normalize_finish_reason,
     provider_error_details,
 )
 
@@ -233,8 +240,7 @@ def _is_truncated_completion(response: Any) -> bool:
     choices = getattr(response, "choices", None)
     if not choices:
         return False
-    fr = getattr(choices[0], "finish_reason", None)
-    return isinstance(fr, str) and fr.strip().lower() == "length"
+    return normalize_finish_reason(getattr(choices[0], "finish_reason", None)) == "length"
 
 
 def _completion(content: Any, finish: str | None, usage: Any) -> Any:
@@ -243,51 +249,85 @@ def _completion(content: Any, finish: str | None, usage: Any) -> Any:
     )
 
 
-def _collect_stream(response: Any) -> Any:
+class _WorkerResponseError(RuntimeError):
+    def __init__(self, body: object) -> None:
+        status, message = provider_error_details(body)
+        super().__init__(message or chat_error_text(body) or "Provider error while translating a PDF")
+        self.status_code = status
+        self.body = body
+
+
+def _collect_stream(response: Any, accept: Callable[[], None] | None = None) -> Any:
+    if (error := getattr(response, "error", None)) is not None:
+        raise _WorkerResponseError({"error": error})
     if hasattr(response, "choices"):
+        choices = response.choices
+        if accept is not None and isinstance(choices, list) and choices:
+            message = getattr(choices[0], "message", None)
+            if hasattr(message, "content") and (message.content is None or isinstance(message.content, (str, list))):
+                accept()
         return response
     parts: list[str] = []
     finish = usage = None
     try:
         for chunk in response:
+            if (error := getattr(chunk, "error", None)) is not None:
+                raise _WorkerResponseError({"error": error})
             usage = getattr(chunk, "usage", None) or usage
-            if not chunk.choices:
+            choices = getattr(chunk, "choices", None)
+            if not isinstance(choices, list) or not choices:
                 continue
-            choice = chunk.choices[0]
-            if isinstance(content := getattr(choice.delta, "content", None), str):
+            choice = choices[0]
+            delta = getattr(choice, "delta", None)
+            content = getattr(delta, "content", None)
+            if isinstance(content, str):
                 parts.append(content)
-            finish = getattr(choice, "finish_reason", None) or finish
+            finish = normalize_finish_reason(getattr(choice, "finish_reason", None)) or finish
+            if accept is not None and (
+                (parts and parts[-1]) or finish in ("stop", "length")
+                or getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            ):
+                accept()
+                accept = None
     finally:
         if callable(close := getattr(response, "close", None)):
             close()
     return _completion("".join(parts), finish, usage)
 
 
-class _WorkerResponseError(RuntimeError):
-    def __init__(self, status: int | None, message: str) -> None:
-        super().__init__(message or "Provider error while translating a PDF")
-        self.status_code = status
-
-
-def _stream_completion(client: Any, **kwargs: Any) -> Any:
+def _stream_completion(
+    client: Any, *,
+    on_open: Callable[[], None] | None = None,
+    accept: Callable[[], None] | None = None,
+    **kwargs: Any,
+) -> Any:
     completions = client.chat.completions
     # Some OpenAI-compatible endpoints ignore stream=True and return a JSON completion.
     if (streaming := getattr(completions, "with_streaming_response", None)) is not None:
         with streaming.create(**kwargs, stream=True) as response:
+            if on_open is not None:
+                on_open()
             if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
-                return _collect_stream(response.parse())
+                return _collect_stream(response.parse(), accept)
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("Invalid JSON completion")
             if payload.get("error") is not None:
-                raise _WorkerResponseError(*provider_error_details(payload))
+                raise _WorkerResponseError(payload)
             choices = payload.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
             message = choice.get("message")
             content = message.get("content") if isinstance(message, dict) else None
             usage = payload.get("usage")
+            if accept is not None and isinstance(message, dict) and message and (
+                content is None or isinstance(content, (str, list))
+            ):
+                accept()
             return _completion(content, choice.get("finish_reason"), SimpleNamespace(**usage) if isinstance(usage, dict) else None)
-    return _collect_stream(completions.create(**kwargs, stream=True))
+    response = completions.create(**kwargs, stream=True)
+    if on_open is not None:
+        on_open()
+    return _collect_stream(response, accept)
 
 
 def _extract_safe_translation(response: Any, fallback_text: str) -> tuple[str, bool]:
@@ -312,10 +352,8 @@ def _extract_safe_translation(response: Any, fallback_text: str) -> tuple[str, b
     return fallback_text, True
 
 
-_DASHSCOPE_CONTENT_FILTER_MSG = (
-    "系统检测到输入或生成内容可能包含不安全或敏感内容，"
-    "请您避免输入易产生敏感内容的提示语，感谢您的配合。"
-)
+def _chat_exception_text(exc: Exception) -> str:
+    return chat_error_text(getattr(exc, "body", None)) or str(getattr(exc, "message", exc))
 
 
 class _BypassableCacheProxy:
@@ -418,7 +456,8 @@ def build_safe_openai_translator_class(
             self._tls = threading.local()
             self._stats_lock = threading.Lock()
             self._usage = UsageStats()
-            self._no_stream_usage: set[str] = set()
+            self._chat_parameter_support: dict[str, ChatParameterSupport] = {}
+            self._chat_parameter_locks: dict[str, threading.Lock] = {}
             self.translated_count: int = 0
             self.models_used: set[str] = set()
             self.fallback_count: int = 0
@@ -452,28 +491,54 @@ def build_safe_openai_translator_class(
                 return dict(self._usage.by_stage.get("dual_pdf", {}))
 
         def _complete_with_usage(self, model: str, **kwargs: Any) -> Any:
-            with self._stats_lock:
-                include_usage = model not in self._no_stream_usage
             started = time.perf_counter()
             usage: dict[str, int] = {}
             try:
-                try:
-                    response = _stream_completion(
-                        self.client, model=model, **kwargs,
-                        **({"stream_options": {"include_usage": True}} if include_usage else {}),
-                    )
-                except Exception as exc:
-                    status = getattr(exc, "status_code", None)
-                    if not include_usage or status not in {400, 422}:
-                        raise
-                    response = _stream_completion(self.client, model=model, **kwargs)
-                    with self._stats_lock:
-                        self._no_stream_usage.add(model)
+                response = self._probe_completion(model, **kwargs)
                 usage = normalize_llm_usage(getattr(response, "usage", None))
                 return response
             finally:
                 with self._stats_lock:
                     self._usage.add("dual_pdf", usage, (time.perf_counter() - started) * 1000)
+
+        def _probe_completion(self, model: str, **kwargs: Any) -> Any:
+            with self._stats_lock:
+                support = self._chat_parameter_support.setdefault(model, {})
+                probe = ChatParameterProbe(support, reasoning_effort=DEFAULT_REASONING_EFFORT, stream=True)
+                lock = self._chat_parameter_locks.setdefault(model, threading.Lock()) if probe.needs_probe() else None
+
+            with contextlib.ExitStack() as probe_lock:
+                if lock is not None:
+                    probe_lock.enter_context(lock)
+                with self._stats_lock:
+                    needs_probe = probe.needs_probe()
+                    parameters = probe.start()
+                if not needs_probe:
+                    probe_lock.close()
+                opened = False
+
+                def accept() -> None:
+                    with self._stats_lock:
+                        probe.accept()
+                    probe_lock.close()
+
+                def on_open() -> None:
+                    nonlocal opened
+                    opened = True
+
+                while True:
+                    try:
+                        return _stream_completion(
+                            self.client, model=model, on_open=on_open,
+                            accept=accept if needs_probe else None, **kwargs, **parameters,
+                        )
+                    except Exception as exc:
+                        if opened or not needs_probe:
+                            raise
+                        retry = probe.retry(getattr(exc, "status_code", None), _chat_exception_text(exc))
+                        if retry is None:
+                            raise
+                        parameters = retry
 
         def _record_success(self) -> None:
             with self._stats_lock:
@@ -523,7 +588,11 @@ def build_safe_openai_translator_class(
                         if transient and attempt < FALLBACK_TRANSIENT_RETRIES:
                             time.sleep(_compute_retry_delay(attempt, exc))
                             continue
-                        if model == primary and len(models) > 1 and (transient or status in (400, 404, 422)):
+                        if (
+                            model == primary and len(models) > 1
+                            and (transient or status in (400, 404, 422))
+                            and not is_dashscope_content_filter(_chat_exception_text(exc))
+                        ):
                             logger.warning("BabelDOC primary request failed; switching to the configured fallback model")
                             break
                         self._tls.bypass_cache = True
@@ -539,8 +608,6 @@ def build_safe_openai_translator_class(
             options: dict[str, Any] = {}
             if getattr(self, "send_temperature", False):
                 options.update(getattr(self, "options", {}) or {})
-            options.pop("max_tokens", None)
-            options.pop("max_completion_tokens", None)
             if (
                 allow_json_mode
                 and getattr(self, "enable_json_mode_if_requested", False)
@@ -551,8 +618,9 @@ def build_safe_openai_translator_class(
 
             raw_extra = getattr(self, "extra_body", None)
             extra_body = dict(raw_extra) if isinstance(raw_extra, dict) else {}
-            extra_body.pop("max_tokens", None)
-            extra_body.pop("max_completion_tokens", None)
+            for key in ("max_tokens", "max_completion_tokens", *OPTIONAL_CHAT_PARAMETERS):
+                options.pop(key, None)
+                extra_body.pop(key, None)
             return options, extra_body
 
         def do_translate(
@@ -632,7 +700,7 @@ def build_safe_openai_translator_class(
                         bad_request_error_cls is not None
                         and content_filter_error_cls is not None
                         and isinstance(exc, bad_request_error_cls)
-                        and _DASHSCOPE_CONTENT_FILTER_MSG in str(getattr(exc, "message", exc))
+                        and is_dashscope_content_filter(_chat_exception_text(exc))
                     ):
                         raise content_filter_error_cls(str(getattr(exc, "message", exc))) from exc
                     raise

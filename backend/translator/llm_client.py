@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import random
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
@@ -22,8 +21,14 @@ from ..schemas import ModelInfo, ModelStage, Settings
 from .babel_worker import should_trust_env
 from .provenance import normalize_llm_usage, record_llm_usage
 from .provider import (
+    DEFAULT_REASONING_EFFORT,
     FALLBACK_SERVER_ERRORS,
     FALLBACK_TRANSIENT_RETRIES,
+    ChatParameterProbe,
+    ChatParameterSupport,
+    chat_error_text,
+    is_vision_rejection,
+    normalize_finish_reason,
     provider_error_details,
 )
 
@@ -101,11 +106,6 @@ _STREAM_RETRY_STATUS_CODES: frozenset[int] = frozenset({504, 524})
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503}) | _STREAM_RETRY_STATUS_CODES
 _AUTH_STATUS_CODES: frozenset[int] = frozenset({401, 403})
 _MODEL_DISCOVERY_CACHE_TTL_SEC: float = 60.0
-_VISION_REJECTION_RE = re.compile(
-    r"image_url|vision|multi[- ]?modal|content.{0,40}(?:must be|expected) a (?:valid )?string|"
-    r"does not support image|unsupported content|image input|only supports text|text[- ]only|string_type",
-    re.IGNORECASE,
-)
 
 
 class LLMError(RuntimeError):
@@ -140,8 +140,12 @@ class LLMVisionUnsupportedError(LLMRequestError):
     """The provider rejected the image input format or model capability."""
 
 
-class _StreamResponseError(LLMRequestError):
+class _InBandResponseError(LLMRequestError):
     """An in-band provider error, which is terminal unless its status is retryable."""
+
+    def __init__(self, message: str, *, status_code: int | None, body: object) -> None:
+        super().__init__(message, status_code=status_code)
+        self.body = body
 
 
 class _PrematureStreamEOF(httpx.RemoteProtocolError):
@@ -320,6 +324,13 @@ def _extract_error_detail(response: httpx.Response, api_key: str) -> str:
     return fallback
 
 
+def _chat_error_text(response: httpx.Response) -> str:
+    try:
+        return chat_error_text(response.json())
+    except ValueError:
+        return response.text
+
+
 async def _iter_sse_frames(response: httpx.Response) -> AsyncIterator[tuple[str, str]]:
     event = ""
     parts: list[str] = []
@@ -339,10 +350,10 @@ async def _iter_sse_frames(response: httpx.Response) -> AsyncIterator[tuple[str,
         yield event, "\n".join(parts)
 
 
-def _parse_stream_error(payload: object, authorization: str) -> _StreamResponseError:
+def _parse_in_band_error(payload: object, authorization: str) -> _InBandResponseError:
     status, message = provider_error_details(payload)
-    detail = redact_secret_text(message, authorization.removeprefix("Bearer "))[:400]
-    return _StreamResponseError(detail or "Upstream returned an in-band error", status_code=status)
+    detail = redact_secret_text(message or chat_error_text(payload), authorization.removeprefix("Bearer "))[:400]
+    return _InBandResponseError(detail or "Upstream returned an in-band error", status_code=status, body=payload)
 
 
 def _parse_retry_after(response: httpx.Response, max_backoff_sec: float) -> float | None:
@@ -384,12 +395,15 @@ def _extract_completion_text(payload: object) -> str:
     if not isinstance(first, dict):
         raise LLMRequestError("Malformed choice object in LLM response")
     message = first.get("message")
-    if not isinstance(message, dict):
+    if not isinstance(message, dict) or not message:
         # Support legacy text completion fallback if proxy returned `text`
         if isinstance(first.get("text"), str):
             return first["text"]
         raise LLMRequestError("Malformed message object in LLM response")
-    return _extract_content_text(message.get("content"))
+    content = message.get("content")
+    if content is not None and not isinstance(content, (str, list)):
+        raise LLMRequestError("Malformed message content in LLM response")
+    return _extract_content_text(content)
 
 
 def _extract_finish_reason(payload: dict[str, Any]) -> str | None:
@@ -399,12 +413,13 @@ def _extract_finish_reason(payload: dict[str, Any]) -> str | None:
     first = choices[0]
     if not isinstance(first, dict):
         return None
-    fr = first.get("finish_reason")
-    return fr.strip().lower() if isinstance(fr, str) and fr.strip() else None
+    return normalize_finish_reason(first.get("finish_reason"))
 
 
-def _parse_json_completion(response: httpx.Response, model: str) -> LLMResult:
+def _parse_json_completion(response: httpx.Response, model: str, authorization: str) -> LLMResult:
     data = response.json()
+    if isinstance(data, dict) and data.get("error") is not None:
+        raise _parse_in_band_error(data, authorization)
     return LLMResult(
         _extract_completion_text(data), model, finish_reason=_extract_finish_reason(data),
         usage=normalize_llm_usage(data.get("usage") if isinstance(data, dict) else None),
@@ -433,8 +448,8 @@ class LLMClient:
         self._external_client = client
         self._owned_clients: dict[bool, httpx.AsyncClient] = {}
         self._discovered_model_cache: dict[tuple[str, str], tuple[float, str]] = {}
-        self._stream_usage_supported: dict[tuple[str, str], bool] = {}
-        self._stream_usage_probes: dict[tuple[str, str], asyncio.Lock] = {}
+        self._chat_parameter_support: dict[tuple[str, str], ChatParameterSupport] = {}
+        self._chat_parameter_probes: dict[tuple[str, str], asyncio.Event] = {}
 
     def _get_client(self, base_url: str = "") -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -525,98 +540,111 @@ class LLMClient:
         exp_delay = min(self._max_backoff_sec, self._base_backoff_sec * (2**attempt))
         return exp_delay * random.uniform(0.65, 1.25)
 
-    async def _request_chat_once(
+    @asynccontextmanager
+    async def _chat_response(
         self,
         *,
         url: str,
         headers: dict[str, str],
         payload: dict[str, Any],
+        capability_key: tuple[str, str],
+        reasoning_effort: str | None,
+        stream: bool,
+        has_images: bool,
         concurrency_limit: int,
         priority: int | LLMPriority,
-    ) -> LLMResult:
+    ) -> AsyncIterator[tuple[httpx.Response, Callable[[], Awaitable[None]] | None]]:
+        support = self._chat_parameter_support.setdefault(capability_key, {})
+        probe = ChatParameterProbe(support, reasoning_effort=reasoning_effort, stream=stream)
         client = self._get_client(url)
-        async with self._limiter.acquire(concurrency_limit, priority):
-            response = await client.post(url, headers=headers, json=payload)
-        if response.is_error:
-            response.raise_for_status()
-        return _parse_json_completion(response, payload["model"])
+        if stream:
+            headers = {**headers, "Accept": "text/event-stream"}
 
-    async def _complete_via_stream(
-        self,
-        *,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        concurrency_limit: int,
-        priority: int | LLMPriority,
-        stream_usage_key: tuple[str, str],
+        def release_probe() -> None:
+            self._chat_parameter_probes.pop(capability_key).set()
+
+        async with AsyncExitStack() as request_slot, AsyncExitStack() as probe_scope:
+            while True:
+                await request_slot.enter_async_context(self._limiter.acquire(concurrency_limit, priority))
+                needs_probe = probe.needs_probe()
+                if not needs_probe:
+                    break
+                active = self._chat_parameter_probes.get(capability_key)
+                if active is None:
+                    self._chat_parameter_probes[capability_key] = asyncio.Event()
+                    probe_scope.callback(release_probe)
+                    break
+                # Keep the limiter's priority order, but return the slot while another request probes.
+                await request_slot.aclose()
+                await active.wait()
+            parameters = probe.start()
+
+            async def accept() -> None:
+                probe.accept()
+                await probe_scope.aclose()
+
+            while True:
+                async with client.stream(
+                    "POST", url, headers=headers, json={**payload, "stream": stream, **parameters},
+                ) as response:
+                    if response.is_error:
+                        await response.aread()
+                        if needs_probe and response.status_code in {400, 422}:
+                            retry = probe.retry(
+                                response.status_code, _chat_error_text(response), has_images=has_images,
+                            )
+                            if retry is not None:
+                                parameters = retry
+                                continue
+                        response.raise_for_status()
+                    yield response, accept if response.is_success and needs_probe else None
+                    return
+
+    @staticmethod
+    async def _parse_stream_completion(
+        response: httpx.Response, model: str, authorization: str,
+        accept: Callable[[], Awaitable[None]] | None,
     ) -> LLMResult:
-        model = payload["model"]
         parts: list[str] = []
         finish_reason: str | None = None
         saw_done = False
         usage: dict[str, int] = {}
-        client = self._get_client(url)
-        async with (
-            AsyncExitStack() as probe,
-            AsyncExitStack() as request,
-        ):
-            await request.enter_async_context(self._limiter.acquire(concurrency_limit, priority))
-            if stream_usage_key not in self._stream_usage_supported:
-                lock = self._stream_usage_probes.setdefault(stream_usage_key, asyncio.Lock())
-                await probe.enter_async_context(lock)
-            include_usage = self._stream_usage_supported.get(stream_usage_key, True)
-            stream_payload = {**payload, "stream": True}
-            if include_usage:
-                stream_payload["stream_options"] = {"include_usage": True}
-            response = await request.enter_async_context(client.stream(
-                "POST", url, headers={**headers, "Accept": "text/event-stream"}, json=stream_payload,
-            ))
-            if include_usage and response.status_code in {400, 422}:
-                await response.aread()
-                response = await request.enter_async_context(client.stream(
-                    "POST", url, headers={**headers, "Accept": "text/event-stream"},
-                    json={**payload, "stream": True},
-                ))
-                if not response.is_error:
-                    self._stream_usage_supported[stream_usage_key] = False
-            elif not response.is_error:
-                self._stream_usage_supported.setdefault(stream_usage_key, include_usage)
-            await probe.aclose()
-            if response.is_error:
-                await response.aread()
-                response.raise_for_status()
-            if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json":
-                await response.aread()
-                return _parse_json_completion(response, model)
-
-            async for event, chunk in _iter_sse_frames(response):
-                chunk = chunk.strip()
-                if chunk == "[DONE]" and event != "error":
-                    saw_done = True
-                    break
-                if not chunk and event != "error":
-                    continue
-                try:
-                    data = json.loads(chunk)
-                except ValueError:
-                    if event != "error":
-                        raise
-                    data = chunk
-                if event == "error" or (isinstance(data, dict) and data.get("error") is not None):
-                    error = _parse_stream_error(data, headers.get("Authorization", ""))
-                    logger.warning("LLM stream error on %s (status=%s): %s", model, error.status_code, error)
-                    raise error
-                if not isinstance(data, dict):
-                    raise LLMRequestError("Malformed chunk in LLM stream")
-                usage = normalize_llm_usage(data.get("usage")) or usage
-                choices = data.get("choices")
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    continue
-                delta = choices[0].get("delta")
-                if isinstance(delta, dict) and isinstance(content := delta.get("content"), (str, list)):
-                    parts.append(_extract_content_text(content))
-                finish_reason = _extract_finish_reason(data) or finish_reason
+        async for event, chunk in _iter_sse_frames(response):
+            chunk = chunk.strip()
+            if chunk == "[DONE]" and event != "error":
+                saw_done = True
+                break
+            if not chunk and event != "error":
+                continue
+            try:
+                data = json.loads(chunk)
+            except ValueError:
+                if event != "error":
+                    raise
+                data = chunk
+            if event == "error" or (isinstance(data, dict) and data.get("error") is not None):
+                error = _parse_in_band_error(data, authorization)
+                logger.warning("LLM stream error on %s (status=%s): %s", model, error.status_code, error)
+                raise error
+            if not isinstance(data, dict):
+                raise LLMRequestError("Malformed chunk in LLM stream")
+            usage = normalize_llm_usage(data.get("usage")) or usage
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta")
+            text = ""
+            if isinstance(delta, dict):
+                if isinstance(content := delta.get("content"), (str, list)):
+                    text = _extract_content_text(content)
+                    parts.append(text)
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            else:
+                reasoning = None
+            finish_reason = _extract_finish_reason(data) or finish_reason
+            if accept is not None and (text or reasoning or finish_reason in {"stop", "length"}):
+                await accept()
+                accept = None
         if not saw_done and finish_reason is None:
             raise _PrematureStreamEOF("LLM stream ended prematurely before completion")
         return LLMResult("".join(parts), model, finish_reason=finish_reason, usage=usage)
@@ -631,6 +659,7 @@ class LLMClient:
         messages: ChatMessages,
         temperature: float | None,
         max_tokens: int | None,
+        reasoning_effort: str | None,
         prefer_stream: bool,
         max_retries: int,
         priority: int | LLMPriority,
@@ -641,7 +670,6 @@ class LLMClient:
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
         }
         if temperature is not None:
             payload["temperature"] = temperature
@@ -663,25 +691,40 @@ class LLMClient:
             result = None
             try:
                 try:
-                    request = self._complete_via_stream if use_stream else self._request_chat_once
-                    result = await request(
+                    async with self._chat_response(
                         url=url,
                         headers=headers,
                         payload=payload,
+                        capability_key=(base_url, model),
+                        reasoning_effort=reasoning_effort,
+                        stream=use_stream,
+                        has_images=has_images,
                         concurrency_limit=settings.llm_concurrency,
                         priority=priority,
-                        **({"stream_usage_key": (base_url, model)} if use_stream else {}),
-                    )
+                    ) as (response, accept):
+                        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                        authorization = headers.get("Authorization", "")
+                        if use_stream and media_type != "application/json":
+                            result = await self._parse_stream_completion(
+                                response, model, authorization, accept,
+                            )
+                        else:
+                            await response.aread()
+                            result = _parse_json_completion(response, model, authorization)
+                            if accept is not None:
+                                await accept()
                 finally:
                     record_llm_usage(
                         stage, result.usage if result is not None else None,
                         (time.perf_counter() - started) * 1000,
                     )
-            except (httpx.HTTPStatusError, _StreamResponseError) as exc:
+            except (httpx.HTTPStatusError, _InBandResponseError) as exc:
                 response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
                 status = response.status_code if response is not None else exc.status_code
                 detail = _extract_error_detail(response, settings.api_key) if response is not None else str(exc)
-                if has_images and (status in {400, 422} or status is None) and _VISION_REJECTION_RE.search(detail):
+                if has_images and status in {400, 422, None} and is_vision_rejection(
+                    _chat_error_text(response) if response is not None else chat_error_text(exc.body)
+                ):
                     raise LLMVisionUnsupportedError(
                         f"Model {model} rejected image input", status_code=status
                     ) from exc
@@ -739,7 +782,7 @@ class LLMClient:
                         delay,
                     )
                 else:
-                    if isinstance(exc, _StreamResponseError):
+                    if isinstance(exc, _InBandResponseError):
                         raise
                     raise LLMRequestError(
                         f"LLM request rejected (HTTP {status}) for model {model}: {detail}",
@@ -827,8 +870,9 @@ class LLMClient:
         messages: ChatMessages | None = None,
         prefer_stream: bool | None = None,
         max_retries: int | None = None,
+        reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     ) -> LLMResult:
-        """Run a chat completion for `stage`, returning `LLMResult(content, model_used, finish_reason=...)`."""
+        """Run a chat completion for `stage`. Pass None or an empty effort to omit it."""
         priority = _LLM_PRIORITY_SCOPE.get() or _LLM_PRIORITY.get()
         if priority is None:
             priority = 0 if stage in ("companion", "compare") else 1
@@ -868,6 +912,7 @@ class LLMClient:
                 messages=req_messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
                 prefer_stream=prefer_stream,
                 max_retries=retries,
                 priority=priority,
@@ -891,6 +936,7 @@ class LLMClient:
                     messages=req_messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
                     prefer_stream=prefer_stream,
                     max_retries=retries,
                     priority=priority,
